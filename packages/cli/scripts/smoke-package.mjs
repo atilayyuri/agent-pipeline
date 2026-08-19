@@ -56,6 +56,30 @@ try {
   if (parsed.ok !== true || parsed.code !== "OK") {
     throw new Error("Installed CLI returned an invalid outcome");
   }
+  const globalHelp = run(
+    path.join(installDirectory, "node_modules", ".bin", "agent-pipeline"),
+    ["--help"],
+    installDirectory,
+  );
+  if (!globalHelp.includes("Commands:")) {
+    throw new Error("Installed CLI global help is incomplete");
+  }
+  const commandHelp = run(
+    path.join(installDirectory, "node_modules", ".bin", "agent-pipeline"),
+    ["review", "--help"],
+    installDirectory,
+  );
+  if (!commandHelp.includes("Usage: agent-pipeline review")) {
+    throw new Error("Installed CLI command help is incomplete");
+  }
+  const version = run(
+    path.join(installDirectory, "node_modules", ".bin", "agent-pipeline"),
+    ["--version"],
+    installDirectory,
+  );
+  if (version !== "0.1.1") {
+    throw new Error(`Installed CLI returned unexpected version: ${version}`);
+  }
 } finally {
   await rm(workspace, { recursive: true, force: true });
 }

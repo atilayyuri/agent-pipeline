@@ -3,6 +3,7 @@ export * from "./artifacts.js";
 export * from "./commands.js";
 export * from "./config.js";
 export * from "./claims.js";
+export * from "./cli-info.js";
 export * from "./git.js";
 export * from "./github.js";
 export * from "./ledger.js";

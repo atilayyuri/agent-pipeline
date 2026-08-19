@@ -1,0 +1,84 @@
+name: Reusable pull request policy
+
+on:
+  workflow_call:
+    inputs:
+      allow_drafts:
+        description: Whether draft pull requests may pass this policy
+        required: false
+        type: boolean
+        default: false
+      require_issue_reference:
+        description: Whether Issue contract must contain an issue reference
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  pull-requests: read
+
+concurrency:
+  group: pr-policy-${{ github.repository }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate pull request contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      ALLOW_DRAFTS: ${{ inputs.allow_drafts }}
+      PR_BODY: ${{ github.event.pull_request.body }}
+      PR_DRAFT: ${{ github.event.pull_request.draft }}
+      PR_TITLE: ${{ github.event.pull_request.title }}
+      REQUIRE_ISSUE_REFERENCE: ${{ inputs.require_issue_reference }}
+    steps:
+      - name: Validate conventional title, body, and deviations
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+
+          title = os.environ.get("PR_TITLE", "")
+          body = os.environ.get("PR_BODY", "")
+          body = re.sub(r"<!--.*?-->", "", body, flags=re.DOTALL)
+          conventional = re.compile(
+              r"^(feat|fix|docs|refactor|perf|test|build|ci|chore|revert)"
+              r"(\([a-z0-9][a-z0-9._/-]*\))?!?: .{3,}$"
+          )
+          if not conventional.fullmatch(title):
+              raise SystemExit("PR title must use Conventional Commits syntax")
+          if os.environ["ALLOW_DRAFTS"] != "true" and os.environ["PR_DRAFT"] == "true":
+              raise SystemExit("draft pull requests do not satisfy the required PR policy")
+
+          headings = ["Summary", "Issue contract", "Verification", "Deviations", "Evidence"]
+          matches = list(re.finditer(r"^## ([^\n]+)\s*$", body, re.MULTILINE))
+          observed = [match.group(1) for match in matches]
+          if observed != headings:
+              raise SystemExit(f"PR body headings must be exactly and in order: {headings}")
+
+          sections = {}
+          for index, match in enumerate(matches):
+              start = match.end()
+              end = matches[index + 1].start() if index + 1 < len(matches) else len(body)
+              sections[match.group(1)] = body[start:end].strip()
+          empty = [heading for heading, content in sections.items() if not content]
+          if empty:
+              raise SystemExit(f"PR body sections must not be empty: {empty}")
+
+          if os.environ["REQUIRE_ISSUE_REFERENCE"] == "true":
+              issue = sections["Issue contract"]
+              if not re.search(r"(?:^|\s)(?:#\d+|https://github\.com/[^/\s]+/[^/\s]+/issues/\d+)(?:\s|$)", issue):
+                  raise SystemExit("Issue contract must reference a GitHub issue")
+
+          deviations = sections["Deviations"]
+          if deviations != "None.":
+              if not re.search(r"(?im)^-\s+.+", deviations):
+                  raise SystemExit("Deviations must be 'None.' or a non-empty bullet list")
+              if not re.search(r"(?im)^\s*Reason:\s+\S", deviations):
+                  raise SystemExit("Declared deviations must include a Reason")
+              if not re.search(r"(?im)^\s*Impact:\s+\S", deviations):
+                  raise SystemExit("Declared deviations must include an Impact")
+          PY

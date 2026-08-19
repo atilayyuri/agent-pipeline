@@ -1,0 +1,15 @@
+name: Plugin and contract integrity
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  integrity:
+    uses: replace-me/agent-pipeline/.github/workflows/reusable-plugin-contract-integrity.yml@0000000000000000000000000000000000000000 # Replace with the release commit SHA.

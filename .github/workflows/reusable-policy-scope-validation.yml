@@ -1,0 +1,137 @@
+name: Reusable base-policy scope validation
+
+on:
+  workflow_call:
+    inputs:
+      pipeline_version:
+        description: Exact published @ai-native-pipeline/cli version
+        required: true
+        type: string
+      pull_request_number:
+        description: Pull request number; defaults to the triggering pull request
+        required: false
+        type: number
+        default: 0
+      registry_url:
+        description: npm-compatible registry URL
+        required: false
+        type: string
+        default: https://registry.npmjs.org
+    secrets:
+      registry_token:
+        description: Optional read token for a private package registry
+        required: false
+
+permissions:
+  contents: read
+  packages: read
+  pull-requests: read
+
+concurrency:
+  group: policy-scope-${{ github.repository }}-${{ inputs.pull_request_number || github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate scope from base policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PIPELINE_VERSION: ${{ inputs.pipeline_version }}
+      PR_NUMBER: ${{ inputs.pull_request_number || github.event.pull_request.number }}
+    steps:
+      - name: Reject incomplete GitHub file scope
+        id: preflight
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          INPUT_PULL_REQUEST_NUMBER: ${{ inputs.pull_request_number }}
+        with:
+          script: |
+            const prNumber = Number(process.env.INPUT_PULL_REQUEST_NUMBER) || context.payload.pull_request?.number;
+            if (!Number.isInteger(prNumber) || prNumber <= 0) {
+              core.setFailed("A pull request number is required.");
+              return;
+            }
+            const pull = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+            });
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+              per_page: 100,
+            });
+            if (files.length === 0) {
+              core.setFailed("Pull request has no changed files.");
+              return;
+            }
+            if (files.length >= 3000) {
+              core.setFailed("GitHub caps pull request file enumeration at 3,000 files; policy scope is uncertain.");
+              return;
+            }
+            core.setOutput("base_sha", pull.data.base.sha);
+            core.setOutput("head_sha", pull.data.head.sha);
+            core.setOutput("file_count", String(files.length));
+
+      - name: Check out immutable base policy
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ steps.preflight.outputs.base_sha }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          registry-url: ${{ inputs.registry_url }}
+
+      - name: Install the pinned pipeline CLI without lifecycle scripts
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.registry_token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ "$PIPELINE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          npm install \
+            --ignore-scripts \
+            --no-audit \
+            --no-save \
+            --prefix "$RUNNER_TEMP/agent-pipeline-cli" \
+            "@ai-native-pipeline/cli@${PIPELINE_VERSION}"
+
+      - name: Derive review scope through CLI base-policy authority
+        env:
+          EXPECTED_BASE_SHA: ${{ steps.preflight.outputs.base_sha }}
+          EXPECTED_FILE_COUNT: ${{ steps.preflight.outputs.file_count }}
+          EXPECTED_HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
+          GH_TOKEN: ${{ github.token }}
+          SCOPE_PATH: ${{ runner.temp }}/agent-pipeline-scope.json
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          "$RUNNER_TEMP/agent-pipeline-cli/node_modules/.bin/agent-pipeline" \
+            review scope \
+            --pr "$PR_NUMBER" > "$SCOPE_PATH"
+          python3 - <<'PY'
+          import json
+          import os
+
+          with open(os.environ["SCOPE_PATH"], encoding="utf-8") as handle:
+              outcome = json.load(handle)
+          if outcome.get("ok") is not True:
+              raise SystemExit(f"CLI scope validation failed: {outcome}")
+          data = outcome.get("data", {})
+          if data.get("baseSha") != os.environ["EXPECTED_BASE_SHA"]:
+              raise SystemExit("CLI base SHA does not match GitHub preflight")
+          if data.get("headSha") != os.environ["EXPECTED_HEAD_SHA"]:
+              raise SystemExit("CLI head SHA does not match GitHub preflight")
+          if data.get("policySha") != os.environ["EXPECTED_BASE_SHA"]:
+              raise SystemExit("CLI did not derive policy from the immutable base SHA")
+          if len(data.get("files", [])) != int(os.environ["EXPECTED_FILE_COUNT"]):
+              raise SystemExit("CLI and GitHub preflight disagree on file scope")
+          if not data.get("requiredNamespaces"):
+              raise SystemExit("base policy produced no required review namespace")
+          print(f"Validated base policy at {data['baseSha']}")
+          PY

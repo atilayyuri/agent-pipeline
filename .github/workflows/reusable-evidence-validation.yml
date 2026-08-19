@@ -1,0 +1,145 @@
+name: Reusable SHA-bound evidence validation
+
+on:
+  workflow_call:
+    inputs:
+      artifact_name:
+        description: Name of the evidence artifact
+        required: true
+        type: string
+      event_name:
+        description: Caller event name
+        required: true
+        type: string
+      expected_sha:
+        description: Immutable commit SHA the evidence must describe
+        required: true
+        type: string
+      pipeline_version:
+        description: Exact published @ai-native-pipeline/cli version
+        required: true
+        type: string
+      registry_url:
+        description: npm-compatible registry URL
+        required: false
+        type: string
+        default: https://registry.npmjs.org
+      source_conclusion:
+        description: Conclusion of the workflow that produced the evidence
+        required: true
+        type: string
+      source_run_id:
+        description: ID of the workflow run that produced the evidence
+        required: true
+        type: number
+    secrets:
+      registry_token:
+        description: Optional read token for a private package registry
+        required: false
+
+permissions:
+  actions: read
+  packages: read
+
+concurrency:
+  group: evidence-${{ github.repository }}-${{ inputs.expected_sha }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate evidence
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      EVENT_NAME: ${{ inputs.event_name }}
+      EXPECTED_SHA: ${{ inputs.expected_sha }}
+      PIPELINE_VERSION: ${{ inputs.pipeline_version }}
+      SOURCE_CONCLUSION: ${{ inputs.source_conclusion }}
+    steps:
+      - name: Reject unsuccessful source workflows
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ "$SOURCE_CONCLUSION" == "success" ]] || {
+            echo "::error::Evidence from a source workflow with conclusion '$SOURCE_CONCLUSION' is not acceptable"
+            exit 1
+          }
+          [[ "$EVENT_NAME" == "pull_request" || "$EVENT_NAME" == "merge_group" || "$EVENT_NAME" == "push" ]] || {
+            echo "::error::Unsupported evidence validation event: $EVENT_NAME"
+            exit 2
+          }
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::expected_sha must be a full lowercase Git commit SHA"
+            exit 2
+          }
+
+      - name: Download evidence from the source run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: .agent-pipeline-evidence
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.source_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          registry-url: ${{ inputs.registry_url }}
+
+      - name: Install the canonical evidence schema
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.registry_token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ "$PIPELINE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          npm install \
+            --ignore-scripts \
+            --no-audit \
+            --no-save \
+            --prefix "$RUNNER_TEMP/agent-pipeline-cli" \
+            "@ai-native-pipeline/cli@${PIPELINE_VERSION}"
+
+      - name: Validate evidence with the exported CLI schema
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          node --input-type=module <<'NODE'
+          import fs from "node:fs";
+          import path from "node:path";
+          import { pathToFileURL } from "node:url";
+
+          const evidencePath = ".agent-pipeline-evidence/evidence.json";
+          if (!fs.statSync(evidencePath).isFile()) {
+            throw new Error("evidence.json is missing from the evidence artifact");
+          }
+          const modulePath = path.join(
+            process.env.RUNNER_TEMP,
+            "agent-pipeline-cli",
+            "node_modules",
+            "@ai-native-pipeline",
+            "cli",
+            "dist",
+            "index.js",
+          );
+          const {
+            VerificationEvidenceSchema,
+            evidenceDigest,
+          } = await import(pathToFileURL(modulePath).href);
+          const evidence = VerificationEvidenceSchema.parse(
+            JSON.parse(fs.readFileSync(evidencePath, "utf8")),
+          );
+          const { digest, ...unsigned } = evidence;
+          if (evidence.sha !== process.env.EXPECTED_SHA) {
+            throw new Error("evidence SHA does not match the immutable source SHA");
+          }
+          if (evidence.commands.some((command) => command.exitCode !== 0)) {
+            throw new Error("evidence contains an unsuccessful command");
+          }
+          if (evidenceDigest(unsigned) !== digest) {
+            throw new Error("evidence digest does not match the exported CLI contract");
+          }
+          console.log(`Validated SHA-bound evidence for ${evidence.sha}`);
+          NODE

@@ -1,0 +1,19 @@
+name: Control-plane approval
+
+on:
+  pull_request_target:
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - ready_for_review
+
+permissions:
+  pull-requests: read
+
+jobs:
+  control-plane:
+    uses: replace-me/agent-pipeline/.github/workflows/reusable-control-plane-approval.yml@0000000000000000000000000000000000000000 # Replace with the release commit SHA.
+    with:
+      approval_environment: control-plane-approval
+      control_plane_paths_json: '[".github/**",".agent-pipeline.yml","CLAUDE.md","deploy/**","infra/**","security/**"]'

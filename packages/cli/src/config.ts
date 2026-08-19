@@ -1,0 +1,295 @@
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import YAML from "yaml";
+import { z } from "zod";
+import { OutcomeError } from "./outcome.js";
+
+const commandSchema = z
+  .object({
+    run: z.array(z.string().min(1)).min(1),
+    timeoutSeconds: z.number().int().positive().max(86_400).default(900),
+    when: z.enum(["always", "changed", "manual"]).default("always"),
+    paths: z.array(z.string().min(1)).min(1).default(["**"]),
+    required: z.boolean().default(true),
+  })
+  .strict();
+
+const reviewNamespaceSchema = z
+  .object({
+    name: z.string().regex(/^[a-z][a-z0-9-]{0,62}$/),
+    paths: z.array(z.string().min(1)).min(1),
+    required: z.boolean().default(true),
+  })
+  .strict();
+
+const actorListSchema = z.array(z.string().min(1)).default([]);
+
+const rolesSchema = z
+  .object({
+    triagers: actorListSchema,
+    planners: actorListSchema,
+    planCheckers: actorListSchema,
+    builders: actorListSchema,
+    reviewers: actorListSchema,
+    ciHealers: actorListSchema,
+    shippers: actorListSchema,
+    deployers: actorListSchema,
+    releasers: actorListSchema,
+  })
+  .strict();
+
+export const PipelineConfigSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    pipelineVersion: z.string().regex(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/),
+    project: z
+      .object({
+        name: z.string().min(1).max(100),
+        defaultBranch: z.string().min(1).default("main"),
+        repository: z
+          .string()
+          .regex(/^[^/\s]+\/[^/\s]+$/)
+          .optional(),
+      })
+      .strict(),
+    commands: z
+      .record(z.string().regex(/^[a-z][a-z0-9:-]*$/), commandSchema)
+      .default({}),
+    reviews: z
+      .object({
+        namespaces: z.array(reviewNamespaceSchema).min(1),
+      })
+      .strict(),
+    github: z
+      .object({
+        requiredChecks: z.array(z.string().min(1)).default([]),
+        humanApprovers: z.array(z.string().min(1)).default([]),
+      })
+      .strict(),
+    roles: rolesSchema,
+    issuePolicy: z
+      .object({
+        allowAgentClose: z.boolean().default(false),
+        claimTtlSeconds: z.number().int().min(60).max(86_400).default(900),
+        maxClockSkewSeconds: z.number().int().min(0).max(300).default(30),
+      })
+      .strict()
+      .default({
+        allowAgentClose: false,
+        claimTtlSeconds: 900,
+        maxClockSkewSeconds: 30,
+      }),
+    pullRequestPolicy: z
+      .object({
+        requireIndependentReview: z.boolean().default(true),
+        requireResolvedConversations: z.boolean().default(true),
+      })
+      .strict()
+      .default({
+        requireIndependentReview: true,
+        requireResolvedConversations: true,
+      }),
+    controlPlanePaths: z.array(z.string().min(1)).min(1),
+    highRiskPaths: z.array(z.string().min(1)).default([]),
+    merge: z
+      .object({
+        strategy: z.enum(["merge", "squash", "rebase"]).default("squash"),
+        requireQueue: z.boolean().default(false),
+      })
+      .strict(),
+    ciHealing: z
+      .object({
+        flakyChecks: z.array(z.string().min(1)).default([]),
+        optionalGatingChecks: z.array(z.string().min(1)).default([]),
+        maxReruns: z.number().int().min(0).max(10).default(1),
+      })
+      .strict()
+      .default({
+        flakyChecks: [],
+        optionalGatingChecks: [],
+        maxReruns: 1,
+      }),
+    deployment: z
+      .object({
+        evidenceChecks: z.array(z.string().min(1)).default([]),
+        healthChecks: z.array(z.string().min(1)).default([]),
+      })
+      .strict()
+      .default({ evidenceChecks: [], healthChecks: [] }),
+    release: z
+      .object({
+        requireHumanAuthorization: z.boolean().default(true),
+        authorizationLabel: z.string().min(1).default("release:authorized"),
+      })
+      .strict()
+      .default({
+        requireHumanAuthorization: true,
+        authorizationLabel: "release:authorized",
+      }),
+  })
+  .strict()
+  .superRefine((config, refinement) => {
+    const knownChecks = new Set([
+      ...config.github.requiredChecks,
+      ...config.ciHealing.optionalGatingChecks,
+    ]);
+    for (const check of config.ciHealing.flakyChecks) {
+      if (!knownChecks.has(check)) {
+        refinement.addIssue({
+          code: "custom",
+          path: ["ciHealing", "flakyChecks"],
+          message: `Flaky check is not gating: ${check}`,
+        });
+      }
+    }
+    const actorRoles = Object.values(config.roles).flat();
+    if (new Set(actorRoles).size !== actorRoles.length) {
+      refinement.addIssue({
+        code: "custom",
+        path: ["roles"],
+        message: "An actor may hold only one autonomous role",
+      });
+    }
+  });
+
+export type PipelineConfig = z.infer<typeof PipelineConfigSchema>;
+
+export const pipelineConfigJsonSchema = z.toJSONSchema(PipelineConfigSchema, {
+  target: "draft-2020-12",
+  io: "input",
+});
+
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([key, entry]) => [key, canonicalize(entry)]),
+    );
+  }
+  return value;
+}
+
+export function configDigest(config: PipelineConfig): string {
+  return createHash("sha256")
+    .update(JSON.stringify(canonicalize(config)))
+    .digest("hex");
+}
+
+export interface LoadedConfig {
+  path: string;
+  config: PipelineConfig;
+}
+
+export function parseConfigText(
+  text: string,
+  source = ".agent-pipeline.yml",
+): PipelineConfig {
+  let document: unknown;
+  try {
+    document = YAML.parse(text, {
+      maxAliasCount: 20,
+      strict: true,
+      uniqueKeys: true,
+    });
+  } catch (error) {
+    throw new OutcomeError("CONFIG_INVALID", `Invalid YAML in ${source}`, {
+      detail: error instanceof Error ? error.message : String(error),
+    });
+  }
+  const result = PipelineConfigSchema.safeParse(document);
+  if (!result.success) {
+    throw new OutcomeError(
+      "CONFIG_INVALID",
+      `Configuration failed validation: ${source}`,
+      {
+        issues: result.error.issues.map((issue) => ({
+          path: issue.path.join("."),
+          code: issue.code,
+          message: issue.message,
+        })),
+      },
+    );
+  }
+  return result.data;
+}
+
+export async function loadConfig(
+  cwd: string,
+  configPath = ".agent-pipeline.yml",
+): Promise<LoadedConfig> {
+  const absolutePath = path.resolve(cwd, configPath);
+  let text: string;
+  try {
+    text = await readFile(absolutePath, "utf8");
+  } catch (error) {
+    throw new OutcomeError(
+      "NOT_FOUND",
+      `Configuration not found: ${absolutePath}`,
+      {
+        detail: error instanceof Error ? error.message : String(error),
+      },
+    );
+  }
+  return { path: absolutePath, config: parseConfigText(text, absolutePath) };
+}
+
+export function createDefaultConfig(
+  projectName: string,
+  repository?: string,
+): PipelineConfig {
+  return PipelineConfigSchema.parse({
+    schemaVersion: 1,
+    pipelineVersion: "0.1.0",
+    project: {
+      name: projectName,
+      defaultBranch: "main",
+      ...(repository ? { repository } : {}),
+    },
+    commands: {},
+    reviews: {
+      namespaces: [{ name: "general", paths: ["**"], required: true }],
+    },
+    github: { requiredChecks: [], humanApprovers: [] },
+    roles: {
+      triagers: [],
+      planners: [],
+      planCheckers: [],
+      builders: [],
+      reviewers: [],
+      ciHealers: [],
+      shippers: [],
+      deployers: [],
+      releasers: [],
+    },
+    issuePolicy: {
+      allowAgentClose: false,
+      claimTtlSeconds: 900,
+      maxClockSkewSeconds: 30,
+    },
+    pullRequestPolicy: {
+      requireIndependentReview: true,
+      requireResolvedConversations: true,
+    },
+    controlPlanePaths: [
+      ".agent-pipeline.yml",
+      ".github/**",
+      "CLAUDE.md",
+      "docs/adr/**",
+    ],
+    highRiskPaths: [],
+    merge: { strategy: "squash", requireQueue: false },
+    ciHealing: { flakyChecks: [], optionalGatingChecks: [], maxReruns: 1 },
+    deployment: { evidenceChecks: [], healthChecks: [] },
+    release: {
+      requireHumanAuthorization: true,
+      authorizationLabel: "release:authorized",
+    },
+  });
+}
+
+export function configToYaml(config: PipelineConfig): string {
+  return YAML.stringify(config, { lineWidth: 0 });
+}

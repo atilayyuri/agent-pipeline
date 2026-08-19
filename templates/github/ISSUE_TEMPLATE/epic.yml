@@ -1,0 +1,29 @@
+name: Epic outcome
+description: Propose a multi-issue outcome that requires dependency planning
+title: "epic: "
+labels:
+  - status:needs-triage
+  - type:epic
+body:
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Product outcome
+      description: Describe the complete observable outcome rather than implementation steps.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Epic acceptance criteria
+      placeholder: |
+        - [ ] End-to-end outcome one
+        - [ ] End-to-end outcome two
+    validations:
+      required: true
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Constraints and human decisions
+    validations:
+      required: true

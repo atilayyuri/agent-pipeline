@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "checks": [
+    {
+      "id": "adapter",
+      "context": "REPLACE_WITH_OBSERVED_ADAPTER_CHECK",
+      "workflow": ".github/workflows/adapter-validation.yml",
+      "mergeGroup": true,
+      "rulesetRequired": true
+    },
+    {
+      "id": "evidence",
+      "context": "REPLACE_WITH_OBSERVED_EVIDENCE_CHECK",
+      "workflow": ".github/workflows/evidence-validation.yml",
+      "mergeGroup": false,
+      "rulesetRequired": false
+    },
+    {
+      "id": "required-ci",
+      "context": "REPLACE_WITH_OBSERVED_REQUIRED_CI_CHECK",
+      "workflow": ".github/workflows/required-ci.yml",
+      "mergeGroup": true,
+      "rulesetRequired": true
+    },
+    {
+      "id": "control-plane",
+      "context": "REPLACE_WITH_OBSERVED_CONTROL_PLANE_CHECK",
+      "workflow": ".github/workflows/control-plane-approval.yml",
+      "mergeGroup": false,
+      "rulesetRequired": false
+    },
+    {
+      "id": "policy-scope",
+      "context": "REPLACE_WITH_OBSERVED_POLICY_SCOPE_CHECK",
+      "workflow": ".github/workflows/policy-scope-validation.yml",
+      "mergeGroup": false,
+      "rulesetRequired": false
+    },
+    {
+      "id": "pr-policy",
+      "context": "REPLACE_WITH_OBSERVED_PR_POLICY_CHECK",
+      "workflow": ".github/workflows/pr-policy.yml",
+      "mergeGroup": false,
+      "rulesetRequired": false
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+name: Product change
+description: Propose a feature or maintenance outcome
+title: "feat: "
+labels:
+  - status:needs-triage
+  - type:feature
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Desired outcome
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      placeholder: |
+        - [ ] Observable outcome one
+        - [ ] Observable outcome two
+    validations:
+      required: true
+  - type: textarea
+    id: boundaries
+    attributes:
+      label: Boundaries and non-goals
+    validations:
+      required: true

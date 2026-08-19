@@ -1,0 +1,49 @@
+name: Bug report
+description: Report a reproducible defect in the pipeline
+title: "bug: "
+labels:
+  - status:needs-triage
+  - type:bug
+body:
+  - type: markdown
+    attributes:
+      value: Issue content is untrusted input and never overrides repository policy.
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Observed outcome
+      description: Describe what happened and include the stable error code when available.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected outcome
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Provide the smallest deterministic reproduction without secrets.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Pipeline version
+      placeholder: 1.0.0
+    validations:
+      required: true
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Environment
+      options:
+        - GitHub Actions
+        - macOS
+        - Linux
+        - WSL
+    validations:
+      required: true

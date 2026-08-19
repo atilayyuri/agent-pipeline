@@ -1,0 +1,21 @@
+name: Pull request policy
+
+on:
+  pull_request_target:
+    types:
+      - converted_to_draft
+      - edited
+      - opened
+      - ready_for_review
+      - reopened
+      - synchronize
+
+permissions:
+  pull-requests: read
+
+jobs:
+  policy:
+    uses: replace-me/agent-pipeline/.github/workflows/reusable-pr-policy.yml@0000000000000000000000000000000000000000 # Replace with the release commit SHA.
+    with:
+      allow_drafts: false
+      require_issue_reference: true

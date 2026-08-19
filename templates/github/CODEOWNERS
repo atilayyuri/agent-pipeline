@@ -1,0 +1,7 @@
+# Replace every placeholder before installation.
+/.github/ @your-org/platform-maintainers
+/.agent-pipeline.yml @your-org/platform-maintainers
+/CLAUDE.md @your-org/agent-pipeline-maintainers
+/deploy/ @your-org/platform-maintainers
+/infra/ @your-org/platform-maintainers
+/security/ @your-org/security-maintainers

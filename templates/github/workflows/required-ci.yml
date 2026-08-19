@@ -1,0 +1,62 @@
+name: Required CI
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: required-ci-caller-${{ github.repository }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out immutable source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify backend
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          make backend-ci
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out immutable source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify frontend
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          make frontend-ci
+
+  required-ci:
+    name: Required CI
+    needs:
+      - backend
+      - frontend
+    if: always()
+    uses: replace-me/agent-pipeline/.github/workflows/reusable-required-ci.yml@0000000000000000000000000000000000000000 # Replace with the release commit SHA.
+    with:
+      event_name: ${{ github.event_name }}
+      expected_sha: ${{ github.event.pull_request.head.sha || github.sha }}
+      git_ref: ${{ github.ref }}
+      require_merge_queue: true
+      results_json: ${{ toJSON(needs) }}

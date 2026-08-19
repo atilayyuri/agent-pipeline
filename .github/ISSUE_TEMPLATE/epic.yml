@@ -1,0 +1,28 @@
+name: Epic outcome
+description: Propose a multi-issue pipeline outcome
+title: "epic: "
+labels:
+  - status:needs-triage
+  - type:epic
+body:
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Product outcome
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Epic acceptance criteria
+      placeholder: |
+        - [ ] End-to-end outcome one
+        - [ ] End-to-end outcome two
+    validations:
+      required: true
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Constraints and human decisions
+    validations:
+      required: true

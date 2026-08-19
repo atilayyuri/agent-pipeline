@@ -1,0 +1,140 @@
+{
+  "schemaVersion": 1,
+  "labels": [
+    {
+      "name": "status:needs-triage",
+      "color": "D4C5F9",
+      "description": "Awaiting deterministic triage"
+    },
+    {
+      "name": "status:ready-for-human",
+      "color": "FBCA04",
+      "description": "Waiting for a human product or architecture decision"
+    },
+    {
+      "name": "status:ready-for-agent",
+      "color": "0E8A16",
+      "description": "Accepted and ready for autonomous implementation"
+    },
+    {
+      "name": "status:claimed",
+      "color": "1D76DB",
+      "description": "Claimed by an implementation lane"
+    },
+    {
+      "name": "status:planned",
+      "color": "C5DEF5",
+      "description": "Implementation plan validated"
+    },
+    {
+      "name": "status:building",
+      "color": "0052CC",
+      "description": "Implementation is in progress"
+    },
+    {
+      "name": "status:review",
+      "color": "5319E7",
+      "description": "Awaiting independent review"
+    },
+    {
+      "name": "status:repair",
+      "color": "D93F0B",
+      "description": "Returning review findings to the builder"
+    },
+    {
+      "name": "status:ci-healing",
+      "color": "BFD4F2",
+      "description": "Recovering a classified transient CI failure"
+    },
+    {
+      "name": "status:ready-to-ship",
+      "color": "0E8A16",
+      "description": "All deterministic merge gates have passed"
+    },
+    {
+      "name": "status:merge-queued",
+      "color": "006B75",
+      "description": "Accepted by the protected merge queue"
+    },
+    {
+      "name": "status:merged",
+      "color": "6F42C1",
+      "description": "Merged through the configured protected path"
+    },
+    {
+      "name": "status:parked",
+      "color": "B60205",
+      "description": "Waiting because deterministic progress is blocked"
+    },
+    {
+      "name": "type:bug",
+      "color": "D73A4A",
+      "description": "Defect in existing behavior"
+    },
+    {
+      "name": "type:feature",
+      "color": "A2EEEF",
+      "description": "New user-facing capability"
+    },
+    {
+      "name": "type:maintenance",
+      "color": "C5DEF5",
+      "description": "Engineering maintenance"
+    },
+    {
+      "name": "type:architecture",
+      "color": "BFDADC",
+      "description": "Architecture or control-plane decision"
+    },
+    {
+      "name": "type:epic",
+      "color": "3E4B9E",
+      "description": "Multi-issue outcome with a validated dependency plan"
+    },
+    {
+      "name": "priority:p0",
+      "color": "8B0000",
+      "description": "Critical and immediately actionable"
+    },
+    {
+      "name": "priority:p1",
+      "color": "D93F0B",
+      "description": "High priority"
+    },
+    {
+      "name": "priority:p2",
+      "color": "FBCA04",
+      "description": "Normal priority"
+    },
+    {
+      "name": "priority:p3",
+      "color": "C2E0C6",
+      "description": "Low priority"
+    },
+    {
+      "name": "review:required",
+      "color": "5319E7",
+      "description": "Independent SHA-bound review is required"
+    },
+    {
+      "name": "review:changes-requested",
+      "color": "D93F0B",
+      "description": "Routes current review findings back to repair"
+    },
+    {
+      "name": "review:human-required",
+      "color": "FBCA04",
+      "description": "Requires an authorized human review decision"
+    },
+    {
+      "name": "control-plane",
+      "color": "7057FF",
+      "description": "Changes workflow, policy, CI, security, or deployment authority"
+    },
+    {
+      "name": "release:authorized",
+      "color": "0E8A16",
+      "description": "Human authorization for the configured production release"
+    }
+  ]
+}

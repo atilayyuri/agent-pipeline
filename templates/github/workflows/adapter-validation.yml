@@ -1,0 +1,22 @@
+name: Adapter validation
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  adapter:
+    uses: replace-me/agent-pipeline/.github/workflows/reusable-adapter-validation.yml@0000000000000000000000000000000000000000 # Replace with the release commit SHA.
+    with:
+      event_name: ${{ github.event_name }}
+      expected_sha: ${{ github.event.pull_request.head.sha || github.sha }}
+      pipeline_version: 1.0.0 # Replace with the exact matching CLI release.
+    secrets:
+      registry_token: ${{ secrets.PIPELINE_REGISTRY_TOKEN }}

@@ -1,6 +1,6 @@
 node_modules/
+.venv/
 dist/
 coverage/
 .agent-pipeline/
 *.log
-

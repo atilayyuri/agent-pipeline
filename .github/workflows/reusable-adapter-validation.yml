@@ -1,0 +1,108 @@
+name: Reusable adapter validation
+
+on:
+  workflow_call:
+    inputs:
+      adapter_path:
+        description: Repository-relative adapter path
+        required: false
+        type: string
+        default: .agent-pipeline.yml
+      event_name:
+        description: Caller event name
+        required: true
+        type: string
+      expected_sha:
+        description: Full SHA whose adapter is being validated
+        required: true
+        type: string
+      pipeline_version:
+        description: Exact published @ai-native-pipeline/cli version
+        required: true
+        type: string
+      registry_url:
+        description: npm-compatible registry URL
+        required: false
+        type: string
+        default: https://registry.npmjs.org
+    secrets:
+      registry_token:
+        description: Optional read token for a private package registry
+        required: false
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: adapter-validation-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate adapter
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      ADAPTER_PATH: ${{ inputs.adapter_path }}
+      EVENT_NAME: ${{ inputs.event_name }}
+      EXPECTED_SHA: ${{ inputs.expected_sha }}
+      PIPELINE_VERSION: ${{ inputs.pipeline_version }}
+    steps:
+      - name: Check out immutable source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.expected_sha }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          registry-url: ${{ inputs.registry_url }}
+
+      - name: Validate inputs
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ "$PIPELINE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {
+            echo "::error::pipeline_version must be an exact semantic version"
+            exit 2
+          }
+          [[ "$EVENT_NAME" == "pull_request" || "$EVENT_NAME" == "merge_group" || "$EVENT_NAME" == "push" ]] || {
+            echo "::error::Unsupported adapter validation event: $EVENT_NAME"
+            exit 2
+          }
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::expected_sha must be a full lowercase Git commit SHA"
+            exit 2
+          }
+          [[ "$ADAPTER_PATH" != /* && "$ADAPTER_PATH" != *".."* ]] || {
+            echo "::error::adapter_path must be a safe repository-relative path"
+            exit 2
+          }
+          [[ -f "$ADAPTER_PATH" ]] || {
+            echo "::error file=$ADAPTER_PATH::Adapter file does not exist"
+            exit 3
+          }
+
+      - name: Install the pinned pipeline CLI without lifecycle scripts
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.registry_token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          npm install \
+            --ignore-scripts \
+            --no-audit \
+            --no-save \
+            --prefix "$RUNNER_TEMP/agent-pipeline-cli" \
+            "@ai-native-pipeline/cli@${PIPELINE_VERSION}"
+
+      - name: Validate adapter against the published contract
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          "$RUNNER_TEMP/agent-pipeline-cli/node_modules/.bin/agent-pipeline" \
+            config validate \
+            --config "$ADAPTER_PATH"

@@ -1,0 +1,139 @@
+schemaVersion: 1
+pipelineVersion: "1.0.0"
+
+project:
+  name: FastAPI and React reference monorepo
+  defaultBranch: main
+
+commands:
+  backend-ci:
+    run:
+      - make
+      - backend-ci
+    timeoutSeconds: 1200
+    when: changed
+    paths:
+      - backend/**
+    required: true
+  structural-smoke:
+    run:
+      - make
+      - structural-smoke
+    timeoutSeconds: 60
+    when: always
+    paths:
+      - "**"
+    required: true
+  container-build:
+    run:
+      - make
+      - container-build
+    timeoutSeconds: 1800
+    when: manual
+    paths:
+      - backend/Dockerfile
+      - frontend/Dockerfile
+      - compose.yml
+    required: false
+  frontend-ci:
+    run:
+      - make
+      - frontend-ci
+    timeoutSeconds: 1200
+    when: changed
+    paths:
+      - frontend/**
+    required: true
+
+reviews:
+  namespaces:
+    - name: backend
+      paths:
+        - backend/**
+      required: true
+    - name: frontend
+      paths:
+        - frontend/**
+      required: true
+    - name: platform
+      paths:
+        - .github/**
+        - .agent-pipeline.yml
+        - deploy/**
+        - Makefile
+      required: true
+    - name: general
+      paths:
+        - "**"
+      required: true
+
+github:
+  requiredChecks:
+    - REPLACE_WITH_OBSERVED_REQUIRED_CI_CHECK
+    - REPLACE_WITH_OBSERVED_EVIDENCE_CHECK
+    - REPLACE_WITH_OBSERVED_PR_POLICY_CHECK
+    - REPLACE_WITH_OBSERVED_CONTROL_PLANE_CHECK
+    - REPLACE_WITH_OBSERVED_POLICY_SCOPE_CHECK
+  humanApprovers:
+    - release-manager
+
+roles:
+  triagers:
+    - triage-bot
+  planners:
+    - planner-bot
+  planCheckers:
+    - plan-checker-bot
+  builders:
+    - builder-bot
+  reviewers:
+    - reviewer-bot
+  ciHealers:
+    - ci-healer-bot
+  shippers:
+    - shipper-bot
+  deployers:
+    - deployer-bot
+  releasers:
+    - release-manager
+
+issuePolicy:
+  allowAgentClose: false
+  claimTtlSeconds: 900
+  maxClockSkewSeconds: 30
+
+pullRequestPolicy:
+  requireIndependentReview: true
+  requireResolvedConversations: true
+
+controlPlanePaths:
+  - .github/**
+  - .agent-pipeline.yml
+  - CLAUDE.md
+  - deploy/**
+  - Makefile
+
+highRiskPaths:
+  - backend/app/auth/**
+  - deploy/production/**
+
+merge:
+  strategy: squash
+  requireQueue: true
+
+ciHealing:
+  flakyChecks: []
+  optionalGatingChecks: []
+  maxReruns: 1
+
+deployment:
+  evidenceChecks:
+    - REPLACE_WITH_OBSERVED_EVIDENCE_CHECK
+  healthChecks:
+    - make up
+    - make smoke-api
+    - make smoke-web
+
+release:
+  requireHumanAuthorization: true
+  authorizationLabel: release:authorized

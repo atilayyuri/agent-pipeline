@@ -1,0 +1,194 @@
+import { strict as assert } from "node:assert";
+import { spawnSync } from "node:child_process";
+import { dirname, join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { evaluateBashHook } from "./bash-policy.mjs";
+
+const root = dirname(dirname(fileURLToPath(import.meta.url)));
+const hook = join(root, "scripts", "enforce-bash.mjs");
+
+function event(agentType, command) {
+  return {
+    hook_event_name: "PreToolUse",
+    tool_name: "Bash",
+    agent_type: agentType,
+    tool_input: { command },
+  };
+}
+
+const policyCases = [
+  [
+    "allows triager inspection",
+    event("agent-pipeline:triager", "agent-pipeline triage inspect --issue 7"),
+    true,
+  ],
+  [
+    "allows triager application",
+    event(
+      "agent-pipeline:triager",
+      "agent-pipeline triage apply --issue 7 --state ready-for-agent",
+    ),
+    true,
+  ],
+  [
+    "denies direct gh",
+    event("agent-pipeline:triager", "gh issue edit 7 --add-label ready"),
+    false,
+  ],
+  [
+    "denies git commit",
+    event("agent-pipeline:triager", "git commit -am 'bypass'"),
+    false,
+  ],
+  [
+    "denies a wrong-role CLI command",
+    event(
+      "agent-pipeline:triager",
+      "agent-pipeline ship enqueue --pr 4 --sha a",
+    ),
+    false,
+  ],
+  [
+    "allows reviewer scope",
+    event("agent-pipeline:reviewer", "agent-pipeline review scope --pr 4"),
+    true,
+  ],
+  [
+    "denies shell chaining",
+    event("agent-pipeline:reviewer", "git status && gh pr merge 4"),
+    false,
+  ],
+  [
+    "denies newline chaining",
+    event("agent-pipeline:reviewer", "git status\ngh pr merge 4"),
+    false,
+  ],
+  [
+    "allows builder verification",
+    event(
+      "agent-pipeline:builder",
+      "agent-pipeline verify commands --output evidence.json",
+    ),
+    true,
+  ],
+  [
+    "denies a repository CLI spoof",
+    event(
+      "agent-pipeline:builder",
+      "./agent-pipeline verify commands --output evidence.json",
+    ),
+    false,
+  ],
+  [
+    "denies git push",
+    event("agent-pipeline:builder", "git push --force"),
+    false,
+  ],
+  [
+    "denies a policy bypass option",
+    event(
+      "agent-pipeline:builder",
+      "agent-pipeline repository doctor --allow-dirty",
+    ),
+    false,
+  ],
+  [
+    "denies a policy bypass assignment",
+    event(
+      "agent-pipeline:builder",
+      "agent-pipeline repository doctor --allow-dirty=true",
+    ),
+    false,
+  ],
+  [
+    "denies alternate policy configuration",
+    event(
+      "agent-pipeline:builder",
+      "agent-pipeline build prepare --issue 4 --config weakened.yml",
+    ),
+    false,
+  ],
+  [
+    "denies git output files",
+    event("agent-pipeline:reviewer", "git diff --output=stolen.patch"),
+    false,
+  ],
+  [
+    "denies remote mutation suffixes",
+    event(
+      "agent-pipeline:reviewer",
+      "git remote -v add attacker https://example.invalid/repo",
+    ),
+    false,
+  ],
+  [
+    "allows shipper enqueue",
+    event(
+      "agent-pipeline:shipper",
+      "agent-pipeline ship enqueue --pr 4 --sha aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ),
+    true,
+  ],
+  [
+    "denies curl",
+    event(
+      "agent-pipeline:shipper",
+      "curl -X POST https://api.github.com/repos/o/r/merges",
+    ),
+    false,
+  ],
+  [
+    "does not govern main-thread Bash",
+    event(undefined, "git commit -am 'not governed by plugin role hook'"),
+    true,
+  ],
+];
+
+for (const [name, input, expected] of policyCases) {
+  test(name, () => {
+    const decision = evaluateBashHook(input);
+    assert.equal(decision.allowed, expected, decision.reason);
+  });
+}
+
+test("hook exits 2 for malformed JSON", () => {
+  const result = spawnSync(process.execPath, [hook], {
+    input: "{not-json",
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /malformed PreToolUse JSON input/);
+});
+
+test("hook exits 2 for malformed event", () => {
+  const result = spawnSync(process.execPath, [hook], {
+    input: "{}",
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /Malformed Bash PreToolUse hook event/);
+});
+
+test("hook exits 2 for denied commands", () => {
+  const result = spawnSync(process.execPath, [hook], {
+    input: JSON.stringify(event("agent-pipeline:reviewer", "gh pr merge 4")),
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /Blocked:/);
+});
+
+test("hook exits 0 for allowed commands", () => {
+  const result = spawnSync(process.execPath, [hook], {
+    input: JSON.stringify(
+      event("agent-pipeline:reviewer", "agent-pipeline review scope --pr 4"),
+    ),
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 0);
+});
+
+test("policy case inventory remains complete", () => {
+  assert.equal(policyCases.length, 19);
+});

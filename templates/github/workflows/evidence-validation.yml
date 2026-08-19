@@ -1,0 +1,44 @@
+name: Evidence validation caller
+
+on:
+  workflow_call:
+    inputs:
+      artifact_name:
+        required: false
+        type: string
+        default: verification-evidence
+      expected_sha:
+        required: true
+        type: string
+      pipeline_version:
+        required: true
+        type: string
+      source_conclusion:
+        required: true
+        type: string
+      source_event_name:
+        required: true
+        type: string
+      source_run_id:
+        required: true
+        type: number
+    secrets:
+      registry_token:
+        required: false
+
+permissions:
+  actions: read
+  packages: read
+
+jobs:
+  validate:
+    uses: replace-me/agent-pipeline/.github/workflows/reusable-evidence-validation.yml@0000000000000000000000000000000000000000 # Replace with the release commit SHA.
+    with:
+      artifact_name: ${{ inputs.artifact_name }}
+      event_name: ${{ inputs.source_event_name }}
+      expected_sha: ${{ inputs.expected_sha }}
+      pipeline_version: ${{ inputs.pipeline_version }}
+      source_conclusion: ${{ inputs.source_conclusion }}
+      source_run_id: ${{ inputs.source_run_id }}
+    secrets:
+      registry_token: ${{ secrets.registry_token }}

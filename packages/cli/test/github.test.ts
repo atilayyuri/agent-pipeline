@@ -1,0 +1,204 @@
+import { describe, expect, it } from "vitest";
+import { GitHubAdapter } from "../src/github.js";
+import { FakeProcessRunner } from "../src/process.js";
+import { result } from "./helpers.js";
+
+describe("GitHub adapter contracts", () => {
+  it("invokes only gh and validates pull request shapes", async () => {
+    const runner = new FakeProcessRunner([
+      result(
+        JSON.stringify({
+          number: 9,
+          title: "PR",
+          body: "untrusted",
+          state: "open",
+          user: { login: "builder" },
+          labels: [],
+          draft: false,
+          head: { sha: "a".repeat(40), ref: "feature" },
+          base: { sha: "b".repeat(40), ref: "main" },
+        }),
+      ),
+    ]);
+    const github = new GitHubAdapter(runner, "owner/repo", ".");
+    expect(await github.getPullRequest(9)).toMatchObject({
+      headSha: "a".repeat(40),
+      baseSha: "b".repeat(40),
+    });
+    expect(runner.requests[0]?.command).toBe("gh");
+    expect(runner.requests[0]?.args).toEqual([
+      "api",
+      "repos/owner/repo/pulls/9",
+    ]);
+  });
+
+  it("fails closed on malformed GitHub JSON", async () => {
+    const github = new GitHubAdapter(
+      new FakeProcessRunner([result('{"number":"nine"}')]),
+      "owner/repo",
+      ".",
+    );
+    await expect(github.getIssue(9)).rejects.toThrow(/failed validation/);
+  });
+
+  it("classifies transient gh failures", async () => {
+    const github = new GitHubAdapter(
+      new FakeProcessRunner([
+        result("", 1, "HTTP 503 temporarily unavailable"),
+      ]),
+      "owner/repo",
+      ".",
+    );
+    await expect(github.currentActor()).rejects.toMatchObject({
+      outcome: { code: "TRANSIENT", retryable: true },
+    });
+  });
+
+  it("traverses an immutable diff beyond the REST 3000-file cap", async () => {
+    const files = Array.from({ length: 3001 }, (_, index) => ({
+      path: `src/file-${index}.ts`,
+      mode: "100644",
+      type: "blob",
+      sha: "1".repeat(40),
+    }));
+    const changed = files.map((entry) => ({ ...entry, sha: "2".repeat(40) }));
+    const runner = new FakeProcessRunner([
+      result(JSON.stringify({ tree: { sha: "a".repeat(40) } })),
+      result(JSON.stringify({ tree: { sha: "b".repeat(40) } })),
+      result(JSON.stringify({ truncated: false, tree: files })),
+      result(JSON.stringify({ truncated: false, tree: changed })),
+    ]);
+    const github = new GitHubAdapter(runner, "owner/repo", ".");
+    const paths = await github.listChangedFilesComplete(
+      "c".repeat(40),
+      "d".repeat(40),
+    );
+    expect(paths).toHaveLength(3001);
+    expect(
+      runner.requests.some((request) =>
+        request.args?.some((argument) => argument.includes("/pulls/")),
+      ),
+    ).toBe(false);
+  });
+
+  it("fails closed if GitHub truncates any tree", async () => {
+    const runner = new FakeProcessRunner([
+      result(JSON.stringify({ tree: { sha: "a".repeat(40) } })),
+      result(JSON.stringify({ tree: { sha: "b".repeat(40) } })),
+      result(JSON.stringify({ truncated: true, tree: [] })),
+      result(JSON.stringify({ truncated: false, tree: [] })),
+    ]);
+    const github = new GitHubAdapter(runner, "owner/repo", ".");
+    await expect(
+      github.listChangedFilesComplete("c".repeat(40), "d".repeat(40)),
+    ).rejects.toMatchObject({ outcome: { code: "BLOCKED" } });
+  });
+
+  it("uses additive label mutation and verifies read-back", async () => {
+    const runner = new FakeProcessRunner([
+      result("{}"),
+      result(
+        JSON.stringify({
+          number: 4,
+          title: "Issue",
+          body: "",
+          state: "open",
+          user: { login: "reporter" },
+          labels: [{ name: "status:claimed" }],
+        }),
+      ),
+    ]);
+    const github = new GitHubAdapter(runner, "owner/repo", ".");
+    await github.addIssueLabels(4, ["status:claimed"]);
+    expect(runner.requests[0]?.args).toContain("POST");
+    expect(runner.requests[0]?.args?.join(" ")).toContain("/labels");
+    expect(runner.requests[0]?.input).toBe(
+      JSON.stringify({ labels: ["status:claimed"] }),
+    );
+  });
+
+  it("passes the full expected head to gh merge", async () => {
+    const sha = "a".repeat(40);
+    const runner = new FakeProcessRunner([
+      result(""),
+      result(
+        JSON.stringify({
+          number: 9,
+          title: "PR",
+          body: "",
+          state: "open",
+          user: { login: "builder" },
+          labels: [],
+          draft: false,
+          auto_merge: {},
+          head: { sha, ref: "feature" },
+          base: { sha: "b".repeat(40), ref: "main" },
+        }),
+      ),
+    ]);
+    const github = new GitHubAdapter(runner, "owner/repo", ".");
+    await github.mergeWithExpectedHead(9, "squash", sha, false);
+    expect(runner.requests[0]?.args).toEqual([
+      "pr",
+      "merge",
+      "9",
+      "--repo",
+      "owner/repo",
+      "--auto",
+      "--match-head-commit",
+      sha,
+      "--squash",
+    ]);
+  });
+
+  it("classifies an unconfirmed write as UNKNOWN", async () => {
+    const github = new GitHubAdapter(
+      new FakeProcessRunner([result("", 1, "connection reset")]),
+      "owner/repo",
+      ".",
+    );
+    await expect(
+      github.addIssueLabels(4, ["status:claimed"]),
+    ).rejects.toMatchObject({
+      outcome: { code: "UNKNOWN", retryable: false },
+    });
+  });
+
+  it("counts unresolved review threads across all GraphQL pages", async () => {
+    const github = new GitHubAdapter(
+      new FakeProcessRunner([
+        result(
+          JSON.stringify([
+            {
+              data: {
+                repository: {
+                  pullRequest: {
+                    reviewThreads: {
+                      nodes: [{ isResolved: false }, { isResolved: true }],
+                      pageInfo: { hasNextPage: true, endCursor: "cursor" },
+                    },
+                  },
+                },
+              },
+            },
+            {
+              data: {
+                repository: {
+                  pullRequest: {
+                    reviewThreads: {
+                      nodes: [{ isResolved: false }],
+                      pageInfo: { hasNextPage: false, endCursor: null },
+                    },
+                  },
+                },
+              },
+            },
+          ]),
+        ),
+      ]),
+      "owner/repo",
+      ".",
+    );
+    expect(await github.unresolvedConversationCount(7)).toBe(2);
+  });
+});

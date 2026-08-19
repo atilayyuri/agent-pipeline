@@ -1,0 +1,99 @@
+name: Reusable required CI aggregation
+
+on:
+  workflow_call:
+    inputs:
+      allowed_skipped_jobs_json:
+        description: JSON array of dependency job IDs allowed to be skipped
+        required: false
+        type: string
+        default: "[]"
+      event_name:
+        description: Caller event name
+        required: true
+        type: string
+      expected_sha:
+        description: Full SHA being aggregated
+        required: true
+        type: string
+      git_ref:
+        description: Caller Git ref
+        required: true
+        type: string
+      require_merge_queue:
+        description: Whether repository policy requires merge queue
+        required: false
+        type: boolean
+        default: false
+      results_json:
+        description: Caller expression toJSON(needs)
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: required-ci-${{ github.repository }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  aggregate:
+    name: Aggregate required checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      ALLOWED_SKIPPED_JOBS_JSON: ${{ inputs.allowed_skipped_jobs_json }}
+      EVENT_NAME: ${{ inputs.event_name }}
+      EXPECTED_SHA: ${{ inputs.expected_sha }}
+      GIT_REF: ${{ inputs.git_ref }}
+      REQUIRE_MERGE_QUEUE: ${{ inputs.require_merge_queue }}
+      RESULTS_JSON: ${{ inputs.results_json }}
+    steps:
+      - name: Require every dependency to succeed
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+
+          try:
+              results = json.loads(os.environ["RESULTS_JSON"])
+              allowed_skips = json.loads(os.environ["ALLOWED_SKIPPED_JOBS_JSON"])
+          except json.JSONDecodeError as error:
+              raise SystemExit(f"CI aggregation input is malformed: {error}")
+
+          if not isinstance(results, dict) or not results:
+              raise SystemExit("CI aggregation requires at least one dependency job")
+          if not isinstance(allowed_skips, list) or any(not isinstance(job, str) for job in allowed_skips):
+              raise SystemExit("allowed_skipped_jobs_json must be an array of job IDs")
+
+          event_name = os.environ["EVENT_NAME"]
+          if event_name not in {"pull_request", "merge_group", "push"}:
+              raise SystemExit(f"unsupported required CI event: {event_name}")
+          if not re.fullmatch(r"[0-9a-f]{40}", os.environ["EXPECTED_SHA"]):
+              raise SystemExit("expected_sha must be a full lowercase Git commit SHA")
+          if event_name == "merge_group" and not os.environ["GIT_REF"].startswith(
+              "refs/heads/gh-readonly-queue/"
+          ):
+              raise SystemExit("merge_group must run on a GitHub merge-queue ref")
+          if (
+              os.environ["REQUIRE_MERGE_QUEUE"] == "true"
+              and event_name == "merge_group"
+              and allowed_skips
+          ):
+              raise SystemExit("merge-group aggregation cannot allow skipped required jobs")
+
+          failures = []
+          for job, details in results.items():
+              result = details.get("result") if isinstance(details, dict) else None
+              if result == "success":
+                  continue
+              if result == "skipped" and job in allowed_skips:
+                  continue
+              failures.append(f"{job}={result or 'unknown'}")
+          if failures:
+              raise SystemExit("Required CI did not succeed: " + ", ".join(failures))
+          print("All required CI dependency jobs succeeded.")
+          PY

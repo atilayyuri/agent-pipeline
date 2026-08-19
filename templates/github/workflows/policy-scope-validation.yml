@@ -1,0 +1,22 @@
+name: Base-policy scope validation
+
+on:
+  pull_request_target:
+    types:
+      - opened
+      - ready_for_review
+      - reopened
+      - synchronize
+
+permissions:
+  contents: read
+  packages: read
+  pull-requests: read
+
+jobs:
+  policy-scope:
+    uses: replace-me/agent-pipeline/.github/workflows/reusable-policy-scope-validation.yml@0000000000000000000000000000000000000000 # Replace with the release commit SHA.
+    with:
+      pipeline_version: 1.0.0 # Replace with the exact matching CLI release.
+    secrets:
+      registry_token: ${{ secrets.PIPELINE_REGISTRY_TOKEN }}

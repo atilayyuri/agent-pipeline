@@ -1,0 +1,137 @@
+name: Reusable control-plane approval
+
+on:
+  workflow_call:
+    inputs:
+      approval_environment:
+        description: GitHub environment protected by human reviewers
+        required: false
+        type: string
+        default: control-plane-approval
+      control_plane_paths_json:
+        description: JSON array of repository-relative glob patterns
+        required: false
+        type: string
+        default: '[".github/**",".agent-pipeline.yml","CLAUDE.md","plugin/**","packages/cli/src/contracts/**","docs/operations/**"]'
+      pull_request_number:
+        description: Pull request number; defaults to the triggering pull request
+        required: false
+        type: number
+        default: 0
+    outputs:
+      control_plane_changed:
+        description: Whether a protected path changed
+        value: ${{ jobs.detect.outputs.changed }}
+      changed_files:
+        description: JSON array of protected files that changed
+        value: ${{ jobs.detect.outputs.changed_files }}
+
+permissions:
+  pull-requests: read
+
+concurrency:
+  group: control-plane-${{ github.repository }}-${{ inputs.pull_request_number || github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  detect:
+    name: Detect control-plane changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      changed: ${{ steps.detect.outputs.changed }}
+      changed_files: ${{ steps.detect.outputs.changed_files }}
+    steps:
+      - name: Detect protected paths
+        id: detect
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          CONTROL_PLANE_PATHS_JSON: ${{ inputs.control_plane_paths_json }}
+          INPUT_PULL_REQUEST_NUMBER: ${{ inputs.pull_request_number }}
+        with:
+          script: |
+            const prNumber = Number(process.env.INPUT_PULL_REQUEST_NUMBER) || context.payload.pull_request?.number;
+            if (!Number.isInteger(prNumber) || prNumber <= 0) {
+              core.setFailed("A pull request number is required.");
+              return;
+            }
+
+            let patterns;
+            try {
+              patterns = JSON.parse(process.env.CONTROL_PLANE_PATHS_JSON);
+            } catch {
+              core.setFailed("control_plane_paths_json must be valid JSON.");
+              return;
+            }
+            if (!Array.isArray(patterns) || patterns.length === 0 || patterns.some((value) => typeof value !== "string" || value.length === 0)) {
+              core.setFailed("control_plane_paths_json must be a non-empty array of strings.");
+              return;
+            }
+
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+              per_page: 100,
+            });
+            if (files.length >= 3000) {
+              core.setFailed("GitHub caps pull request file enumeration at 3,000 files; refusing an incomplete control-plane decision.");
+              return;
+            }
+
+            const toRegExp = (glob) => {
+              const escaped = glob.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+              return new RegExp(`^${escaped.replace(/\*\*/g, "\u0000").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]").replace(/\u0000/g, ".*")}$`);
+            };
+            const matchers = patterns.map(toRegExp);
+            const changedFiles = files.map(({ filename }) => filename).filter((filename) => matchers.some((matcher) => matcher.test(filename)));
+            core.setOutput("changed", changedFiles.length > 0 ? "true" : "false");
+            core.setOutput("changed_files", JSON.stringify(changedFiles));
+            await core.summary
+              .addHeading("Control-plane path detection")
+              .addRaw(changedFiles.length ? changedFiles.map((file) => `- \`${file}\``).join("\n") : "No protected paths changed.")
+              .write();
+
+  human-approval:
+    name: Human control-plane approval
+    needs: detect
+    if: needs.detect.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: ${{ inputs.approval_environment }}
+    steps:
+      - name: Record environment approval
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          echo "Protected control-plane changes passed the configured environment review."
+
+  enforce:
+    name: Enforce control-plane policy
+    needs:
+      - detect
+      - human-approval
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Fail closed
+        env:
+          APPROVAL_RESULT: ${{ needs.human-approval.result }}
+          CHANGED: ${{ needs.detect.outputs.changed }}
+          DETECTION_RESULT: ${{ needs.detect.result }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ "$DETECTION_RESULT" == "success" ]] || {
+            echo "::error::Control-plane change detection did not succeed"
+            exit 1
+          }
+          if [[ "$CHANGED" == "true" && "$APPROVAL_RESULT" != "success" ]]; then
+            echo "::error::Protected changes require approval through the configured GitHub environment"
+            exit 1
+          fi
+          if [[ "$CHANGED" != "true" && "$CHANGED" != "false" ]]; then
+            echo "::error::Control-plane change detection returned an unknown result"
+            exit 1
+          fi

@@ -1,0 +1,41 @@
+name: Pipeline change
+description: Propose a feature or maintenance change
+title: "feat: "
+labels:
+  - status:needs-triage
+  - type:feature
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: Describe the user or operator problem without prescribing implementation.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: List observable, testable outcomes.
+      placeholder: |
+        - [ ] Outcome one
+        - [ ] Outcome two
+    validations:
+      required: true
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Constraints and boundaries
+      description: Include compatibility, security, release, and out-of-scope constraints.
+    validations:
+      required: true
+  - type: dropdown
+    id: control-plane
+    attributes:
+      label: Does this change workflow or policy authority?
+      options:
+        - "No"
+        - "Yes"
+        - Unsure
+    validations:
+      required: true

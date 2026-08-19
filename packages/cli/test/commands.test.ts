@@ -1,0 +1,989 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { writeFile } from "node:fs/promises";
+import path from "node:path";
+import {
+  BuildRecordSchema,
+  ClaimRecordSchema,
+  ReviewVerdictSchema,
+  VerificationEvidenceSchema,
+  encodeArtifact,
+  evidenceDigest,
+} from "../src/artifacts.js";
+import {
+  executeCommand,
+  parseEvidence,
+  requiredCommands,
+  verifyEvidencePolicy,
+} from "../src/commands.js";
+import {
+  configDigest,
+  configToYaml,
+  type PipelineConfig,
+} from "../src/config.js";
+import type { ProcessRequest } from "../src/process.js";
+import {
+  cleanup,
+  result,
+  RoutingRunner,
+  testConfig,
+  workspace,
+} from "./helpers.js";
+
+const directories: string[] = [];
+const baseSha = "b".repeat(40);
+const headSha = "a".repeat(40);
+const baseTree = "c".repeat(40);
+const headTree = "d".repeat(40);
+
+afterEach(async () => {
+  await Promise.all(directories.splice(0).map(cleanup));
+});
+
+function policyConfig(overrides: Partial<PipelineConfig> = {}): PipelineConfig {
+  return testConfig({
+    commands: {
+      test: {
+        run: ["node", "--test"],
+        timeoutSeconds: 60,
+        when: "always",
+        paths: ["**"],
+        required: true,
+      },
+    },
+    ...overrides,
+  });
+}
+
+function policyRoute(
+  request: ProcessRequest,
+  config: PipelineConfig,
+): ReturnType<typeof result> | undefined {
+  const args = request.args ?? [];
+  if (request.command === "git" && args.join(" ") === "remote get-url origin") {
+    return result("https://github.com/owner/repo.git\n");
+  }
+  if (request.command !== "gh") return undefined;
+  const joined = args.join(" ");
+  if (joined === "api repos/owner/repo") {
+    return result(JSON.stringify({ default_branch: "main" }));
+  }
+  if (joined === "api repos/owner/repo/commits/main") {
+    return result(JSON.stringify({ sha: baseSha }));
+  }
+  if (
+    joined ===
+    `api repos/owner/repo/contents/.agent-pipeline.yml?ref=${baseSha}`
+  ) {
+    return result(
+      JSON.stringify({
+        type: "file",
+        encoding: "base64",
+        content: Buffer.from(configToYaml(config)).toString("base64"),
+        sha: "e".repeat(40),
+      }),
+    );
+  }
+  return undefined;
+}
+
+function prJson(
+  buildBody: string,
+  autoMerge: unknown = null,
+): Record<string, unknown> {
+  return {
+    number: 7,
+    title: "PR",
+    body: buildBody,
+    state: "open",
+    user: { login: "builder" },
+    labels: [],
+    draft: false,
+    auto_merge: autoMerge,
+    changed_files: 3001,
+    head: { sha: headSha, ref: "feature" },
+    base: { sha: baseSha, ref: "main" },
+  };
+}
+
+function evidence(config: PipelineConfig) {
+  const unsigned = {
+    version: 2 as const,
+    kind: "verification" as const,
+    sha: headSha,
+    issue: 9,
+    actor: "builder",
+    role: "builder" as const,
+    policySha: baseSha,
+    configDigest: configDigest(config),
+    commands: [
+      {
+        name: "test",
+        argv: ["node", "--test"],
+        exitCode: 0 as const,
+        durationMs: 10,
+        outputDigest: "f".repeat(64),
+      },
+    ],
+    createdAt: "2026-08-19T10:00:00.000Z",
+  };
+  return VerificationEvidenceSchema.parse({
+    ...unsigned,
+    digest: evidenceDigest(unsigned),
+  });
+}
+
+function shipRunner(
+  config: PipelineConfig,
+  currentActor = "shipper",
+  commitActors: string[] = [],
+  checkRuns: Array<Record<string, unknown>> = [
+    {
+      id: 1,
+      name: "test",
+      status: "completed",
+      conclusion: "success",
+    },
+  ],
+) {
+  const verification = evidence(config);
+  const historicalClaim = ClaimRecordSchema.parse({
+    version: 2,
+    kind: "claim",
+    action: "acquire",
+    issue: 9,
+    actor: "builder",
+    laneNonce: "11111111-1111-4111-8111-111111111111",
+    tokenNonce: "22222222-2222-4222-8222-222222222222",
+    createdAt: "2026-08-19T09:45:00.000Z",
+    expiresAt: "2026-08-19T10:00:00.000Z",
+    policySha: baseSha,
+    configDigest: configDigest(config),
+  });
+  const build = BuildRecordSchema.parse({
+    version: 1,
+    kind: "build-record",
+    issue: 9,
+    sha: headSha,
+    claimant: "builder",
+    builder: "builder",
+    laneNonce: "11111111-1111-4111-8111-111111111111",
+    claimTokenNonce: historicalClaim.tokenNonce,
+    policySha: baseSha,
+    configDigest: configDigest(config),
+    evidenceDigest: verification.digest,
+    createdAt: "2026-08-19T10:00:00.000Z",
+  });
+  const verdict = ReviewVerdictSchema.parse({
+    version: 2,
+    kind: "review-verdict",
+    sha: headSha,
+    actor: "reviewer",
+    role: "reviewer",
+    policySha: baseSha,
+    configDigest: configDigest(config),
+    namespace: "source",
+    verdict: "approve",
+    summary: "approved",
+    createdAt: "2026-08-19T10:01:00.000Z",
+  });
+  const comments = [
+    [
+      {
+        id: 1,
+        body: encodeArtifact("build-record", build),
+        created_at: "2026-08-19T09:59:00.000Z",
+        user: { login: "builder" },
+      },
+      {
+        id: 2,
+        body: encodeArtifact("verification", verification),
+        created_at: "2026-08-19T10:00:00.000Z",
+        user: { login: "builder" },
+      },
+      {
+        id: 3,
+        body: encodeArtifact("review-verdict", verdict),
+        created_at: "2026-08-19T10:01:00.000Z",
+        user: { login: "reviewer" },
+      },
+    ],
+  ];
+  const mutableComments = comments[0]!;
+  let prReads = 0;
+  const runner = new RoutingRunner((request) => {
+    const policy = policyRoute(request, config);
+    if (policy !== undefined) return policy;
+    const args = request.args ?? [];
+    const joined = args.join(" ");
+    if (joined === "api repos/owner/repo/pulls/7") {
+      prReads += 1;
+      return result(
+        JSON.stringify(
+          prJson(
+            `${encodeArtifact("build-record", build)}`,
+            prReads >= 3 ? {} : null,
+          ),
+        ),
+      );
+    }
+    if (joined === `api repos/owner/repo/git/commits/${baseSha}`) {
+      return result(JSON.stringify({ tree: { sha: baseTree } }));
+    }
+    if (joined === `api repos/owner/repo/git/commits/${headSha}`) {
+      return result(JSON.stringify({ tree: { sha: headTree } }));
+    }
+    if (joined === `api repos/owner/repo/git/trees/${baseTree}`) {
+      return result(
+        JSON.stringify({
+          truncated: false,
+          tree: [
+            {
+              path: "src/index.ts",
+              mode: "100644",
+              type: "blob",
+              sha: "1".repeat(40),
+            },
+          ],
+        }),
+      );
+    }
+    if (joined === `api repos/owner/repo/git/trees/${headTree}`) {
+      return result(
+        JSON.stringify({
+          truncated: false,
+          tree: [
+            {
+              path: "src/index.ts",
+              mode: "100644",
+              type: "blob",
+              sha: "2".repeat(40),
+            },
+          ],
+        }),
+      );
+    }
+    if (
+      joined ===
+      "api --paginate --slurp repos/owner/repo/issues/7/comments?per_page=100"
+    ) {
+      return result(JSON.stringify([[...mutableComments]]));
+    }
+    if (
+      joined ===
+      "api --paginate --slurp repos/owner/repo/issues/9/comments?per_page=100"
+    ) {
+      return result(
+        JSON.stringify([
+          [
+            {
+              id: 9,
+              body: encodeArtifact("claim", historicalClaim),
+              created_at: historicalClaim.createdAt,
+              user: { login: "builder" },
+            },
+          ],
+        ]),
+      );
+    }
+    if (
+      joined ===
+      `api repos/owner/repo/commits/${headSha}/check-runs?per_page=100`
+    ) {
+      return result(
+        JSON.stringify({
+          check_runs: checkRuns,
+        }),
+      );
+    }
+    if (
+      joined ===
+      "api --paginate --slurp repos/owner/repo/pulls/7/commits?per_page=100"
+    ) {
+      return result(
+        JSON.stringify([
+          commitActors.map((login) => ({
+            author: { login },
+            committer: { login },
+          })),
+        ]),
+      );
+    }
+    if (args[0] === "api" && args[1] === "graphql") {
+      const query =
+        args.find((argument) => argument.startsWith("query=")) ?? "";
+      if (query.includes("reviewThreads")) {
+        return result(
+          JSON.stringify([
+            {
+              data: {
+                repository: {
+                  pullRequest: {
+                    reviewThreads: {
+                      nodes: [],
+                      pageInfo: { hasNextPage: false, endCursor: null },
+                    },
+                  },
+                },
+              },
+            },
+          ]),
+        );
+      }
+      return result(
+        JSON.stringify({
+          data: {
+            repository: {
+              pullRequest: { mergeQueueEntry: { position: 1 } },
+            },
+          },
+        }),
+      );
+    }
+    if (joined === "api user") {
+      return result(JSON.stringify({ login: currentActor }));
+    }
+    if (
+      args.includes("--method") &&
+      args.includes("POST") &&
+      joined.includes("/issues/7/comments")
+    ) {
+      const body = (JSON.parse(request.input ?? "{}") as { body: string }).body;
+      const created = {
+        id: 100 + mutableComments.length,
+        body,
+        created_at: "2026-08-19T10:02:00.000Z",
+        user: { login: currentActor },
+      };
+      mutableComments.push(created);
+      return result(JSON.stringify(created));
+    }
+    const commentMatch = /issues\/comments\/(\d+)/.exec(joined);
+    if (commentMatch !== null) {
+      return result(
+        JSON.stringify(
+          mutableComments.find(
+            (comment) => comment.id === Number(commentMatch[1]),
+          ),
+        ),
+      );
+    }
+    if (args[0] === "run" && args[1] === "rerun") return result("");
+    if (args[0] === "run" && args[1] === "view") {
+      return result(
+        JSON.stringify({
+          databaseId: 55,
+          headSha,
+          status: "queued",
+          conclusion: null,
+        }),
+      );
+    }
+    if (args[0] === "pr" && args[1] === "merge") return result("");
+    throw new Error(`Unexpected request: ${request.command} ${joined}`);
+  });
+  return { runner, verification };
+}
+
+describe("trusted evidence policy", () => {
+  it("requires exact required command names, argv, policy digest, and no extras", () => {
+    const config = policyConfig();
+    const policy = {
+      repository: "owner/repo",
+      refName: "main",
+      commitSha: baseSha,
+      config,
+      configDigest: configDigest(config),
+    };
+    const valid = evidence(config);
+    expect(requiredCommands(config, ["src/index.ts"])).toEqual([
+      { name: "test", argv: ["node", "--test"], timeoutSeconds: 60 },
+    ]);
+    expect(() =>
+      verifyEvidencePolicy(valid, policy, headSha, 9, ["src/index.ts"]),
+    ).not.toThrow();
+    expect(() =>
+      verifyEvidencePolicy(
+        {
+          ...valid,
+          commands: [
+            ...valid.commands,
+            { ...valid.commands[0]!, name: "extra" },
+          ],
+        },
+        policy,
+        headSha,
+        9,
+        ["src/index.ts"],
+      ),
+    ).toThrow(/missing or extra/);
+    expect(() =>
+      verifyEvidencePolicy(
+        {
+          ...valid,
+          commands: [{ ...valid.commands[0]!, argv: ["npm", "test"] }],
+        },
+        policy,
+        headSha,
+        9,
+        ["src/index.ts"],
+      ),
+    ).toThrow(/trusted policy/);
+  });
+
+  it("rejects duplicate commands and recomputes the digest", () => {
+    const config = policyConfig();
+    const valid = evidence(config);
+    const duplicateWithoutDigest = {
+      version: valid.version,
+      kind: valid.kind,
+      sha: valid.sha,
+      issue: valid.issue,
+      actor: valid.actor,
+      role: valid.role,
+      policySha: valid.policySha,
+      configDigest: valid.configDigest,
+      commands: [valid.commands[0]!, valid.commands[0]!],
+      createdAt: valid.createdAt,
+    };
+    expect(() =>
+      parseEvidence({
+        ...duplicateWithoutDigest,
+        digest: evidenceDigest(duplicateWithoutDigest),
+      }),
+    ).toThrow(/duplicate/);
+    expect(() => parseEvidence({ ...valid, digest: "0".repeat(64) })).toThrow(
+      /digest/,
+    );
+  });
+});
+
+describe("release-blocking command integrity", () => {
+  it("supports plugin status and operate entry points without local policy", async () => {
+    const root = await workspace("front-door");
+    directories.push(root);
+    const config = policyConfig();
+    const runner = new RoutingRunner((request) => {
+      const policy = policyRoute(request, config);
+      if (policy !== undefined) return policy;
+      const joined = (request.args ?? []).join(" ");
+      if (
+        joined ===
+        "api --paginate --slurp repos/owner/repo/issues?state=open&per_page=100"
+      ) {
+        return result(
+          JSON.stringify([
+            [
+              {
+                number: 3,
+                title: "Issue",
+                body: "",
+                state: "open",
+                user: { login: "reporter" },
+                labels: [{ name: "status:ready-for-agent" }],
+              },
+              {
+                number: 7,
+                title: "PR",
+                body: "",
+                state: "open",
+                user: { login: "builder" },
+                labels: [],
+                pull_request: {},
+              },
+            ],
+          ]),
+        );
+      }
+      throw new Error(`Unexpected request: ${request.command} ${joined}`);
+    });
+
+    const status = await executeCommand(["status"], { cwd: root, runner });
+    expect(status).toMatchObject({
+      data: {
+        lanes: [
+          { kind: "issue", number: 3, state: "ready-for-agent" },
+          { kind: "pull-request", number: 7, next: "review" },
+        ],
+      },
+    });
+    const operate = await executeCommand(["operate"], { cwd: root, runner });
+    expect(operate).toMatchObject({
+      data: {
+        lanes: [
+          { kind: "issue", number: 3 },
+          { kind: "pull-request", number: 7, next: "review" },
+        ],
+      },
+    });
+  });
+
+  it("completes epic proposal, human approval, and independent structural validation", async () => {
+    const root = await workspace("epic-flow");
+    directories.push(root);
+    const config = policyConfig();
+    await writeFile(
+      path.join(root, "plan.json"),
+      JSON.stringify({
+        version: 1,
+        epic: 12,
+        tasks: [
+          {
+            id: "implementation",
+            title: "Implement",
+            owner: "builder",
+            dependsOn: [],
+            acceptanceCriteria: ["passes"],
+            commands: ["test"],
+          },
+        ],
+      }),
+    );
+    let currentActor = "planner";
+    const comments: Array<{
+      id: number;
+      body: string;
+      created_at: string;
+      user: { login: string };
+    }> = [];
+    const runner = new RoutingRunner((request) => {
+      const policy = policyRoute(request, config);
+      if (policy !== undefined) return policy;
+      const args = request.args ?? [];
+      const joined = args.join(" ");
+      if (joined === "api user") {
+        return result(JSON.stringify({ login: currentActor }));
+      }
+      if (joined === "api repos/owner/repo/issues/12") {
+        return result(
+          JSON.stringify({
+            number: 12,
+            title: "Epic",
+            body: "",
+            state: "open",
+            user: { login: "human" },
+            labels: [{ name: "status:ready-for-human" }],
+          }),
+        );
+      }
+      if (
+        joined ===
+        "api --paginate --slurp repos/owner/repo/issues/12/comments?per_page=100"
+      ) {
+        return result(JSON.stringify([[...comments]]));
+      }
+      if (
+        args.includes("--method") &&
+        args.includes("POST") &&
+        joined.includes("/issues/12/comments")
+      ) {
+        const body = (JSON.parse(request.input ?? "{}") as { body: string })
+          .body;
+        const comment = {
+          id: comments.length + 1,
+          body,
+          created_at: `2026-08-19T10:0${comments.length}:00.000Z`,
+          user: { login: currentActor },
+        };
+        comments.push(comment);
+        return result(JSON.stringify(comment));
+      }
+      const commentMatch = /issues\/comments\/(\d+)/.exec(joined);
+      if (commentMatch !== null) {
+        return result(
+          JSON.stringify(
+            comments.find((comment) => comment.id === Number(commentMatch[1])),
+          ),
+        );
+      }
+      throw new Error(`Unexpected request: ${request.command} ${joined}`);
+    });
+    const proposed = await executeCommand(
+      ["plan-epic", "12", "--file", "plan.json"],
+      {
+        cwd: root,
+        runner,
+        clock: { now: () => new Date("2026-08-19T10:00:00.000Z") },
+      },
+    );
+    const proposedData = proposed.data as {
+      artifact: { planDigest: string };
+    };
+    currentActor = "human";
+    await executeCommand(
+      [
+        "plan-epic",
+        "approve",
+        "--issue",
+        "12",
+        "--digest",
+        proposedData.artifact.planDigest,
+      ],
+      {
+        cwd: root,
+        runner,
+        clock: { now: () => new Date("2026-08-19T10:01:00.000Z") },
+      },
+    );
+    currentActor = "plan-checker";
+    const checked = await executeCommand(["check-epic-plan", "12"], {
+      cwd: root,
+      runner,
+      clock: { now: () => new Date("2026-08-19T10:02:00.000Z") },
+    });
+    expect(checked).toMatchObject({
+      data: {
+        artifact: {
+          checker: "plan-checker",
+          planDigest: proposedData.artifact.planDigest,
+          verdict: "valid",
+        },
+      },
+    });
+    expect(comments).toHaveLength(3);
+  });
+
+  it("cleans up a losing lane-token race using injected clock time", async () => {
+    const root = await workspace("claim-race");
+    directories.push(root);
+    const config = policyConfig({
+      roles: {
+        ...policyConfig().roles,
+        builders: ["builder", "builder-2"],
+      },
+    });
+    const policyDigest = configDigest(config);
+    const competitor = ClaimRecordSchema.parse({
+      version: 2,
+      kind: "claim",
+      action: "acquire",
+      issue: 9,
+      actor: "builder-2",
+      laneNonce: "22222222-2222-4222-8222-222222222222",
+      tokenNonce: "33333333-3333-4333-8333-333333333333",
+      createdAt: "2026-08-19T09:59:59.000Z",
+      expiresAt: "2026-08-19T10:14:59.000Z",
+      policySha: baseSha,
+      configDigest: policyDigest,
+    });
+    const posts: Array<{
+      id: number;
+      body: string;
+      created_at: string;
+      user: { login: string };
+    }> = [];
+    let commentLists = 0;
+    const runner = new RoutingRunner((request) => {
+      const policy = policyRoute(request, config);
+      if (policy !== undefined) return policy;
+      const args = request.args ?? [];
+      const joined = args.join(" ");
+      if (joined === "api repos/owner/repo/issues/9") {
+        return result(
+          JSON.stringify({
+            number: 9,
+            title: "Issue",
+            body: "",
+            state: "open",
+            user: { login: "reporter" },
+            labels: [{ name: "status:ready-for-agent" }],
+          }),
+        );
+      }
+      if (joined === "api user") {
+        return result(JSON.stringify({ login: "builder" }));
+      }
+      if (
+        joined ===
+        "api --paginate --slurp repos/owner/repo/issues/9/comments?per_page=100"
+      ) {
+        commentLists += 1;
+        if (commentLists === 1) return result(JSON.stringify([[]]));
+        const base = [
+          {
+            id: 1,
+            body: encodeArtifact("claim", competitor),
+            created_at: competitor.createdAt,
+            user: { login: "builder-2" },
+          },
+          posts[0],
+        ];
+        return result(
+          JSON.stringify([commentLists === 2 ? base : [...base, posts[1]]]),
+        );
+      }
+      if (
+        args.includes("--method") &&
+        args.includes("POST") &&
+        joined.includes("/issues/9/comments")
+      ) {
+        const body = (JSON.parse(request.input ?? "{}") as { body: string })
+          .body;
+        const created = {
+          id: 10 + posts.length,
+          body,
+          created_at: "2026-08-19T10:00:00.000Z",
+          user: { login: "builder" },
+        };
+        posts.push(created);
+        return result(JSON.stringify(created));
+      }
+      const commentMatch = /issues\/comments\/(\d+)/.exec(joined);
+      if (commentMatch !== null) {
+        return result(
+          JSON.stringify(
+            posts.find((comment) => comment.id === Number(commentMatch[1])),
+          ),
+        );
+      }
+      throw new Error(`Unexpected request: ${request.command} ${joined}`);
+    });
+    await expect(
+      executeCommand(
+        [
+          "claim",
+          "acquire",
+          "--issue",
+          "9",
+          "--lane-nonce",
+          "11111111-1111-4111-8111-111111111111",
+        ],
+        {
+          cwd: root,
+          runner,
+          clock: { now: () => new Date("2026-08-19T10:00:00.000Z") },
+        },
+      ),
+    ).rejects.toMatchObject({ outcome: { code: "CONFLICT" } });
+    expect(posts).toHaveLength(2);
+    expect(posts[1]?.body).toContain('"action":"release"');
+    expect(
+      runner.requests.some((request) =>
+        request.args?.some((argument) => argument.includes("/labels")),
+      ),
+    ).toBe(false);
+  });
+
+  it("uses match-head immediately after a live head reread and verifies queue state", async () => {
+    const root = await workspace("ship-toctou");
+    directories.push(root);
+    const config = policyConfig();
+    const { runner } = shipRunner(config);
+    const outcome = await executeCommand(["ship", "enqueue", "--pr", "7"], {
+      cwd: root,
+      runner,
+    });
+    expect(outcome).toMatchObject({
+      ok: true,
+      data: { sha: headSha, queue: { queued: true, position: 1 } },
+    });
+    const mergeIndex = runner.requests.findIndex(
+      (request) => request.args?.[0] === "pr" && request.args[1] === "merge",
+    );
+    expect(mergeIndex).toBeGreaterThan(0);
+    expect(runner.requests[mergeIndex]?.args).toContain("--match-head-commit");
+    expect(runner.requests[mergeIndex]?.args).toContain(headSha);
+    expect(runner.requests[mergeIndex - 1]?.args?.join(" ")).toBe(
+      "api repos/owner/repo/pulls/7",
+    );
+  });
+
+  it("prevents builders and commit participants from reviewing", async () => {
+    const root = await workspace("self-review");
+    directories.push(root);
+    const config = policyConfig();
+    const { runner } = shipRunner(config, "reviewer", ["reviewer"]);
+    await expect(
+      executeCommand(
+        [
+          "review",
+          "post",
+          "--pr",
+          "7",
+          "--sha",
+          headSha,
+          "--namespace",
+          "source",
+          "--verdict",
+          "approve",
+          "--summary",
+          "self approval",
+        ],
+        { cwd: root, runner },
+      ),
+    ).rejects.toMatchObject({ outcome: { code: "UNAUTHORIZED" } });
+    expect(
+      runner.requests.some((request) => request.args?.includes("--method")),
+    ).toBe(false);
+  });
+
+  it("dry-run performs trusted reads and clearly reports a planned mutation", async () => {
+    const root = await workspace("dry-run");
+    directories.push(root);
+    const config = policyConfig();
+    const { runner } = shipRunner(config);
+    const outcome = await executeCommand(
+      ["ship", "enqueue", "--pr", "7", "--dry-run"],
+      { cwd: root, runner },
+    );
+    expect(outcome).toMatchObject({
+      ok: true,
+      data: { planned: true, completed: false },
+    });
+    expect(
+      runner.requests.some(
+        (request) => request.args?.[0] === "pr" && request.args[1] === "merge",
+      ),
+    ).toBe(false);
+    expect(
+      runner.requests.filter(
+        (request) => request.args?.join(" ") === "api repos/owner/repo/pulls/7",
+      ),
+    ).toHaveLength(2);
+  });
+
+  it("classifies only configured gating checks for CI healing", async () => {
+    const root = await workspace("ci-gates");
+    directories.push(root);
+    const config = policyConfig({
+      ciHealing: {
+        flakyChecks: ["test"],
+        optionalGatingChecks: [],
+        maxReruns: 1,
+      },
+    });
+    const { runner } = shipRunner(
+      config,
+      "ci-healer",
+      [],
+      [
+        {
+          id: 1,
+          name: "test",
+          status: "completed",
+          conclusion: "failure",
+          details_url: "https://github.com/owner/repo/actions/runs/55/job/1",
+        },
+        {
+          id: 2,
+          name: "unconfigured-lint",
+          status: "completed",
+          conclusion: "failure",
+        },
+      ],
+    );
+    const outcome = await executeCommand(["heal-ci", "inspect", "--pr", "7"], {
+      cwd: root,
+      runner,
+    });
+    expect(outcome).toMatchObject({
+      ok: true,
+      data: {
+        classification: "rerunnable",
+        rerunnable: [{ name: "test", runId: 55 }],
+      },
+    });
+    expect(JSON.stringify(outcome)).not.toContain("unconfigured-lint");
+  });
+
+  it("persists CI retry budget in trusted GitHub artifacts and reads back the run", async () => {
+    const root = await workspace("ci-authority");
+    directories.push(root);
+    const config = policyConfig({
+      ciHealing: {
+        flakyChecks: ["test"],
+        optionalGatingChecks: [],
+        maxReruns: 1,
+      },
+    });
+    const { runner } = shipRunner(
+      config,
+      "ci-healer",
+      [],
+      [
+        {
+          id: 1,
+          name: "test",
+          status: "completed",
+          conclusion: "failure",
+          details_url: "https://github.com/owner/repo/actions/runs/55/job/1",
+        },
+      ],
+    );
+    const outcome = await executeCommand(
+      ["heal-ci", "rerun", "--pr", "7", "--run-id", "55"],
+      {
+        cwd: root,
+        runner,
+        clock: { now: () => new Date("2026-08-19T10:02:00.000Z") },
+      },
+    );
+    expect(outcome).toMatchObject({
+      ok: true,
+      data: {
+        marker: { action: "completed", attempt: 1 },
+        run: { id: 55, headSha, status: "queued" },
+      },
+    });
+    await expect(
+      executeCommand(["heal-ci", "rerun", "--pr", "7", "--run-id", "55"], {
+        cwd: root,
+        runner,
+        clock: { now: () => new Date("2026-08-19T10:03:00.000Z") },
+      }),
+    ).rejects.toMatchObject({ outcome: { code: "BLOCKED" } });
+    expect(
+      runner.requests.some((request) =>
+        request.args?.some((argument) => argument.includes("ledger")),
+      ),
+    ).toBe(false);
+  });
+
+  it("records deployment health and human release authorization as GitHub state", async () => {
+    const root = await workspace("deploy-release");
+    directories.push(root);
+    const config = policyConfig({
+      deployment: {
+        evidenceChecks: [],
+        healthChecks: ["smoke"],
+      },
+    });
+    const deploy = shipRunner(config, "deployer");
+    const deployment = await executeCommand(
+      [
+        "deploy",
+        "record",
+        "--pr",
+        "7",
+        "--environment",
+        "staging",
+        "--status",
+        "healthy",
+        "--evidence",
+        "smoke",
+      ],
+      { cwd: root, runner: deploy.runner },
+    );
+    expect(deployment).toMatchObject({
+      data: { artifact: { environment: "staging", status: "healthy" } },
+    });
+    expect(
+      deploy.runner.requests.some((request) =>
+        request.input?.includes("agent-pipeline:deployment"),
+      ),
+    ).toBe(true);
+
+    const release = shipRunner(config, "human");
+    const authorization = await executeCommand(
+      ["release", "authorize", "--pr", "7"],
+      { cwd: root, runner: release.runner },
+    );
+    expect(authorization).toMatchObject({
+      data: { artifact: { actor: "human", decision: "authorize" } },
+    });
+    expect(
+      release.runner.requests.some((request) =>
+        request.input?.includes("agent-pipeline:release-authorization"),
+      ),
+    ).toBe(true);
+  });
+});

@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
+  "name": "ai-native-pipeline",
+  "owner": {
+    "name": "AI-native pipeline maintainers"
+  },
+  "plugins": [
+    {
+      "name": "agent-pipeline",
+      "source": "./plugin",
+      "description": "Deterministic, GitHub-native software delivery for Claude Code."
+    }
+  ]
+}

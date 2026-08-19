@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "agent-pipeline",
+  "description": "Claude Code orchestration for a deterministic, GitHub-native software delivery pipeline.",
+  "author": {
+    "name": "AI-native pipeline maintainers"
+  },
+  "license": "UNLICENSED",
+  "keywords": [
+    "agent-workflow",
+    "claude-code",
+    "github",
+    "software-delivery"
+  ]
+}
+

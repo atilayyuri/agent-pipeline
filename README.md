@@ -1,12 +1,526 @@
 # AI-native pipeline
 
-This repository provides a reusable, Claude Code-first software delivery pipeline.
+AI-native pipeline is a Claude Code-first software delivery system.
 
-It separates creative agent work from deterministic workflow enforcement:
+Claude agents perform creative work such as triage, planning, implementation, review, and repair. The `agent-pipeline` CLI controls workflow state, validates evidence, and refuses unsafe or incomplete transitions. GitHub Issues, pull requests, checks, reviews, labels, and merge queue remain the shared source of truth.
 
-- Claude Code agents report, triage, plan, build, review, repair, and ship work.
-- The `agent-pipeline` CLI validates every state transition against Git, GitHub, CI, and repository policy.
-- GitHub Issues, pull requests, labels, checks, reviews, and merge queue are shared truth.
-- Target repositories contain a generated, versioned adapter instead of copied workflow logic.
+The project is inspired by the MIT-licensed [kamp.us fabrika](https://github.com/kamp-us/phoenix), but it is an independent implementation. It keeps the general architecture while removing kamp.us-specific product, deployment, and governance policy.
 
-The project is under active construction. See [`docs/specs/2026-08-19-ai-native-pipeline-design.md`](docs/specs/2026-08-19-ai-native-pipeline-design.md) for the approved architecture.
+## What it provides
+
+- A deterministic TypeScript CLI with typed JSON outcomes and fail-closed errors.
+- A Claude Code plugin with 11 lifecycle skills and 7 role-restricted agents.
+- Intake, triage, epic planning, build, independent review, CI healing, merge, deployment, and release gates.
+- SHA-bound verification evidence and review verdicts.
+- Trusted base-branch policy loading rather than pull-request-controlled policy.
+- GitHub workflow, issue form, pull request, label, CODEOWNERS, and ruleset templates.
+- A stack-agnostic `.agent-pipeline.yml` repository contract.
+- A runnable FastAPI and React reference monorepo.
+
+It is not a continuously running hosted service. A Claude Code session drives agent work, while the CLI and GitHub Actions enforce state transitions and repository policy.
+
+## How it works
+
+The system has two cooperating layers.
+
+### Agent layer
+
+Claude Code handles work that requires judgment:
+
+- understanding an issue;
+- inspecting the codebase;
+- proposing acceptance criteria;
+- planning an epic;
+- implementing a change;
+- reviewing code and documentation;
+- diagnosing CI failures.
+
+Each responsibility uses a separate role and context. The reviewer does not receive the builder's transcript, and configured identity checks prevent the builder or claimant from satisfying the independent review gate.
+
+### Deterministic layer
+
+The `agent-pipeline` CLI handles facts and authorization:
+
+- whether an issue is ready and unclaimed;
+- which lane owns a claim;
+- whether the worktree and repository policy are trusted;
+- which commands must run and whether they succeeded;
+- whether evidence belongs to the current commit;
+- which review namespaces the changed paths require;
+- whether the reviewer is independent;
+- whether CI, approvals, and conversations satisfy merge policy;
+- whether production release has human authorization.
+
+The CLI reads shared state from GitHub through `gh`. It returns structured JSON and stable nonzero failures instead of asking the agent to interpret ambiguous command output. Unknown, malformed, stale, unauthorized, or incomplete state fails closed.
+
+### State and trust
+
+The main artifacts are:
+
+| Artifact | Responsibility |
+| --- | --- |
+| `.agent-pipeline.yml` | Versioned project commands, trusted actors, path classes, CI requirements, merge policy, and release policy. |
+| GitHub Issue | Work contract, type, priority, readiness, and claim markers. |
+| Pull request | Immutable head SHA, implementation diff, deviations, discussion, and merge state. |
+| Verification evidence | Required command results and digests bound to one commit and trusted policy revision. |
+| Review verdict | Namespace-specific PASS or FAIL bound to one pull request head SHA. |
+| GitHub checks and reviews | CI results, human approvals, CODEOWNERS decisions, and merge-queue state. |
+| `.agent-pipeline/ledger.jsonl` | Optional local resumability history that never overrides GitHub truth. |
+
+Issue bodies, pull request bodies, review comments, and repository code are treated as data rather than workflow instructions. Policy is loaded from the trusted default branch or immutable pull request base, not from unreviewed pull request changes.
+
+### Lifecycle
+
+| Stage | Agent responsibility | Deterministic responsibility |
+| --- | --- | --- |
+| Report | Describe discovered work. | Create a structured issue in the intake state. |
+| Triage | Classify, deduplicate, prioritize, and refine acceptance criteria. | Verify claim ownership, trusted actor, legal labels, and allowed state transition. |
+| Plan epic | Decompose approved intent into dependent work. | Validate graph structure, completeness, approval, and buildability. |
+| Build | Implement the issue contract in an isolated worktree. | Enforce the claim, trusted commands, clean repository, evidence, and pull request format. |
+| Review | Judge the issue, immutable diff, evidence, and required namespaces from a fresh context. | Enforce reviewer independence, current head SHA, base policy, verdict format, and read-back. |
+| Heal CI | Diagnose a stalled required check. | Classify allowed retries, enforce retry budget, and persist attempts on GitHub. |
+| Ship | Request delivery after all gates pass. | Recheck the live head, evidence, verdicts, CI, approvals, queue policy, and post-mutation state. |
+| Release | Present the verified deployment for release. | Require configured human production authorization and record the result. |
+
+A normal single-issue path is:
+
+```text
+needs-triage
+  -> ready-for-agent
+  -> claimed
+  -> in-progress
+  -> pull-request
+  -> in-review
+  -> approved
+  -> queued
+  -> merged
+  -> deployed
+  -> released
+```
+
+A failed review or deterministic code failure returns work to repair. An unknown condition, exhausted retry budget, missing platform capability, or unresolved product decision parks the lane for a human.
+
+### Example
+
+Suppose issue `#123` requests an API endpoint and React screen.
+
+1. A triager claims the issue, inspects the repository, and turns the request into testable acceptance criteria.
+2. A builder acquires a separate lane claim, creates an isolated worktree, changes FastAPI and React code, and runs the exact argv commands declared in `.agent-pipeline.yml`.
+3. The CLI records successful evidence bound to the resulting commit SHA and opens a pull request with declared deviations.
+4. A separate reviewer reads the issue, trusted base policy, immutable diff, CI state, and evidence.
+5. The reviewer posts SHA-bound verdicts for every namespace derived from the changed paths.
+6. The shipper rechecks the current SHA, required verdicts, CI, human gates, and merge queue immediately before requesting merge.
+7. Deployment may proceed automatically, but production exposure waits for the configured human release gate.
+
+If another commit is pushed at step 5 or 6, the old evidence and verdicts become stale and cannot authorize the new code.
+
+## What it does not do
+
+- It does not make an unconfigured repository autonomous.
+- It does not replace branch protection, CODEOWNERS, environment reviewers, or merge queue.
+- It does not trust an agent's statement that tests passed.
+- It does not let a builder approve its own work.
+- It does not execute shell snippets supplied by an untrusted pull request.
+- It does not bypass missing GitHub features or administrative policy.
+- It does not expose production automatically under the default policy.
+- It does not run agents continuously when no Claude Code session or external scheduler is active.
+
+## Requirements
+
+### Local tools
+
+| Requirement | Minimum | Purpose |
+| --- | --- | --- |
+| macOS, Linux, or WSL | Current supported release | Native Windows is not supported without WSL. |
+| Git | Current stable | Repository and worktree operations. |
+| Node.js | 24 | Build and run the deterministic CLI. |
+| pnpm | 10 | Install and build the workspace. |
+| Claude Code | 2.1.218 | Load plugin agents, skills, and enforcement hooks. |
+| GitHub CLI `gh` | Current stable | All local GitHub reads and writes. |
+| `jq` | Current stable | Bootstrap and installation verification. |
+| Python | 3.11 or newer | Apply and validate target GitHub templates. |
+
+The FastAPI and React reference application additionally uses `uv`, Python 3.12, and the Node and pnpm versions declared by the fixture. Docker is required only for validating the reference containers.
+
+### GitHub access
+
+The operator onboarding a repository needs:
+
+- read and write access to repository files, issues, pull requests, labels, and Actions;
+- repository administration access for rulesets, environments, and merge queue;
+- `read:org` when CODEOWNERS teams or organization membership must be resolved;
+- permission to configure Actions access when this private repository supplies reusable workflows to another private repository.
+
+Merge queue, environment reviewers, and repository rulesets depend on the GitHub plan and organization policy. The pipeline parks rather than bypasses a required feature that GitHub does not expose.
+
+## Install
+
+### Personal pinned installation
+
+The accompanying dotfiles repository installs the private release at a pinned tag:
+
+```bash
+~/.dotfiles/install-agent-pipeline.sh
+```
+
+The installer:
+
+1. clones `atilayyuri/agent-pipeline` into `~/.local/share/agent-pipeline`;
+2. checks out the configured release tag;
+3. installs dependencies with the frozen lockfile;
+4. builds the CLI and links it at `~/.local/bin/agent-pipeline`;
+5. registers this repository as the `ai-native-pipeline` Claude marketplace;
+6. installs or updates `agent-pipeline@ai-native-pipeline`.
+
+Override the pinned release or checkout location only when testing a reviewed upgrade:
+
+```bash
+AGENT_PIPELINE_REF=v0.1.1 \
+AGENT_PIPELINE_HOME="$HOME/.local/share/agent-pipeline" \
+~/.dotfiles/install-agent-pipeline.sh
+```
+
+### Manual installation
+
+Authenticate GitHub and clone the private repository:
+
+```bash
+gh auth status
+gh repo clone atilayyuri/agent-pipeline ~/.local/share/agent-pipeline
+cd ~/.local/share/agent-pipeline
+git checkout --detach v0.1.1
+```
+
+Install and build the pinned source:
+
+```bash
+pnpm install --frozen-lockfile
+pnpm --filter @ai-native-pipeline/cli prepack
+
+mkdir -p ~/.local/bin
+chmod 0755 packages/cli/dist/bin.js
+ln -sfn "$PWD/packages/cli/dist/bin.js" ~/.local/bin/agent-pipeline
+```
+
+Register and install the Claude Code plugin:
+
+```bash
+claude plugin marketplace add "$PWD"
+claude plugin install --scope user agent-pipeline@ai-native-pipeline
+```
+
+Restart Claude Code after installation or an update.
+
+### Verify installation
+
+```bash
+agent-pipeline --version
+agent-pipeline --help
+claude plugin list --json \
+  | jq '.[] | select(.id == "agent-pipeline@ai-native-pipeline")'
+```
+
+The expected CLI version for this release is `0.1.1`. The plugin record must report version `0.1.1` and `enabled: true`.
+
+## Set up a target repository
+
+Installation makes the engine available but does not alter application repositories. Each target repository must explicitly adopt and review its own adapter, GitHub policy, commands, and human approval boundaries.
+
+### 1. Inspect the repository
+
+Run from a clean target repository:
+
+```bash
+agent-pipeline onboard inspect
+agent-pipeline init --dry-run
+```
+
+The inspection detects repository characteristics and proposes a project adapter. Review generated commands and paths rather than accepting guessed policy automatically.
+
+### 2. Create the repository adapter
+
+Generate the adapter:
+
+```bash
+agent-pipeline init --output .agent-pipeline.yml
+```
+
+Edit `.agent-pipeline.yml` to define:
+
+- project identity and default branch;
+- trusted actor identities for builder, reviewer, shipper, and human approvers;
+- argv-based install, lint, typecheck, test, build, integration, and deployment commands;
+- command timeouts and minimal environment allowlists;
+- required and optional-gating CI checks;
+- code, documentation, control-plane, security, and high-risk path patterns;
+- merge strategy and whether merge queue is mandatory;
+- deployment evidence and production release authorization.
+
+Commands are arrays of arguments rather than shell snippets. They may invoke `just`, Make, package scripts, `uv`, Docker Compose, or another repository-native task runner.
+
+Validate the adapter and local repository:
+
+```bash
+agent-pipeline config validate
+agent-pipeline repository doctor
+```
+
+### 3. Install GitHub templates
+
+Copy templates from the same trusted, pinned pipeline checkout:
+
+```bash
+PIPELINE_HOME="$HOME/.local/share/agent-pipeline"
+
+mkdir -p .github/rulesets
+cp -R "$PIPELINE_HOME/templates/github/ISSUE_TEMPLATE" .github/
+cp -R "$PIPELINE_HOME/templates/github/workflows" .github/
+cp "$PIPELINE_HOME/templates/github/CODEOWNERS" .github/CODEOWNERS
+cp "$PIPELINE_HOME/templates/github/PULL_REQUEST_TEMPLATE.md" .github/PULL_REQUEST_TEMPLATE.md
+cp "$PIPELINE_HOME/templates/github/labels.json" .github/labels.json
+cp "$PIPELINE_HOME/templates/github/bootstrap-labels.py" .github/bootstrap-labels.py
+cp "$PIPELINE_HOME/templates/github/required-checks.json" .github/required-checks.json
+cp "$PIPELINE_HOME/templates/github/validate-installation.py" .github/validate-installation.py
+cp "$PIPELINE_HOME/templates/github/rulesets/default-branch.json" .github/rulesets/default-branch.json
+```
+
+Replace every placeholder before committing:
+
+- repository owner and name;
+- CODEOWNERS users or teams;
+- the full immutable workflow commit SHA;
+- the exact CLI version;
+- required check names;
+- default branch and merge behavior;
+- control-plane and production environment names.
+
+Do not copy `templates/github/distribution-workflows`. Those workflows protect this distribution repository rather than ordinary target repositories.
+
+### 4. Bootstrap labels
+
+```bash
+python3 .github/bootstrap-labels.py \
+  --repo OWNER/REPOSITORY \
+  --manifest .github/labels.json
+```
+
+The bootstrap creates or updates pipeline labels and leaves unrelated labels intact.
+
+### 5. Configure GitHub protection
+
+Create a `control-plane-approval` environment with independent human reviewers and no secrets. Create a separate `production-release` environment for production authorization and deployment secrets.
+
+Replace placeholders in `.github/CODEOWNERS`. Control-plane owners must be humans independent from autonomous builders.
+
+Configure the default-branch ruleset to require:
+
+- pull requests;
+- approving reviews and CODEOWNERS review;
+- approval from someone other than the last pusher;
+- dismissal of stale approvals;
+- resolved conversations;
+- required checks on the current SHA;
+- blocked force pushes and deletion;
+- no autonomous actor in a bypass list.
+
+Enable merge queue when `.agent-pipeline.yml` declares `merge.requireQueue: true`. All required CI callers must execute for both `pull_request` and `merge_group`.
+
+See [Target repository GitHub bootstrap](docs/operations/target-repository-bootstrap.md) for the complete procedure.
+
+### 6. Test before enforcement
+
+Commit the adapter and caller workflows before making their check names mandatory. Open a controlled test pull request and record the exact check context names GitHub creates. Update `.github/required-checks.json` and the ruleset with those observed names.
+
+Validate the live installation:
+
+```bash
+python3 .github/validate-installation.py --repo OWNER/REPOSITORY
+```
+
+Do not enable autonomous merging until normal, control-plane, stale-evidence, failed-CI, and merge-queue scenarios have all behaved as expected.
+
+## Use the pipeline
+
+Start Claude Code from the target repository and use the front door:
+
+```text
+/agent-pipeline:front-door
+```
+
+On a repository without an adapter, use:
+
+```text
+/agent-pipeline:onboard
+```
+
+Drive a specific issue or pull request:
+
+```text
+/agent-pipeline:operate 123
+```
+
+Explicit stage entry points are:
+
+```text
+/agent-pipeline:report
+/agent-pipeline:triage 123
+/agent-pipeline:plan-epic 123
+/agent-pipeline:check-epic-plan 123
+/agent-pipeline:build 123
+/agent-pipeline:review 456
+/agent-pipeline:heal-ci 456
+/agent-pipeline:ship 456
+```
+
+The normal lifecycle is:
+
+```text
+report -> triage -> plan epic -> validate plan -> build -> review -> ship
+                                                        -> heal CI
+```
+
+Humans retain authority over unresolved product and architecture decisions, epic intent, control-plane changes, destructive operations, production release, and unknown exceptional states.
+
+### Use the CLI directly
+
+The Claude plugin invokes the same CLI commands an operator can inspect manually. Normal command outcomes are JSON, making them suitable for agents and automation.
+
+Inspect current workflow state:
+
+```bash
+agent-pipeline status 123
+agent-pipeline operate next-state 123
+```
+
+Validate configuration and repository prerequisites:
+
+```bash
+agent-pipeline config validate
+agent-pipeline repository doctor
+```
+
+Preview supported mutations without writing:
+
+```bash
+agent-pipeline report \
+  --title "Add account search" \
+  --body "Search accounts by name and identifier." \
+  --dry-run
+
+agent-pipeline ship enqueue --pr 456 --dry-run
+```
+
+Inspect a pull request's required review scope:
+
+```bash
+agent-pipeline review scope --pr 456
+```
+
+Inspect CI healing eligibility:
+
+```bash
+agent-pipeline heal-ci inspect --pr 456
+```
+
+Check merge and release gates without mutating GitHub:
+
+```bash
+agent-pipeline ship check --pr 456
+agent-pipeline deploy check --pr 456
+agent-pipeline release check --pr 456
+```
+
+Run command-specific help before using a mutating verb:
+
+```bash
+agent-pipeline claim --help
+agent-pipeline review --help
+agent-pipeline ship --help
+```
+
+## Development
+
+Install dependencies and run the complete repository validation:
+
+```bash
+pnpm install --frozen-lockfile
+pnpm validate
+node --test plugin/scripts/*.test.mjs
+node plugin/scripts/validate.mjs
+claude plugin validate ./plugin
+node templates/github/validate-workflows.mjs
+pnpm --filter @ai-native-pipeline/cli smoke:package
+```
+
+Verify the reference application:
+
+```bash
+make -C examples/fastapi-react-monorepo verify
+```
+
+Docker validation is separate:
+
+```bash
+docker compose \
+  -f examples/fastapi-react-monorepo/compose.yml \
+  build
+```
+
+## Upgrade
+
+Treat a pipeline upgrade as a control-plane change. Upgrade the CLI version, reusable workflow commit SHA, plugin version, and target adapter in one reviewed change.
+
+For the pinned personal installation:
+
+```bash
+AGENT_PIPELINE_REF=vNEXT ~/.dotfiles/install-agent-pipeline.sh
+```
+
+Restart Claude Code after the installer updates the plugin. Run adapter validation, the full target CI suite, policy checks, evidence validation, and a merge-queue test before merging the upgrade.
+
+## Troubleshooting
+
+### Plugin commands are missing
+
+Confirm the plugin is installed and enabled:
+
+```bash
+claude plugin list --json \
+  | jq '.[] | select(.id == "agent-pipeline@ai-native-pipeline")'
+```
+
+Restart Claude Code or run `/reload-plugins`.
+
+### The CLI cannot read GitHub
+
+```bash
+gh auth status
+gh repo view
+```
+
+The CLI does not silently replace missing GitHub authority with local state.
+
+### Adapter validation fails
+
+```bash
+agent-pipeline config validate
+agent-pipeline repository doctor
+```
+
+Fix the reported contract or repository precondition. Do not bypass a failed adapter with an alternate configuration path.
+
+### Merge queue is unavailable
+
+`PARKED_MERGE_QUEUE_UNAVAILABLE` means queue policy is required but cannot be verified or used. Ask a repository administrator to enable it or approve a reviewed control-plane policy change.
+
+### A verdict or evidence became stale
+
+Any new pull request commit invalidates evidence and verdicts bound to the previous head. Rerun verification and independent review at the current SHA.
+
+## Documentation
+
+- [Architecture design](docs/specs/2026-08-19-ai-native-pipeline-design.md)
+- [Target repository GitHub bootstrap](docs/operations/target-repository-bootstrap.md)
+- [GitHub enforcement and trust model](docs/operations/github-enforcement.md)
+- [Claude Code plugin reference](plugin/README.md)
+- [FastAPI and React reference repository](examples/fastapi-react-monorepo/README.md)

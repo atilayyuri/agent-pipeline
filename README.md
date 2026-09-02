@@ -519,6 +519,8 @@ Any new pull request commit invalidates evidence and verdicts bound to the previ
 
 ## Documentation
 
+- [The orchestrator's guide](docs/orchestrator-guide.md) — written for the person above the agents: what your four decisions are, what to say to steer a session, and the caveats that bite.
+- [Global decision corpus](.decisions/README.md) — the rulings that govern pipeline behaviour in every repository it drives.
 - [Architecture design](docs/specs/2026-08-19-ai-native-pipeline-design.md)
 - [Target repository GitHub bootstrap](docs/operations/target-repository-bootstrap.md)
 - [GitHub enforcement and trust model](docs/operations/github-enforcement.md)

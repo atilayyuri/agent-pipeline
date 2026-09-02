@@ -12,20 +12,22 @@ tags: [roadmap, bursts, scope]
 
 ## Context
 
-The adoption target is bursty, multi-project work: 718 commits from January to August 2026 across
-eight approved initiatives, averaging 101 per month, peaking at 267 in June, with months as low
-as 5, and up to five initiatives active simultaneously in January.
+The adoption target is **bursty, multi-project work**: several repositories carried at once, long
+stretches of near-zero activity, and short periods where one of them takes an order of magnitude
+more change than its own average. The operator moves attention between projects rather than
+draining one to completion.
 
 That shape stresses the pipeline in two independent ways, and they are not the same problem.
 
 **Correctness under concurrency.** Several lanes in flight at once, claims held for real
-implementation durations, and lanes abandoned when attention moves to another initiative. The
+implementation durations, and lanes abandoned when attention moves to another project. The
 failure here is silent and it corrupts: two builders on one issue, or an abandoned lane that
-reads as fresh work.
+reads as fresh work. A dormant stretch makes it worse, because the abandoned lane sits unnoticed
+until someone returns to that project.
 
-**Throughput.** One pull request per child on a 182-commit month is roughly 180 CI runs and board
-writes, most of them on work no gate has accepted yet. A full stage fan-out on a one-line change
-is unaffordable at 718 commits. The failure here is expensive and loud, and it degrades
+**Throughput.** One pull request per child means one CI run and one board write per child, most
+of them on work no gate has accepted yet, and a full stage fan-out costs the same whether the
+diff is one line or five hundred. The failure here is expensive and loud, and it degrades
 gracefully: the pipeline is slow and costly rather than wrong.
 
 ## Decision

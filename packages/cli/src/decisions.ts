@@ -56,30 +56,13 @@ export function normalizeId(value: string | number): string {
 }
 
 /**
- * Turkish letters that NFKD does not decompose to ASCII. `ı` (U+0131) is its own
- * letter rather than a decorated `i`, so without this map a Turkish title loses
- * characters instead of transliterating them.
+ * The slug is cosmetic: `NNNN` is a decision's identity, and `parseDecision`
+ * validates the id against the filename. So a character that does not survive
+ * to ASCII is dropped rather than transliterated through a per-language map, and
+ * a title that leaves nothing behind is refused below.
  */
-const TRANSLITERATIONS: ReadonlyMap<string, string> = new Map([
-  ["ı", "i"],
-  ["İ", "i"],
-  ["ş", "s"],
-  ["ğ", "g"],
-  ["ç", "c"],
-  ["ö", "o"],
-  ["ü", "u"],
-  ["ß", "ss"],
-  ["ø", "o"],
-  ["æ", "ae"],
-  ["ð", "d"],
-  ["þ", "th"],
-  ["ł", "l"],
-]);
-
 export function slugify(title: string): string {
-  const slug = [...title]
-    .map((character) => TRANSLITERATIONS.get(character) ?? character)
-    .join("")
+  const slug = title
     .toLowerCase()
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")

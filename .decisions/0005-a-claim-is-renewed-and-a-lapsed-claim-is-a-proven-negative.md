@@ -17,9 +17,9 @@ any claim whose window had closed. Two problems followed from that single filter
 
 A builder still working had no way to extend its window. Fifteen minutes is shorter than a real
 implementation task, so a live builder's claim lapsed while it worked, and the issue then read
-as unclaimed to any sibling that looked. At the volumes this pipeline is being adopted for
-(measured: 101 commits per month averaged over seven months, peaking at 267) that is not a
-tail risk, it is the expected case.
+as unclaimed to any sibling that looked. Nothing about that depends on volume: it needs only one
+build that takes longer than the window, and every build of substance does. Volume decides how
+often a second actor is looking when it happens.
 
 Separately, the filter folded two opposite situations into one answer. An issue whose builder
 acquired a claim and stopped reporting, and an issue nobody ever picked up, both returned an

@@ -107,12 +107,12 @@ Approve before the gate, not after.
 Never resume from memory: your memory of a project you last touched in March is worse than the
 board's, and the board is right where they disagree.
 
-Your own commit history says shape 4 is the one you hit most often and the one you are least
-equipped for.
-Across January to August 2026 the monthly pattern was 170, 67, 5, 10, 115, 267, 74 across up to five
-concurrent initiatives.
-Every one of those swings is a cold resumption on work that was live three months earlier.
-That is why `handoff` and `front-door` matter more here than any autonomy feature.
+Shape 4 is the one that dominates when work is carried across several projects at once.
+Attention moves to whichever project needs it, so every return is a cold start on work that was
+live weeks or months earlier, and the operator is least equipped for exactly that.
+That is why `handoff` and `front-door` matter more under this pattern than any autonomy feature:
+autonomy shortens the middle of a lane, while a pack is the only thing that makes the beginning of
+one cheap.
 
 ## Caveats that will actually bite you
 

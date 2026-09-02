@@ -231,10 +231,11 @@ describe("decision corpus", () => {
     expect(scopeDecision(false).tier).toBe("project");
   });
 
-  it("slugifies titles and refuses one that yields nothing", () => {
-    expect(slugify("Ağ katmanı: SHA-bound verdicts!")).toBe(
-      "ag-katmani-sha-bound-verdicts",
+  it("slugifies a title and refuses one that yields nothing", () => {
+    expect(slugify("Ship it: SHA-bound verdicts, one per gate!")).toBe(
+      "ship-it-sha-bound-verdicts-one-per-gate",
     );
+    expect(slugify("A".repeat(200)).length).toBeLessThanOrEqual(72);
     expect(() => slugify("...")).toThrow(OutcomeError);
   });
 });

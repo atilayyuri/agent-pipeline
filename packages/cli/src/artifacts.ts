@@ -168,8 +168,47 @@ export const ReleaseAuthorizationSchema = z
   })
   .strict();
 
+/**
+ * A handoff pack. `proven` is derived by the verb from the repository and the
+ * board; `assertedDigest` binds the prose half so that editing it after sealing
+ * is detectable rather than silent.
+ */
+export const HandoffPackSchema = z
+  .object({
+    version: z.literal(1),
+    kind: z.literal("handoff"),
+    issue: z.number().int().positive(),
+    actor: actorSchema,
+    createdAt: timestampSchema,
+    proven: z
+      .object({
+        issueState: z.string().min(1),
+        issueLabels: z.array(z.string().min(1)),
+        pr: z
+          .object({
+            number: z.number().int().positive(),
+            state: z.string().min(1),
+            isDraft: z.boolean(),
+            headSha: shaSchema,
+          })
+          .strict()
+          .optional(),
+        branch: z.string().min(1).optional(),
+        headSha: shaSchema.optional(),
+        treeClean: z.boolean(),
+      })
+      .strict(),
+    assertedDigest: digestSchema,
+    policySha: shaSchema,
+    configDigest: digestSchema,
+  })
+  .strict();
+
+export type HandoffPack = z.infer<typeof HandoffPackSchema>;
+
 export const artifactSchemas = {
   verification: VerificationEvidenceSchema,
+  handoff: HandoffPackSchema,
   "review-verdict": ReviewVerdictSchema,
   claim: ClaimRecordSchema,
   "build-record": BuildRecordSchema,

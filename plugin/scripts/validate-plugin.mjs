@@ -19,6 +19,12 @@ const skillNames = [
   "heal-ci",
   "ship",
   "operate",
+  // The orchestrator's own surface: these are invoked by a person steering the
+  // pipeline rather than by a role agent inside it.
+  "grilling",
+  "graduate",
+  "adr",
+  "handoff",
 ];
 const agentNames = [
   "triager",
@@ -110,6 +116,16 @@ const cliCommands = new Set([
   "ship check",
   "ship enqueue",
   "operate next-state",
+  "claim renew",
+  "config user",
+  "decide next",
+  "decide record",
+  "decide list",
+  "decide show",
+  "decide scope",
+  "handoff capture",
+  "handoff seal",
+  "handoff read",
 ]);
 
 function read(relativePath) {

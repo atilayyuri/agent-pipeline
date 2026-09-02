@@ -28,7 +28,18 @@ import {
   requiredOption,
   type ParsedArguments,
 } from "./args.js";
-import { resolveLiveClaims, systemClock, type Clock } from "./claims.js";
+import {
+  resolveClaimState,
+  resolveLiveClaims,
+  systemClock,
+  type Clock,
+} from "./claims.js";
+import {
+  commandConfigUser,
+  commandDecide,
+  commandHandoff,
+  type OrchestratorGitHub,
+} from "./orchestrator.js";
 import {
   configToYaml,
   createDefaultConfig,
@@ -863,7 +874,7 @@ async function commandCheckEpicPlan(
 async function claimOperation(
   commandContext: CommandContext,
   parsed: ParsedArguments,
-  action: "acquire" | "release" | "status",
+  action: "acquire" | "release" | "status" | "renew",
 ): Promise<Outcome> {
   rejectUnknownOptions(parsed, ["issue", "pr", "lane-nonce", "dry-run"]);
   const issueNumber = integerOption(parsed, "issue");
@@ -884,7 +895,7 @@ async function claimOperation(
     githubAdapter.listIssueComments(issueNumber),
   ]);
   const now = commandContext.clock.now();
-  const live = resolveLiveClaims(
+  const claimState = resolveClaimState(
     comments,
     issueNumber,
     policy.config,
@@ -892,11 +903,17 @@ async function claimOperation(
     policy.configDigest,
     now,
   );
+  const live = claimState.live;
   if (action === "status") {
+    // `lapsed` is reported separately from an empty `live` on purpose: an
+    // abandoned lane and a never-claimed one are opposite situations, and a
+    // reader that cannot tell them apart cannot pick the right remedy.
     return success("Claim status inspected", {
       issue: issueNumber,
       winner: live[0],
       contenders: live.slice(1),
+      lapsed: claimState.lapsed,
+      abandoned: live.length === 0 && claimState.lapsed.length > 0,
       policySha: policy.commitSha,
     });
   }
@@ -907,6 +924,12 @@ async function claimOperation(
     (action === "acquire"
       ? randomUUID()
       : requiredOption(parsed, "lane-nonce"));
+  if (action === "renew" && option(parsed, "lane-nonce") === undefined) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "Renewal requires the --lane-nonce of the claim being renewed",
+    );
+  }
   if (!/^[0-9a-f-]{36}$/i.test(laneNonce)) {
     throw new OutcomeError("INVALID_INPUT", "Lane nonce must be a UUID");
   }
@@ -973,6 +996,69 @@ async function claimOperation(
       );
     }
     return success("Claim released", { issue: issueNumber, release });
+  }
+  if (action === "renew") {
+    // A renewal re-posts an `acquire` under the SAME token and lane nonce with a
+    // later window, which the claim fold already treats as superseding the
+    // earlier record. So renewal needs no new artifact action: the point is that
+    // a builder still working can keep its claim rather than letting the window
+    // lapse and inviting a sibling to acquire the same issue.
+    if (own === undefined) {
+      throw new OutcomeError(
+        "UNAUTHORIZED",
+        "No live claim belongs to this actor and lane nonce",
+        {
+          remedy:
+            "A lapsed claim is not renewable; acquire again, which records a fresh claim",
+        },
+      );
+    }
+    const renewal = {
+      version: 2 as const,
+      kind: "claim" as const,
+      action: "acquire" as const,
+      issue: issueNumber,
+      actor,
+      laneNonce,
+      tokenNonce: own.tokenNonce,
+      createdAt: now.toISOString(),
+      expiresAt: new Date(
+        now.getTime() + policy.config.issuePolicy.claimTtlSeconds * 1_000,
+      ).toISOString(),
+      policySha: policy.commitSha,
+      configDigest: policy.configDigest,
+    };
+    if (prNumber === undefined) {
+      await assertPolicyCurrent(githubAdapter, policy);
+    }
+    if (booleanOption(parsed, "dry-run")) {
+      return planned("Claim renewal", { renewal });
+    }
+    await postCommentRecover(
+      githubAdapter,
+      issueNumber,
+      encodeArtifact("claim", renewal),
+      actor,
+    );
+    const renewed = resolveLiveClaims(
+      await githubAdapter.listIssueComments(issueNumber),
+      issueNumber,
+      policy.config,
+      policy.commitSha,
+      policy.configDigest,
+      commandContext.clock.now(),
+    ).find((claim) => claim.tokenNonce === own.tokenNonce);
+    if (renewed === undefined) {
+      throw new OutcomeError("UNKNOWN", "Claim renewal failed read-back");
+    }
+    if (Date.parse(renewed.expiresAt) <= Date.parse(own.expiresAt)) {
+      throw new OutcomeError(
+        "UNKNOWN",
+        "Claim renewal did not extend the claim window",
+        { before: own.expiresAt, after: renewed.expiresAt },
+      );
+    }
+    return success("Claim renewed", { issue: issueNumber, claim: renewed });
   }
   if (
     prNumber === undefined &&
@@ -2346,6 +2432,30 @@ export async function executeCommand(
     return await commandInit(commandContext, parsed);
   if (group === "onboard" && (second === undefined || second === "inspect"))
     return await commandOnboard(commandContext, parsed);
+  if (group === "config" && second === "user")
+    return await commandConfigUser(commandContext, parsed);
+  if (
+    group === "decide" &&
+    ["next", "record", "list", "show", "scope"].includes(second ?? "")
+  ) {
+    return await commandDecide(commandContext, parsed, second!);
+  }
+  if (
+    group === "handoff" &&
+    ["capture", "seal", "read"].includes(second ?? "")
+  ) {
+    // The GitHub resolution is passed as a thunk so a `handoff` verb that
+    // refuses on its own arguments does so without a network read first.
+    return await commandHandoff(
+      commandContext,
+      parsed,
+      second!,
+      async (): Promise<OrchestratorGitHub> => {
+        const adapter = await github(commandContext);
+        return { adapter, policy: await resolveDefaultPolicy(adapter) };
+      },
+    );
+  }
   if (group === "config" && second === "validate")
     return await commandConfigValidate(commandContext, parsed);
   if (group === "repository" && second === "doctor")
@@ -2378,12 +2488,12 @@ export async function executeCommand(
   }
   if (
     group === "claim" &&
-    ["acquire", "release", "status"].includes(second ?? "")
+    ["acquire", "release", "status", "renew"].includes(second ?? "")
   ) {
     return await claimOperation(
       commandContext,
       parsed,
-      second as "acquire" | "release" | "status",
+      second as "acquire" | "release" | "status" | "renew",
     );
   }
   if (group === "verify" && second === "commands")

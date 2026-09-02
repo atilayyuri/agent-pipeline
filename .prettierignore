@@ -12,4 +12,5 @@ packages/cli/config.schema.json
 # single line and make every later edit rewrite the whole paragraph.
 .decisions/
 docs/orchestrator-guide.md
+HOW-TO-ORCHESTRATE.md
 

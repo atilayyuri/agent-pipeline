@@ -90,6 +90,29 @@ export const PipelineConfigSchema = z
         requireIndependentReview: true,
         requireResolvedConversations: true,
       }),
+    /**
+     * Routes a small, low-risk diff to a reduced review. `enabled` defaults to
+     * FALSE: a gate is never lightened by upgrading the CLI, only by a
+     * repository saying so out loud.
+     */
+    trivialTier: z
+      .object({
+        enabled: z.boolean().default(false),
+        namespace: z
+          .string()
+          .regex(/^[a-z][a-z0-9-]{0,62}$/)
+          .optional(),
+        maxFiles: z.number().int().min(1).max(100).default(3),
+        maxLines: z.number().int().min(1).max(10_000).default(40),
+        neverTrivial: z.array(z.string().min(1)).default([]),
+      })
+      .strict()
+      .default({
+        enabled: false,
+        maxFiles: 3,
+        maxLines: 40,
+        neverTrivial: [],
+      }),
     controlPlanePaths: z.array(z.string().min(1)).min(1),
     highRiskPaths: z.array(z.string().min(1)).default([]),
     merge: z
@@ -143,6 +166,26 @@ export const PipelineConfigSchema = z
         });
       }
     }
+    if (config.trivialTier.enabled) {
+      const declared = config.trivialTier.namespace;
+      if (declared === undefined) {
+        refinement.addIssue({
+          code: "custom",
+          path: ["trivialTier", "namespace"],
+          message: "An enabled trivial tier must name its review namespace",
+        });
+      } else if (
+        !config.reviews.namespaces.some(
+          (namespace) => namespace.name === declared,
+        )
+      ) {
+        refinement.addIssue({
+          code: "custom",
+          path: ["trivialTier", "namespace"],
+          message: `Trivial-tier namespace is not a declared review namespace: ${declared}`,
+        });
+      }
+    }
     const actorRoles = Object.values(config.roles).flat();
     if (new Set(actorRoles).size !== actorRoles.length) {
       refinement.addIssue({
@@ -155,10 +198,23 @@ export const PipelineConfigSchema = z
 
 export type PipelineConfig = z.infer<typeof PipelineConfigSchema>;
 
-export const pipelineConfigJsonSchema = z.toJSONSchema(PipelineConfigSchema, {
-  target: "draft-2020-12",
-  io: "input",
-});
+/**
+ * The published contract schema. `$id` is a URN rather than a URL on purpose:
+ * this package is private, so an `https://` id would promise a document nobody
+ * can fetch. The trailing segment is the adapter's `schemaVersion`, so the
+ * identity changes when the contract's shape does.
+ *
+ * The integrity workflow requires `$id` and `$schema` on every published
+ * schema, and it is declared here rather than in the generator so the runtime
+ * export and the committed file cannot disagree.
+ */
+export const pipelineConfigJsonSchema = {
+  $id: "urn:ai-native-pipeline:pipeline-config:1",
+  ...z.toJSONSchema(PipelineConfigSchema, {
+    target: "draft-2020-12",
+    io: "input",
+  }),
+};
 
 function canonicalize(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonicalize);
@@ -272,6 +328,12 @@ export function createDefaultConfig(
     pullRequestPolicy: {
       requireIndependentReview: true,
       requireResolvedConversations: true,
+    },
+    trivialTier: {
+      enabled: false,
+      maxFiles: 3,
+      maxLines: 40,
+      neverTrivial: [],
     },
     controlPlanePaths: [
       ".agent-pipeline.yml",

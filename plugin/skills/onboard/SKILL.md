@@ -1,6 +1,6 @@
 ---
 name: onboard
-description: Inspect a repository and propose its versioned agent-pipeline adapter for human approval.
+description: Set up a repository that has never used the pipeline, by proposing its adapter and its AGENTS.md for human approval. Use on "onboard this repository", "set this project up", "add the pipeline to this repo", "this project is not set up yet", and whenever a verb refuses because `.agent-pipeline.yml` is missing.
 argument-hint: "[--output <path>] [--dry-run]"
 allowed-tools: Bash Read Grep Glob
 ---

@@ -35,9 +35,11 @@ import {
   type Clock,
 } from "./claims.js";
 import {
+  commandBoard,
   commandConfigUser,
   commandDecide,
   commandHandoff,
+  type BoardAccess,
   type OrchestratorGitHub,
 } from "./orchestrator.js";
 import {
@@ -58,10 +60,24 @@ import {
 import {
   allowedTransitions,
   lifecycleStates,
+  routeState,
   stateFromLabels,
   type LifecycleState,
 } from "./lifecycle.js";
 import { matchesAny } from "./pattern.js";
+import { bundledDocs, readBundledDoc, type BundledDoc } from "./bundled.js";
+import { mergeProjectAgents, renderProjectAgents } from "./project-agents.js";
+import {
+  classifyProbe,
+  readProtection,
+  readRulesets,
+  summariseEnforcement,
+  type BranchProtection,
+  type EnforcementReport,
+  type RulesetSummary,
+} from "./enforcement.js";
+import { absent, present, unreadable, type Reading } from "./reading.js";
+import { classifyTier, type TierDecision } from "./tier.js";
 import { loadPlan, validatePlan } from "./plan.js";
 import {
   resolveDefaultPolicy,
@@ -86,6 +102,7 @@ interface ReviewScope {
   policy: TrustedPolicy;
   pr: GitHubPullRequest;
   files: string[];
+  tier: TierDecision;
   namespaces: string[];
   requiredNamespaces: string[];
   controlPlane: boolean;
@@ -201,20 +218,49 @@ async function reviewScope(
       "No trusted review namespace covers the immutable diff",
     );
   }
+  const controlPlane = files.some((file) =>
+    matchesAny(policy.config.controlPlanePaths, file),
+  );
+  const highRisk = files.some((file) =>
+    matchesAny(policy.config.highRiskPaths, file),
+  );
+  const namespaces = applicable.map((namespace) => namespace.name);
+  const required = applicable
+    .filter((namespace) => namespace.required)
+    .map((namespace) => namespace.name);
+  const tierConfig = policy.config.trivialTier;
+  const tier = classifyTier({
+    enabled: tierConfig.enabled,
+    namespace: tierConfig.namespace,
+    applicable: namespaces,
+    files,
+    // Absent counts force the full tier rather than defaulting to zero, which
+    // would read an unreadable diff as the smallest possible one.
+    changedLines:
+      pr.additions === undefined || pr.deletions === undefined
+        ? undefined
+        : pr.additions + pr.deletions,
+    maxFiles: tierConfig.maxFiles,
+    maxLines: tierConfig.maxLines,
+    controlPlane,
+    highRisk,
+    neverTrivial: tierConfig.neverTrivial,
+  });
   return {
     policy,
     pr,
     files,
-    namespaces: applicable.map((namespace) => namespace.name),
-    requiredNamespaces: applicable
-      .filter((namespace) => namespace.required)
-      .map((namespace) => namespace.name),
-    controlPlane: files.some((file) =>
-      matchesAny(policy.config.controlPlanePaths, file),
-    ),
-    highRisk: files.some((file) =>
-      matchesAny(policy.config.highRiskPaths, file),
-    ),
+    tier,
+    namespaces,
+    // A trivial diff still needs a real verdict; it needs ONE instead of
+    // several. The reduced set is always a subset of what the full tier would
+    // have demanded, so this can never require something the full path did not.
+    requiredNamespaces:
+      tier.tier === "trivial" && tier.namespace !== undefined
+        ? [tier.namespace]
+        : required,
+    controlPlane,
+    highRisk,
   };
 }
 
@@ -500,18 +546,45 @@ async function commandInit(
       `Refusing to overwrite existing file: ${output}`,
     );
   }
+  // A repository's own agent instructions are not ours to replace, so an
+  // existing AGENTS.md is appended to and only a section this tool wrote before
+  // is rewritten.
+  const agentsPath = path.resolve(commandContext.cwd, "AGENTS.md");
+  const section = renderProjectAgents(config);
+  let agentsText = section;
+  let agentsAction: "created" | "appended" | "replaced" = "created";
+  try {
+    const existing = await readFile(agentsPath, "utf8");
+    const merged = mergeProjectAgents(existing, section);
+    agentsText = merged.text;
+    agentsAction = merged.action;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw new OutcomeError("BLOCKED", "Unable to inspect AGENTS.md", {
+        path: agentsPath,
+      });
+    }
+  }
+
   if (booleanOption(parsed, "dry-run")) {
     return planned("Repository initialization", {
       output,
       inspection,
       config,
+      agents: { path: agentsPath, action: agentsAction, text: agentsText },
     });
   }
   await writeFile(output, configToYaml(config), {
     encoding: "utf8",
     mode: 0o600,
   });
-  return success("Repository initialized", { output, inspection, config });
+  await writeFile(agentsPath, agentsText, { encoding: "utf8" });
+  return success("Repository initialized", {
+    output,
+    inspection,
+    config,
+    agents: { path: agentsPath, action: agentsAction },
+  });
 }
 
 async function commandOnboard(
@@ -520,12 +593,39 @@ async function commandOnboard(
 ): Promise<Outcome> {
   rejectUnknownOptions(parsed, []);
   const inspection = await inspectRepository(commandContext);
+  const proposedConfig = createDefaultConfig(
+    inspection.projectName as string,
+    inspection.repository as string | undefined,
+  );
   return success("Repository inspected for onboarding", {
     inspection,
-    proposedConfig: createDefaultConfig(
-      inspection.projectName as string,
-      inspection.repository as string | undefined,
-    ),
+    proposedConfig,
+    // Proposed for the SAME human approval as the adapter. It points at the
+    // pipeline's contract rather than copying it, so the rules cannot drift
+    // per project.
+    proposedAgents: {
+      path: path.resolve(commandContext.cwd, "AGENTS.md"),
+      text: renderProjectAgents(proposedConfig),
+    },
+  });
+}
+
+async function commandDocs(
+  parsed: ParsedArguments,
+  requested: string | undefined,
+): Promise<Outcome> {
+  rejectUnknownOptions(parsed, []);
+  if (requested === undefined || !(requested in bundledDocs)) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      `Unknown document; expected one of: ${Object.keys(bundledDocs).join(", ")}`,
+    );
+  }
+  const doc = await readBundledDoc(requested as BundledDoc);
+  return success(`Bundled document: ${requested}`, {
+    document: requested,
+    path: doc.path,
+    text: doc.text,
   });
 }
 
@@ -543,6 +643,82 @@ async function commandConfigValidate(
     schemaVersion: loaded.config.schemaVersion,
     pipelineVersion: loaded.config.pipelineVersion,
   });
+}
+
+/**
+ * Probes what the PLATFORM enforces, as opposed to what the pipeline enforces.
+ * Every field is three-state, because "GitHub says this repository's plan has
+ * no branch protection" and "I could not read branch protection" are opposite
+ * findings and only one of them means the branch is unguarded.
+ *
+ * Owed by ADR 0007's amendment: until this existed the documentation had to
+ * tell the operator to go and check the settings by hand.
+ */
+async function enforcementReport(
+  githubAdapter: GitHubAdapter,
+  defaultBranch: string,
+): Promise<EnforcementReport> {
+  let branchProtection: Reading<BranchProtection>;
+  try {
+    branchProtection = readProtection(
+      await githubAdapter.branchProtectionRaw(defaultBranch),
+    );
+  } catch (error) {
+    branchProtection = classifyProbe(
+      error,
+      "branch protection",
+      `no branch protection is configured on ${defaultBranch}`,
+    );
+  }
+
+  let rulesets: Reading<RulesetSummary>;
+  try {
+    rulesets = readRulesets(await githubAdapter.rulesetsRaw());
+  } catch (error) {
+    rulesets = classifyProbe(error, "rulesets", "no ruleset is configured");
+  }
+
+  let codeownersFile: Reading<{ path: string }>;
+  try {
+    await githubAdapter.getFileAtRef(".github/CODEOWNERS", defaultBranch);
+    codeownersFile = present({ path: ".github/CODEOWNERS" });
+  } catch (error) {
+    codeownersFile = classifyProbe(
+      error,
+      "CODEOWNERS",
+      "no .github/CODEOWNERS on the default branch",
+    );
+  }
+
+  // Enforcement is a fact about protection, not about the file. A CODEOWNERS
+  // that nothing requires is a list of names, so an unreadable protection makes
+  // this unreadable too rather than false.
+  const codeownersEnforced: Reading<boolean> =
+    branchProtection.state === "unreadable"
+      ? unreadable("branch protection is unreadable, so enforcement is unknown")
+      : codeownersFile.state !== "present"
+        ? absent("there is no CODEOWNERS to enforce")
+        : branchProtection.state === "absent"
+          ? absent("no branch protection requires a code owner's review")
+          : present(branchProtection.value.requiresCodeOwnerReview);
+
+  const mergeQueue: Reading<boolean> =
+    rulesets.state === "present"
+      ? present(rulesets.value.mergeQueue)
+      : rulesets.state === "absent"
+        ? absent(rulesets.reason)
+        : unreadable(rulesets.reason);
+
+  const partial = {
+    repository: githubAdapter.repository,
+    defaultBranch,
+    branchProtection,
+    rulesets,
+    codeownersFile,
+    codeownersEnforced,
+    mergeQueue,
+  };
+  return { ...partial, summary: summariseEnforcement(partial) };
 }
 
 async function commandDoctor(
@@ -568,12 +744,16 @@ async function commandDoctor(
       },
     );
   }
+  const enforcement = await enforcementReport(githubAdapter, policy.refName);
   return success("Repository doctor checks passed", {
     root: await commandContext.git.root(),
     clean,
     repository: githubAdapter.repository,
     trustedPolicySha: policy.commitSha,
     trustedConfigDigest: policy.configDigest,
+    // What the PLATFORM enforces, separate from what the pipeline enforces.
+    // A pipeline gate holding is not evidence that a branch is guarded.
+    enforcement,
   });
 }
 
@@ -1597,6 +1777,8 @@ async function commandReviewScope(
         ? scope.namespaces
         : [requestedNamespace],
     requiredNamespaces: scope.requiredNamespaces,
+    tier: scope.tier.tier,
+    tierReasons: scope.tier.reasons,
     controlPlane: scope.controlPlane,
     highRisk: scope.highRisk,
     evidenceDigest: verified.evidence.digest,
@@ -2344,11 +2526,14 @@ async function commandOperate(
           };
         }
         const state = stateFromLabels(resource.labels);
+        const route = routeState(state);
         return {
           kind: "issue",
           number: resource.number,
           current: state,
           allowed: allowedTransitions(state),
+          next: route.kind === "role" ? route.role : null,
+          stop: route.kind === "stop" ? route.reason : null,
         };
       }),
     });
@@ -2362,10 +2547,15 @@ async function commandOperate(
     const resource = await githubAdapter.getIssueResource(Number(value));
     if (!resource.isPullRequest) {
       const state = stateFromLabels(resource.labels);
+      const route = routeState(state);
       return success("Next issue operation calculated", {
         issue: resource.number,
         current: state,
         allowed: allowedTransitions(state),
+        // An issue answers with a role too, so a driver never has to map a
+        // state name onto an actor itself.
+        next: route.kind === "role" ? route.role : null,
+        stop: route.kind === "stop" ? route.reason : null,
       });
     }
     parsed.options.set("pr", [value]);
@@ -2432,8 +2622,28 @@ export async function executeCommand(
     return await commandInit(commandContext, parsed);
   if (group === "onboard" && (second === undefined || second === "inspect"))
     return await commandOnboard(commandContext, parsed);
+  if (group === "docs") return await commandDocs(parsed, second);
   if (group === "config" && second === "user")
     return await commandConfigUser(commandContext, parsed);
+  if (group === "board" && second === undefined) {
+    // The adapter scopes every call by API path rather than by cwd, so one
+    // process can read many repositories without changing directory.
+    return await commandBoard(
+      commandContext,
+      parsed,
+      (repository): Promise<BoardAccess> => {
+        const adapter = new GitHubAdapter(
+          commandContext.runner,
+          repository,
+          commandContext.cwd,
+        );
+        return Promise.resolve({
+          adapter,
+          policy: () => resolveDefaultPolicy(adapter),
+        });
+      },
+    );
+  }
   if (
     group === "decide" &&
     ["next", "record", "list", "show", "scope"].includes(second ?? "")

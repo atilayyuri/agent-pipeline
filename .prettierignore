@@ -11,6 +11,7 @@ packages/cli/config.schema.json
 # produces a one-line diff. `proseWrap: "never"` would collapse each paragraph to a
 # single line and make every later edit rewrite the whole paragraph.
 .decisions/
-docs/orchestrator-guide.md
-HOW-TO-ORCHESTRATE.md
+OPERATOR.md
+AGENTS.md
+ROADMAP.md
 

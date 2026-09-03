@@ -11,7 +11,8 @@
     "lint": "eslint .",
     "test": "pnpm --recursive test",
     "typecheck": "pnpm --recursive typecheck",
-    "validate": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test && pnpm build"
+    "validate": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test && pnpm test:plugin && pnpm build",
+    "test:plugin": "node --test plugin/scripts/bash-policy.test.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^9.34.0",

@@ -36,6 +36,16 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
+      # Corepack must run BEFORE setup-node, because `cache: pnpm` resolves the
+      # cache key by invoking pnpm and fails with "Unable to locate executable
+      # file: pnpm" when nothing has put it on PATH yet. Enabling it afterwards
+      # is too late, which is why this workflow had never completed a run.
+      - name: Enable the packaged package manager
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          corepack enable
+
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:

@@ -22,6 +22,20 @@ import {
   type DecisionTier,
 } from "./decisions.js";
 import {
+  classifyLane,
+  claimBearing,
+  countPhases,
+  headline,
+  lanePhases,
+  phaseOf,
+  summarise,
+  type Board,
+  type BoardLane,
+  type BoardProject,
+  type BoardUnreachable,
+} from "./board.js";
+import { resolveClaimState } from "./claims.js";
+import {
   assertedDigest,
   handoffSections,
   parseAsserted,
@@ -30,6 +44,7 @@ import {
 } from "./handoff.js";
 import { OutcomeError, success, type Outcome } from "./outcome.js";
 import {
+  findProject,
   loadUserConfig,
   normalizeHandle,
   userConfigJsonSchema,
@@ -57,8 +72,174 @@ export interface OrchestratorGitHub {
   policy: TrustedPolicy;
 }
 
+/**
+ * A board read needs the adapter; it needs the trusted policy only for the
+ * deeper claim read, so `policy` is a thunk the caller invokes at most once.
+ */
+export interface BoardAccess {
+  adapter: GitHubAdapter;
+  policy: () => Promise<TrustedPolicy>;
+}
+
 function planned(message: string, data: unknown): Outcome {
   return success(`${message} (dry run)`, data);
+}
+
+function reasonOf(error: unknown): string {
+  if (error instanceof OutcomeError) {
+    return `${error.outcome.code}: ${error.outcome.message}`;
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Enumerates lane state over one or many repositories.
+ *
+ * Two readers, one verb: the operator reads it to observe, and the orchestrator
+ * reads it to choose what to drive. That is deliberate — a driver picking work
+ * from a different derivation than the one its operator is watching gives two
+ * answers to one question.
+ */
+export async function commandBoard(
+  commandContext: OrchestratorContext,
+  parsed: ParsedArguments,
+  /**
+   * Policy is resolved LAZILY and only for `--claims`, because a bare readout
+   * needs the issue list and nothing else. Resolving it upfront made every
+   * repository without an `.agent-pipeline.yml` read as unreachable, which is
+   * precisely the repository an operator most wants to be able to look at.
+   */
+  resolveProject: (repository: string) => Promise<BoardAccess>,
+): Promise<Outcome> {
+  rejectUnknownOptions(parsed, ["project", "claims", "phase"]);
+  const withClaims = booleanOption(parsed, "claims");
+  const phaseFilter = option(parsed, "phase");
+  if (
+    phaseFilter !== undefined &&
+    !(lanePhases as readonly string[]).includes(phaseFilter)
+  ) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      `Option --phase must be one of: ${lanePhases.join(", ")}`,
+    );
+  }
+
+  const userConfig = (await loadUserConfig(commandContext.environment))?.config;
+  const requested = option(parsed, "project");
+  let targets: { repository: string; initiative?: string }[];
+  if (requested !== undefined) {
+    const registered = userConfig && findProject(userConfig, requested);
+    targets = [
+      {
+        repository: requested,
+        ...(registered?.initiative === undefined
+          ? {}
+          : { initiative: registered.initiative }),
+      },
+    ];
+  } else if (userConfig !== undefined && userConfig.projects.length > 0) {
+    targets = userConfig.projects.map((project) => ({
+      repository: project.repository,
+      ...(project.initiative === undefined
+        ? {}
+        : { initiative: project.initiative }),
+    }));
+  } else {
+    const local = await commandContext.git.remoteRepository();
+    if (local === undefined) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "No project registry and no GitHub origin remote to fall back on",
+        {
+          remedy:
+            "Register projects in the user configuration, or run inside a repository with a GitHub origin",
+        },
+      );
+    }
+    targets = [{ repository: local }];
+  }
+
+  const projects: BoardProject[] = [];
+  const unreachable: BoardUnreachable[] = [];
+
+  for (const target of targets) {
+    try {
+      const { adapter, policy } = await resolveProject(target.repository);
+      const resources = await adapter.listOpenIssueResources();
+      let resolvedPolicy: TrustedPolicy | undefined;
+      const lanes: BoardLane[] = [];
+      for (const resource of resources) {
+        const classification = classifyLane(resource.labels);
+        const lane: BoardLane = {
+          number: resource.number,
+          title: resource.title,
+          kind: resource.isPullRequest ? "pull-request" : "issue",
+          state:
+            classification.kind === "state"
+              ? classification.state
+              : classification.kind,
+          phase: phaseOf(classification),
+          ...(resource.url === undefined ? {} : { url: resource.url }),
+          ...(classification.kind === "malformed"
+            ? { defect: classification.reason }
+            : {}),
+        };
+        if (withClaims && claimBearing(classification)) {
+          // Bounded on purpose: only a lane whose state could legitimately hold
+          // a claim is worth an extra read per lane, and the policy behind it is
+          // fetched once per project rather than once per lane.
+          resolvedPolicy ??= await policy();
+          const state = resolveClaimState(
+            await adapter.listIssueComments(resource.number),
+            resource.number,
+            resolvedPolicy.config,
+            resolvedPolicy.commitSha,
+            resolvedPolicy.configDigest,
+            commandContext.clock.now(),
+          );
+          lane.claim =
+            state.live.length > 0
+              ? "live"
+              : state.lapsed.length > 0
+                ? "abandoned"
+                : "none";
+          const holder = state.live[0] ?? state.lapsed[0];
+          if (holder !== undefined) lane.claimant = holder.actor;
+        }
+        lanes.push(lane);
+      }
+      const visible =
+        phaseFilter === undefined
+          ? lanes
+          : lanes.filter((lane) => lane.phase === phaseFilter);
+      projects.push({
+        repository: target.repository,
+        ...(target.initiative === undefined
+          ? {}
+          : { initiative: target.initiative }),
+        lanes: visible,
+        counts: countPhases(lanes),
+      });
+    } catch (error) {
+      // A repository that could not be read is recorded as unread. It is never
+      // pushed into `projects` with zero lanes.
+      unreachable.push({
+        repository: target.repository,
+        ...(target.initiative === undefined
+          ? {}
+          : { initiative: target.initiative }),
+        reason: reasonOf(error),
+      });
+    }
+  }
+
+  const board: Board = {
+    projects,
+    unreachable,
+    claimsRead: withClaims,
+    summary: summarise(projects, unreachable),
+  };
+  return success(headline(board), board);
 }
 
 async function repoRoot(

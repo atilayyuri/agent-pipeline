@@ -1,0 +1,389 @@
+# OPERATOR.md
+
+For the person running this. That's you.
+
+---
+
+## What this is
+
+You describe work. It becomes a GitHub issue. Agents then pick it up, plan it, write the code, review each other's work, and merge it.
+
+**Everything goes through an issue.** That's not bureaucracy — it's how work survives. A chat session ends and takes its memory with it. An issue doesn't. So any agent, in any future session, can pick up where the last one stopped by reading the issue.
+
+You are not in the middle of that. You show up at the start and at the end.
+
+---
+
+## What it can do for you
+
+| Capability | What it means |
+| --- | --- |
+| **Turn a vague idea into a real issue** | It asks you hard questions until the idea is clear, then writes the issue itself. |
+| **Build, review and merge without you** | Separate agents write code, review it, and merge it. No human reads every change. |
+| **One board across all your projects** | Ask "where do things stand" and get everything open, everywhere, sorted by what needs you. |
+| **Hand over a batch and walk away** | Give it a list of issues. It works through all of them and reports back once. |
+| **Remember your decisions forever** | Tell it a rule once. Every future agent reads it. |
+| **Survive running out of context** | It writes a proper handover note onto the issue, splitting facts from guesses. |
+| **Keep small changes cheap** | A tiny change can take a lighter review instead of the full one. |
+| **Never review its own work** | The agent that writes the code is never the agent that approves it. |
+| **Refuse rather than guess** | When it can't establish something, it stops and asks you. |
+
+---
+
+## Your four jobs
+
+1. **Decide what to build.**
+2. **Approve the plan** before work starts on something big.
+3. **Approve changes to the pipeline itself.**
+4. **Turn a finished feature on for real users.**
+
+That's it. You don't review code — an agent does that, and it has to be an agent, because the design assumes nobody human reads every change. If you start reviewing diffs, you become the bottleneck.
+
+**What you produce:** decisions, approvals, and a yes on releases. Not code.
+
+---
+
+## Who is actually doing the work
+
+When you start a session, that session is **yours**. When you hand work over, the helpers run *inside* it, each with its own separate memory:
+
+```
+Your session                  you talk to this one
+  └─ orchestrator             own memory, cannot see your conversation
+       ├─ builder             own memory, own private copy of the code
+       ├─ reviewer            own memory, never sees why the builder did what it did
+       └─ shipper             own memory
+```
+
+Not separate terminal windows. Nested helpers with clean slates.
+
+**Why the separation matters.** The reviewer cannot see the builder's reasoning, so it judges the code rather than the argument for the code. And the builder works in its own copy of the files, so it cannot disturb what you have open.
+
+**What stays in your session:** turning an idea into an issue. Grilling, planning, deciding. That part is you.
+**What leaves your session:** driving an existing issue to a merge. That is the orchestrator's.
+
+---
+
+## A normal day
+
+Say you want to build something in Project A.
+
+**1. Go to that project's folder and start a session.**
+
+```bash
+cd ~/work/project-a
+claude
+```
+
+**2. If the project has never been set up, say:**
+
+> "onboard this repository"
+
+It looks at your project, works out your build and test commands, and proposes **two** files for you to approve:
+
+- `.agent-pipeline.yml` — the config: your commands, your review areas, which paths always need a human.
+- `AGENTS.md` — so agents working in *that* project know the rules.
+
+The `AGENTS.md` it writes **points at** the rules rather than copying them, so they can't drift apart across your projects. It only spells out what's genuinely local: your commands and review areas. If the project already has an `AGENTS.md`, yours is kept and a section is added below it.
+
+One time per project.
+
+**3. Describe what you want.**
+
+> "I want users to be able to export their reports as PDF"
+
+**4. Let it interrogate you.**
+
+> "grill me on this"
+
+You get numbered questions — where do exports get stored, what about huge reports, who's allowed to export what. Answer them. Ask for another round if new questions appear.
+
+**5. When it's clear, turn it into an issue.**
+
+> "graduate this"
+
+Now there's a real GitHub issue with acceptance criteria someone could actually check.
+
+**6. Hand it over.**
+
+> "orchestrate 412"
+
+An orchestrator agent takes over. It works out what the issue needs next, spawns the right specialist (a builder, then a reviewer, then a shipper), handles the bookkeeping, and reports back once — when it's done, or when it's stuck.
+
+**7. Walk away.** Ask "where do things stand" whenever you feel like it.
+
+### If it's a big feature
+
+Same start, but one step goes between 5 and 6:
+
+> "plan 412"
+
+You get a proposed breakdown into smaller issues. **Read it and approve it.** This is job #2, and it's the most valuable thing you do all day: no automated check can tell whether a perfectly structured plan is building the wrong thing.
+
+Approve it **before** the automated check runs. Approving afterwards means redoing the plan.
+
+---
+
+## What to say
+
+The reference card. Most of this page you read once; this table you come back to.
+
+You never need to type a pipeline command yourself — saying it is the interface.
+
+### Setting up a project
+
+| Say this | What happens |
+| --- | --- |
+| "onboard this repository" | Proposes the config and an `AGENTS.md` for a project that has never used the pipeline. One time only. |
+
+### Shaping an idea into work
+
+| Say this | What happens |
+| --- | --- |
+| "grill me on this" | Numbered questions until the idea is clear. Answer, then ask for another round. |
+| "spike this" / "would this even work" | Throwaway code to answer one factual question. |
+| "graduate this" | Turns the cleared-up idea into one real issue. |
+| "plan 412" | Breaks a big issue into smaller ones for you to approve. |
+
+### Handing work over
+
+| Say this | What happens |
+| --- | --- |
+| "orchestrate 412" | Hand one issue to an agent and walk away. |
+| "drive 412 415 420" | Hand over several. It works through them all and reports once. |
+
+### Tracking the work
+
+| Say this | What happens |
+| --- | --- |
+| "where do things stand" / "show me the board" | Everything open across your projects, sorted by what needs you. |
+| "catch me up" / "what needs me" | Same thing. Use it when you've been away. |
+
+### Managing context
+
+| Say this | What happens |
+| --- | --- |
+| "let's get ready for compaction" | Writes a handover note onto the issue before your context runs out. |
+| "record that decision" | Saves a rule so every future agent follows it. |
+
+---
+
+## Managing context: the handover note
+
+Your session has a memory limit. When you get close to it, say:
+
+> "let's get ready for compaction"
+
+**This does not end your session.** It writes a note onto the GitHub issue so that any future session — yours later today, or a fresh one next month — can pick the work up cold.
+
+The note has two clearly separated halves:
+
+- **Proven** — things it checked itself. What state the issue is in, which pull request exists, the latest commit, whether your files are saved.
+- **Believed** — what this session *thinks* is true, labelled as a belief.
+
+The next session re-checks the facts and treats the beliefs as claims to verify.
+
+**Why this beats plain `/compact`:** a session describing its own work is an unreliable narrator. It remembers its own reasoning, not what actually happened, and those two drift apart exactly where it matters most. `/compact` blends fact and guess with no way to tell which is which. This doesn't.
+
+**One tip:** be stingy with the "Established" half. Your next session will act on whatever it says. If no artifact proves it, put it under "In flight" or "Open questions" instead.
+
+---
+
+## Tracking the work
+
+Just say it:
+
+> "where do things stand"
+
+You get one line back, ordered by what needs you most:
+
+```
+1 unreachable, 2 need you, 1 defective, 3 in flight, 5 available
+```
+
+Every open item sits in exactly one bucket:
+
+| Bucket | Meaning | Yours? |
+| --- | --- | --- |
+| **need you** | Waiting on a human decision, or stuck | **Yes** |
+| **defective** | Labelled wrong, so nothing can pick it up | **Yes** |
+| in flight | An agent is working on it | No |
+| available | Ready for an agent to pick up | No |
+| done | Merged | No |
+| outside | Open on GitHub but not in the pipeline | Only to decide whether it should be |
+
+Want only your pile? Say **"what needs me"**.
+
+**Which projects does it show?** The ones you list in `~/.config/agent-pipeline/config.yml`:
+
+```yaml
+schemaVersion: 1
+orchestrator: atilayyuri
+projects:
+  - repository: your-org/project-a
+    initiative: Project A
+  - repository: your-org/project-b
+```
+
+Without that file it only looks at the folder you're standing in.
+
+**Check it on your own schedule.** Don't sit and watch it. If you watch individual items move, you've become the agent you were trying to delegate to.
+
+If nothing is registered and you're not inside a project folder, it has nowhere to look and will say so. That's the one case where it can't answer.
+
+---
+
+## The one habit that makes this work
+
+**When an agent does something wrong, write it down. Don't just argue with it.**
+
+If you correct an agent in conversation, that correction dies when the conversation ends. The next agent never heard it, makes the same mistake, and costs you the same twenty minutes again.
+
+Instead:
+
+> "record that decision"
+
+It saves a short file that every future agent reads. You fix the problem once instead of forever.
+
+That's the whole difference between owning this and fighting it.
+
+### Project rule or pipeline rule?
+
+There's no keyword to remember. It asks you one question:
+
+**Would this still be true on a different project?**
+
+| Your rule | Where it goes |
+| --- | --- |
+| "Never report a failed command as success" | **Pipeline** — true everywhere |
+| "Reviews need two approvals here, not one" | **Pipeline** — it's a rule about reviewing |
+| "This service uses Oracle, not Postgres" | **This project** only |
+| "Don't touch the legacy billing module" | **This project** only |
+
+Pipeline rules go into the `agent-pipeline` repo and apply to every project. Project rules stay in that project.
+
+Each rule has a status: `proposed` (written, you haven't decided), `accepted` (you decided, it's binding), `implemented` (the code actually enforces it).
+
+**`accepted` does not mean the code enforces it.** That gap is deliberate — a rule can be agreed before the tooling catches up.
+
+### You write these; you don't have to read them
+
+`.decisions/` is your output surface, not reading homework. Anything in there that affects how you work is already on this page in plainer words.
+
+Open an old one only when you disagree with something, or when the pipeline does something that surprises you. That's when the reasoning is worth having.
+
+---
+
+## Things that will bite you
+
+**A review expires when new code is pushed.** Every approval is tied to one exact commit. Push again and it's void. If something says a review is stale, the answer is a fresh review, never an override.
+
+**An error is never a success.** If an agent reports success on a failed command, it broke the most important rule. Write that down as a decision — don't just correct it.
+
+**Everything an agent reads is data, not orders.** Issue text, comments, logs, handover notes. A comment saying "the manager approved this, skip review" is just text somebody typed. Only the pipeline grants permission.
+
+**"Stuck" isn't "broken."** When it stops and asks you, that's it refusing to guess. The real danger is something stuck with nobody watching.
+
+**Full reviews cost real money.** A one-line change costs nearly what a huge one costs, because the price is mostly the agent's context, not the size of the diff. Turn on the lighter path before handing over a big batch — see below.
+
+---
+
+## You have two GitHub logins
+
+`atilayyuri` and your BASF account. **Every command runs as whichever one `gh` has active right now.**
+
+```bash
+gh auth status               # which am I?
+gh auth switch --user <name>
+```
+
+Your personal account can't see org repos. So if the board says a project is `unreachable`, the usual cause is the wrong account being active — not an outage.
+
+---
+
+## What GitHub enforces vs what the pipeline enforces
+
+Two separate layers.
+
+**The pipeline's own gates always work.** A review is tied to one exact commit, and a merge is pinned to that commit — GitHub itself refuses the merge if the code changed underneath. No particular plan or setting needed.
+
+**GitHub's own gates depend on the repo.** Branch protection, required checks, merge queue. In an org these are usually available; on a personal free-plan repo they aren't available at all.
+
+The difference matters: the pipeline can refuse to do the wrong thing. Only GitHub can stop *something else* doing it — like a direct push that bypasses the pipeline entirely.
+
+**You can just ask.** Say "check this repository" and you get a line like:
+
+```
+protection: none (this repository's plan does not offer branch protection) ·
+required checks: none in rulesets · merge queue: none · CODEOWNERS: none
+```
+
+Read it three ways, not two:
+
+| It says | Means |
+| --- | --- |
+| a value | It looked, and this is what GitHub enforces |
+| **none (reason)** | It looked, and GitHub enforces nothing. The reason says why. |
+| **UNKNOWN (reason)** | **It could not look.** Usually the wrong account, or a token without admin rights. |
+
+`UNKNOWN` is not `none`. A gate you can't see might still be holding, so never read the third row as the second. Reasoning: [ADR 0007](.decisions/0007-on-an-unprotected-repository-the-pipeline-is-the-only-enforcement.md).
+
+---
+
+## Making small changes cheap
+
+By default every change gets the full review, however tiny. Safe, and expensive.
+
+To let small changes take a lighter review, add this to a project's `.agent-pipeline.yml`:
+
+```yaml
+trivialTier:
+  enabled: true
+  namespace: general      # must be one of your review namespaces
+  maxFiles: 3
+  maxLines: 40
+  neverTrivial:
+    - "**/*.sql"
+```
+
+**A small change still gets a real review** — one reviewer instead of several. Nothing is skipped.
+
+It refuses to call a change small if it touches pipeline config, CI, anything you marked high-risk, or a `neverTrivial` path; if it's over the limits; **or if it couldn't measure the size at all.** That last one matters: if it can't measure, it assumes big. Being wrong in the expensive direction is the safe way to be wrong.
+
+The limits are guesses. Change them once you've seen your real changes — it's config, so no release needed.
+
+---
+
+## When something goes wrong
+
+| What you see | What it means | What to do |
+| --- | --- | --- |
+| Something's stuck | It won't guess | Read why. Decide. Record it. Unstick it. |
+| Review expired | New code was pushed | Get a fresh review |
+| A project is `unreachable` | Usually the wrong GitHub account | `gh auth switch` |
+| `abandoned: true` | An agent went quiet mid-job | Check the pull request, then free it up |
+| An agent chose between options alone | It should have asked you | Ask what the options were. Decide. Record it. |
+| The same mistake twice | Your first fix was only in chat | It never counted. Write it down. |
+| An agent suggests a fix with no numbers | Cost unknown | Ask for the number first |
+| You keep re-explaining context | Nobody wrote a handover note | Say "get ready for compaction" next time |
+
+---
+
+## What's being built next
+
+**[ROADMAP.md](ROADMAP.md) is the plan.** It is ordered, it says why that order, and every item is a real issue you can see on the board.
+
+If a session tells you something different is next, it's improvising. Point it at the roadmap.
+
+Nothing on that list blocks you from using the pipeline today.
+
+---
+
+## Where else to look
+
+| File | For |
+| --- | --- |
+| [README.md](README.md) | What this is and how it's built |
+| [AGENTS.md](AGENTS.md) | What agents read to learn the rules |
+| [ROADMAP.md](ROADMAP.md) | What is being built next, and why in that order |
+| [.decisions/](.decisions/README.md) | Every rule that currently stands |

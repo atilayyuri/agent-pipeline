@@ -54,6 +54,8 @@ const pullRequestSchema = z
     reviewDecision: z.string().nullable().optional(),
     mergeStateStatus: z.string().nullable().optional(),
     changed_files: z.number().int().nonnegative().optional(),
+    additions: z.number().int().nonnegative().optional(),
+    deletions: z.number().int().nonnegative().optional(),
     merged_at: z.string().nullable().optional(),
     merge_commit_sha: z.string().nullable().optional(),
     auto_merge: z.unknown().nullable().optional(),
@@ -103,6 +105,8 @@ export interface GitHubPullRequest extends GitHubIssue {
   reviewDecision?: string | null;
   mergeStateStatus?: string | null;
   changedFiles?: number;
+  additions?: number;
+  deletions?: number;
   mergedAt?: string | null;
   mergeCommitSha?: string | null;
   autoMergeEnabled: boolean;
@@ -401,6 +405,8 @@ export class GitHubAdapter {
       ...(pr.changed_files === undefined
         ? {}
         : { changedFiles: pr.changed_files }),
+      ...(pr.additions === undefined ? {} : { additions: pr.additions }),
+      ...(pr.deletions === undefined ? {} : { deletions: pr.deletions }),
       ...(pr.merged_at === undefined ? {} : { mergedAt: pr.merged_at }),
       ...(pr.merge_commit_sha === undefined
         ? {}
@@ -427,6 +433,28 @@ export class GitHubAdapter {
       baseSha ?? pr!.baseSha,
       headSha ?? pr!.headSha,
     );
+  }
+
+  /**
+   * Raw reads for the enforcement probe. They return parsed JSON rather than a
+   * shaped type, and they let the adapter's own error mapping through, because
+   * `classifyProbe` needs to tell a 403-by-plan from a 403-by-permission and
+   * that distinction lives in the error, not in a success shape.
+   */
+  async branchProtectionRaw(branch: string): Promise<unknown> {
+    const text = await this.gh([
+      "api",
+      `repos/${this.repository}/branches/${encodeURIComponent(branch)}/protection`,
+    ]);
+    return JSON.parse(text);
+  }
+
+  async rulesetsRaw(): Promise<unknown> {
+    const text = await this.gh([
+      "api",
+      `repos/${this.repository}/rulesets?includes_parents=true`,
+    ]);
+    return JSON.parse(text);
   }
 
   async getDefaultBranch(): Promise<string> {

@@ -71,3 +71,30 @@ plan held in a conversation. Item 1 is the one to take first, and it should be t
 
 The flat label-derived lifecycle stays for now. Items 3 and 4 will need a richer lane record,
 and that is the point at which this decision gets revisited rather than extended.
+
+## Amendment, 2026-09-03 — the readout moves ahead of assembly and dispatch
+
+The deferred list above ordered epic assembly and parallel dispatch ahead of cross-project
+enumeration. The operator's own framing corrected that: the role is to **observe and guide an
+orchestrator**, not to be one.
+
+Under that framing the original order is wrong, because there is no point optimising the throughput
+of a loop nobody can watch. Both of the deferred throughput items make an unobservable loop faster;
+the readout is what makes the loop observable at all, and it is also what an orchestrator reads to
+choose its own work. One derivation, two readers: an orchestrator picking lanes from a different
+derivation than the one its operator is watching gives two answers to one question.
+
+The revised order is:
+
+1. **The board readout** — cross-project lane enumeration, glance-shaped, unreachable projects held
+   strictly apart from empty ones.
+2. **The orchestrator shell** — a spawn target that drives the lanes it is handed, so the operator
+   delegates rather than holding the loop.
+3. **A trivial tier**, still the gate before bulk delegation.
+4. Epic assembly, then parallel dispatch.
+
+One ruling rides with this: an orchestrator run ends when **every lane it was handed reaches a
+terminal state or a park**, and it reports once. The rejected alternative was stopping at the first
+park, which sounds safer and is not: one parked lane would hold four healthy ones, and the operator
+would be pulled back in on every park, which is being the orchestrator again under another name.
+Observation is over the population; a park is reported, never waited on.

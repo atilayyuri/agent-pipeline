@@ -74,3 +74,39 @@ export function stateFromLabels(labels: readonly string[]): LifecycleState {
   }
   return states[0]!;
 }
+
+/**
+ * Which actor a lane in this state is waiting on.
+ *
+ * This map lives in code because routing is a decision, and a decision an agent
+ * makes from a state name is a routing table it invented. `operate next-state`
+ * relays this; nothing else derives it.
+ */
+export type LaneRoute =
+  { kind: "role"; role: string } | { kind: "stop"; reason: string };
+
+const routes: Readonly<Record<LifecycleState, LaneRoute>> = {
+  "needs-triage": { kind: "role", role: "triager" },
+  "ready-for-human": {
+    kind: "stop",
+    reason: "waiting on a human product or architecture decision",
+  },
+  "ready-for-agent": { kind: "role", role: "builder" },
+  claimed: { kind: "role", role: "builder" },
+  planned: { kind: "role", role: "builder" },
+  building: { kind: "role", role: "builder" },
+  review: { kind: "role", role: "reviewer" },
+  repair: { kind: "role", role: "builder" },
+  "ci-healing": { kind: "role", role: "ci-healer" },
+  "ready-to-ship": { kind: "role", role: "shipper" },
+  "merge-queued": {
+    kind: "stop",
+    reason: "in the merge queue, which lands it on its own clock",
+  },
+  merged: { kind: "stop", reason: "already merged" },
+  parked: { kind: "stop", reason: "parked for a human" },
+};
+
+export function routeState(state: LifecycleState): LaneRoute {
+  return routes[state];
+}

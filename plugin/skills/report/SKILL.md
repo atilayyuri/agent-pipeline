@@ -1,6 +1,6 @@
 ---
 name: report
-description: Create a structured pipeline issue from a user-supplied problem report.
+description: File one structured issue from something noticed. Use on "file an issue for this", "report this", "log that bug", "raise a ticket", and autonomously the moment tangential work is spotted mid-task. It lands carrying needs-triage and nothing else; classifying is triage's job.
 argument-hint: "--title <title> (--body <text> | --body-file <path>) [--dry-run]"
 allowed-tools: Bash
 ---

@@ -1,4 +1,5 @@
 {
+  "$id": "urn:ai-native-pipeline:pipeline-config:1",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
@@ -268,6 +269,46 @@
         "requireResolvedConversations": {
           "default": true,
           "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "trivialTier": {
+      "default": {
+        "enabled": false,
+        "maxFiles": 3,
+        "maxLines": 40,
+        "neverTrivial": []
+      },
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "namespace": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,62}$"
+        },
+        "maxFiles": {
+          "default": 3,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "maxLines": {
+          "default": 40,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000
+        },
+        "neverTrivial": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         }
       },
       "additionalProperties": false

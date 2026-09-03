@@ -11,16 +11,18 @@ Four sentences of architecture, and everything else follows from them:
 
 When something goes wrong, the diagnostic question is always which of those four was violated.
 
-New here and steering rather than coding? Read **[the orchestrator's guide](docs/orchestrator-guide.md)** and **[HOW-TO-ORCHESTRATE.md](HOW-TO-ORCHESTRATE.md)**.
+**Running this rather than coding in it? Read [OPERATOR.md](OPERATOR.md).** If you are an agent, read [AGENTS.md](AGENTS.md).
 
 The project is inspired by the MIT-licensed [kamp.us fabrika](https://github.com/kamp-us/phoenix), but it is an independent implementation. It keeps the general architecture while removing kamp.us-specific product, deployment, and governance policy.
 
 ## What it provides
 
 - A deterministic TypeScript CLI with typed JSON outcomes and fail-closed errors.
-- A Claude Code plugin with 15 skills and 7 role-restricted agents: 11 that run the delivery chain, plus 4 the operator runs.
+- A Claude Code plugin with 16 skills and 8 role-restricted agents: 11 that run the delivery chain, 4 the operator runs, and one orchestrator that dispatches the rest.
+- **A cross-project board** that sorts every open lane into one phase and holds unreachable repositories strictly apart from empty ones.
 - Intake, triage, epic planning, build, independent review, CI healing, merge, deployment, and release gates.
 - SHA-bound verification evidence and review verdicts. A new commit invalidates both.
+- **An opt-in trivial tier**: a small, low-risk diff is reviewed under one namespace instead of several, routed default-deny by a pure function and never by an agent.
 - Renewable lane claims, with a lapsed claim reported as distinct from an unclaimed issue, so an abandoned lane is findable.
 - Trusted base-branch policy loading rather than pull-request-controlled policy.
 - **A two-tier decision corpus.** Rulings that govern pipeline behaviour live in [`.decisions/`](.decisions/README.md) here and apply to every repository; project-specific choices stay in that project. Recording one is refused to every role agent.
@@ -123,7 +125,30 @@ The stages above are run by role agents. Four more skills are run by the person 
 | `adr` | "rule on this", "record that decision" | Records a ruling into the decision corpus. |
 | `handoff` | "let's get ready for compaction", "I'm running out of context" | Seals the session onto the issue so a fresh one resumes from the issue number alone. |
 
-The shape of a working session is **fog → `grilling` → `graduate` → issue → `operate` → walk away**: heavily involved at the front, absent in the middle, present again only at release.
+The shape of a working session is **fog → `grilling` → `graduate` → issue → delegate → walk away**: heavily involved at the front, absent in the middle, present again only at release.
+
+### Delegating, and watching what you delegated
+
+Two more pieces sit between "file an issue" and "walk away".
+
+**`orchestrator`** is the one agent shell permitted to spawn other agents. You hand it lanes; it routes each one with `operate next-state`, dispatches the role that state names, acquires and renews the claims those dispatches need, and reports once. It carries no `Edit` or `Write` tool, so it can dispatch a builder and cannot be one. **Its run ends when every lane it was handed is terminal or parked** — a park is recorded and the run continues, because one parked lane holding the rest would put you back in the loop on every park.
+
+**`agent-pipeline board`** is what both of you read. You read it to observe; the orchestrator reads it to choose work. One derivation with two readers is deliberate: a driver picking lanes from a different derivation than the one its operator is watching gives two answers to one question.
+
+The board sorts every open lane into one phase, and only one of them is yours:
+
+| Phase | Meaning |
+| --- | --- |
+| `needs-operator` | `ready-for-human` or `parked`. Yours, and the orchestrator will not touch it. |
+| `in-flight` | An agent is working. |
+| `available` | Unclaimed and pickable. |
+| `done` | Merged. |
+| `outside` | Open, but carries no `status:` label, so it is not in the pipeline. |
+| `defective` | Several `status:` labels, or one nobody recognises. Routes nowhere. |
+
+A repository the board could not read appears under `unreachable` with its reason and **never** under `projects` with an empty lane list. "I could not look" and "there is nothing there" are opposite answers, and a readout that merges them reports a quiet all-clear over a repository it never reached. `--claims` adds a per-lane claim read (bounded to states where a claim could stand); without it, every `claim` field is absent, which means _not read_ rather than _no claim_.
+
+You observe **in aggregate and asynchronously**. Watching lane by lane in real time makes you the orchestrator again, which is the thing delegating exists to prevent.
 
 Two properties are worth knowing before you rely on them.
 
@@ -410,6 +435,7 @@ The operator's own skills are usually reached by saying what you want rather tha
 /agent-pipeline:graduate
 /agent-pipeline:adr
 /agent-pipeline:handoff 123
+/agent-pipeline:orchestrate 12 34 56
 ```
 
 The normal lifecycle is:
@@ -438,6 +464,14 @@ Validate configuration and repository prerequisites:
 agent-pipeline config validate
 agent-pipeline config user
 agent-pipeline repository doctor
+```
+
+Observe every registered project at once:
+
+```bash
+agent-pipeline board
+agent-pipeline board --phase needs-operator
+agent-pipeline board --project owner/alpha --claims
 ```
 
 Read and write the decision corpus:
@@ -600,8 +634,9 @@ Start with whichever question you actually have.
 
 | Page | Answers |
 | --- | --- |
-| [HOW-TO-ORCHESTRATE.md](HOW-TO-ORCHESTRATE.md) | I am steering this. What do I do, in what order, and what do I say? |
-| [The orchestrator's guide](docs/orchestrator-guide.md) | What is my role, what are the caveats, and why is it shaped this way? |
+| [OPERATOR.md](OPERATOR.md) | I am running this. What is my job, what do I say, and what should I watch out for? |
+| [ROADMAP.md](ROADMAP.md) | What is being built next, in what order, and why that order? |
+| [AGENTS.md](AGENTS.md) | I am an agent. What are the rules and which verb answers my question? |
 | [Global decision corpus](.decisions/README.md) | What rules govern pipeline behaviour, and how do I add one? |
 | [Architecture design](docs/specs/2026-08-19-ai-native-pipeline-design.md) | What is the whole system, precisely? |
 

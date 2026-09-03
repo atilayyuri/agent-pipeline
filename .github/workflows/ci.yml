@@ -1,0 +1,46 @@
+name: CI
+
+# This repository's own CI. Every other workflow here is a `reusable-*`
+# definition meant to be CALLED by a target repository, so until this existed a
+# pull request against the pipeline was verified only by whatever its author
+# happened to run locally. The pipeline is what every target repository's gates
+# depend on, so it is the one place an unverified change costs the most.
+#
+# Roadmap item 1 (#3).
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Reuses this repository's own integrity workflow rather than restating its
+  # steps: it already runs `pnpm validate` (format, lint, typecheck, tests,
+  # plugin script tests, build), validates the plugin manifest and published
+  # contract schemas, proves validation mutated no tracked file, and checks the
+  # label and workflow templates. A second copy of that list would drift.
+  integrity:
+    name: Validate
+    uses: ./.github/workflows/reusable-plugin-contract-integrity.yml
+
+  required:
+    name: Required CI
+    needs: [integrity]
+    # `always()` so an aggregation verdict is produced even when a dependency
+    # failed. Without it a red dependency leaves this check skipped, and a
+    # skipped required check reads as "not yet run" rather than as a failure.
+    if: always()
+    uses: ./.github/workflows/reusable-required-ci.yml
+    with:
+      event_name: ${{ github.event_name }}
+      expected_sha: ${{ github.event.pull_request.head.sha || github.sha }}
+      git_ref: ${{ github.ref }}
+      results_json: ${{ toJSON(needs) }}

@@ -1765,6 +1765,19 @@ async function commandReviewScope(
   const pushers = await githubAdapter.listPullRequestCommitActors(
     scope.pr.number,
   );
+  const trivial = scope.tier.tier === "trivial";
+  // A trivial reviewer only ever acts on the one required namespace, so the
+  // other applicable namespaces are dead weight in its context. The PR body is
+  // free-form narrative a reduced review does not need to carry; the title
+  // still says what the change claims to be. Nothing a gate reads is trimmed:
+  // headSha, baseSha, policySha, configDigest, requiredNamespaces,
+  // evidenceDigest and disallowedReviewers are unchanged either way.
+  const namespaces =
+    requestedNamespace !== undefined
+      ? [requestedNamespace]
+      : trivial
+        ? scope.requiredNamespaces
+        : scope.namespaces;
   return success("Immutable review scope loaded", {
     pr: scope.pr.number,
     headSha: scope.pr.headSha,
@@ -1772,10 +1785,7 @@ async function commandReviewScope(
     policySha: scope.policy.commitSha,
     configDigest: scope.policy.configDigest,
     files: scope.files,
-    namespaces:
-      requestedNamespace === undefined
-        ? scope.namespaces
-        : [requestedNamespace],
+    namespaces,
     requiredNamespaces: scope.requiredNamespaces,
     tier: scope.tier.tier,
     tierReasons: scope.tier.reasons,
@@ -1792,7 +1802,9 @@ async function commandReviewScope(
         ...pushers,
       ]),
     ],
-    untrusted: { title: scope.pr.title, body: scope.pr.body },
+    untrusted: trivial
+      ? { title: scope.pr.title }
+      : { title: scope.pr.title, body: scope.pr.body },
   });
 }
 

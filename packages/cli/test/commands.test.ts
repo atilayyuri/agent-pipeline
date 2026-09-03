@@ -100,6 +100,8 @@ function prJson(
     draft: false,
     auto_merge: autoMerge,
     changed_files: 3001,
+    additions: 4,
+    deletions: 0,
     head: { sha: headSha, ref: "feature" },
     base: { sha: baseSha, ref: "main" },
   };
@@ -144,6 +146,7 @@ function shipRunner(
       conclusion: "success",
     },
   ],
+  prBody?: string,
 ) {
   const verification = evidence(config);
   const historicalClaim = ClaimRecordSchema.parse({
@@ -220,7 +223,7 @@ function shipRunner(
       return result(
         JSON.stringify(
           prJson(
-            `${encodeArtifact("build-record", build)}`,
+            prBody ?? `${encodeArtifact("build-record", build)}`,
             prReads >= 3 ? {} : null,
           ),
         ),
@@ -985,5 +988,134 @@ describe("release-blocking command integrity", () => {
         request.input?.includes("agent-pipeline:release-authorization"),
       ),
     ).toBe(true);
+  });
+
+  const narrativeBody =
+    "This changes the retry backoff calculation so a transient GitHub error " +
+    "does not exhaust the healer's rerun budget on the first attempt. It also " +
+    "documents the new behavior in the operator guide and adds a regression " +
+    "test for the boundary at the configured maximum.";
+
+  it("trims the review scope payload to the required namespace on the trivial tier", async () => {
+    const root = await workspace("review-scope-trivial");
+    directories.push(root);
+    const config = policyConfig({
+      trivialTier: {
+        enabled: true,
+        namespace: "source",
+        maxFiles: 3,
+        maxLines: 40,
+        neverTrivial: [],
+      },
+    });
+    const { runner, verification } = shipRunner(
+      config,
+      "reviewer",
+      [],
+      undefined,
+      narrativeBody,
+    );
+    const outcome = await executeCommand(["review", "scope", "--pr", "7"], {
+      cwd: root,
+      runner,
+    });
+    expect(outcome).toMatchObject({
+      ok: true,
+      data: {
+        tier: "trivial",
+        namespaces: ["source"],
+        requiredNamespaces: ["source"],
+        headSha,
+        baseSha,
+        policySha: baseSha,
+        configDigest: configDigest(config),
+        evidenceDigest: verification.digest,
+        untrusted: { title: "PR" },
+      },
+    });
+    const data = outcome.data as {
+      untrusted: Record<string, unknown>;
+      disallowedReviewers: string[];
+    };
+    expect(data.untrusted).not.toHaveProperty("body");
+    expect(data.disallowedReviewers).toEqual(
+      expect.arrayContaining(["builder"]),
+    );
+  });
+
+  it("keeps the full namespace list and the PR body on the full tier", async () => {
+    const root = await workspace("review-scope-full");
+    directories.push(root);
+    const config = policyConfig();
+    const { runner } = shipRunner(
+      config,
+      "reviewer",
+      [],
+      undefined,
+      narrativeBody,
+    );
+    const outcome = await executeCommand(["review", "scope", "--pr", "7"], {
+      cwd: root,
+      runner,
+    });
+    expect(outcome).toMatchObject({
+      ok: true,
+      data: {
+        tier: "full",
+        namespaces: ["source"],
+        requiredNamespaces: ["source"],
+        untrusted: { title: "PR", body: narrativeBody },
+      },
+    });
+  });
+
+  it("measures a real byte reduction in the review scope payload on the trivial tier", async () => {
+    const trivialRoot = await workspace("review-scope-size-trivial");
+    const fullRoot = await workspace("review-scope-size-full");
+    directories.push(trivialRoot, fullRoot);
+    const trivialConfig = policyConfig({
+      trivialTier: {
+        enabled: true,
+        namespace: "source",
+        maxFiles: 3,
+        maxLines: 40,
+        neverTrivial: [],
+      },
+    });
+    const fullConfig = policyConfig();
+    const trivial = shipRunner(
+      trivialConfig,
+      "reviewer",
+      [],
+      undefined,
+      narrativeBody,
+    );
+    const full = shipRunner(
+      fullConfig,
+      "reviewer",
+      [],
+      undefined,
+      narrativeBody,
+    );
+    const trivialOutcome = await executeCommand(
+      ["review", "scope", "--pr", "7"],
+      { cwd: trivialRoot, runner: trivial.runner },
+    );
+    const fullOutcome = await executeCommand(["review", "scope", "--pr", "7"], {
+      cwd: fullRoot,
+      runner: full.runner,
+    });
+    const trivialBytes = Buffer.byteLength(
+      JSON.stringify(trivialOutcome.data),
+      "utf8",
+    );
+    const fullBytes = Buffer.byteLength(
+      JSON.stringify(fullOutcome.data),
+      "utf8",
+    );
+    // Real, measured bytes, not an assumed number: dropping the PR body is the
+    // dominant reduction on this diff, since it only ever touches one namespace
+    // either way.
+    expect(trivialBytes).toBeLessThan(fullBytes);
   });
 });

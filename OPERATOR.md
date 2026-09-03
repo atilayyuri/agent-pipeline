@@ -304,7 +304,22 @@ Two separate layers.
 
 The difference matters: the pipeline can refuse to do the wrong thing. Only GitHub can stop *something else* doing it — like a direct push that bypasses the pipeline entirely.
 
-**Nothing in the pipeline reads this yet**, so it doesn't know which case a repo is in. Check the repo's settings yourself. Reasoning: [ADR 0007](.decisions/0007-on-an-unprotected-repository-the-pipeline-is-the-only-enforcement.md).
+**You can just ask.** Say "check this repository" and you get a line like:
+
+```
+protection: none (this repository's plan does not offer branch protection) ·
+required checks: none in rulesets · merge queue: none · CODEOWNERS: none
+```
+
+Read it three ways, not two:
+
+| It says | Means |
+| --- | --- |
+| a value | It looked, and this is what GitHub enforces |
+| **none (reason)** | It looked, and GitHub enforces nothing. The reason says why. |
+| **UNKNOWN (reason)** | **It could not look.** Usually the wrong account, or a token without admin rights. |
+
+`UNKNOWN` is not `none`. A gate you can't see might still be holding, so never read the third row as the second. Reasoning: [ADR 0007](.decisions/0007-on-an-unprotected-repository-the-pipeline-is-the-only-enforcement.md).
 
 ---
 

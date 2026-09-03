@@ -60,6 +60,10 @@ Collapsing these is the most common way a gate quietly reports all-clear over so
 
 **Never read "unknown" as "empty."** A check that never ran is not a check that passed. If you cannot tell which you have, say so rather than picking the convenient one.
 
+The CLI carries this as a real type. Any field shaped `{state: "present" | "absent" | "unreadable"}` is telling you which of the three it is, and `absent` always carries the reason it is provably absent. `repository doctor` reports what the platform enforces this way, so read the `state` and never infer from a missing value.
+
+One worked example, because it is the case that catches people: GitHub answers a branch-protection read with `403` both when the repository's plan has no protection and when your token lacks the rights to look. The first is `absent` — GitHub told us the feature is not there. The second is `unreadable` — the gate may be in force and we cannot see it. Same status code, opposite meanings.
+
 ---
 
 ## Who does what

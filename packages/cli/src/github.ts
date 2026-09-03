@@ -435,6 +435,28 @@ export class GitHubAdapter {
     );
   }
 
+  /**
+   * Raw reads for the enforcement probe. They return parsed JSON rather than a
+   * shaped type, and they let the adapter's own error mapping through, because
+   * `classifyProbe` needs to tell a 403-by-plan from a 403-by-permission and
+   * that distinction lives in the error, not in a success shape.
+   */
+  async branchProtectionRaw(branch: string): Promise<unknown> {
+    const text = await this.gh([
+      "api",
+      `repos/${this.repository}/branches/${encodeURIComponent(branch)}/protection`,
+    ]);
+    return JSON.parse(text);
+  }
+
+  async rulesetsRaw(): Promise<unknown> {
+    const text = await this.gh([
+      "api",
+      `repos/${this.repository}/rulesets?includes_parents=true`,
+    ]);
+    return JSON.parse(text);
+  }
+
   async getDefaultBranch(): Promise<string> {
     const text = await this.gh(["api", `repos/${this.repository}`]);
     return this.parse(

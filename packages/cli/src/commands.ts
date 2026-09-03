@@ -65,6 +65,16 @@ import {
   type LifecycleState,
 } from "./lifecycle.js";
 import { matchesAny } from "./pattern.js";
+import {
+  classifyProbe,
+  readProtection,
+  readRulesets,
+  summariseEnforcement,
+  type BranchProtection,
+  type EnforcementReport,
+  type RulesetSummary,
+} from "./enforcement.js";
+import { absent, present, unreadable, type Reading } from "./reading.js";
 import { classifyTier, type TierDecision } from "./tier.js";
 import { loadPlan, validatePlan } from "./plan.js";
 import {
@@ -579,6 +589,82 @@ async function commandConfigValidate(
   });
 }
 
+/**
+ * Probes what the PLATFORM enforces, as opposed to what the pipeline enforces.
+ * Every field is three-state, because "GitHub says this repository's plan has
+ * no branch protection" and "I could not read branch protection" are opposite
+ * findings and only one of them means the branch is unguarded.
+ *
+ * Owed by ADR 0007's amendment: until this existed the documentation had to
+ * tell the operator to go and check the settings by hand.
+ */
+async function enforcementReport(
+  githubAdapter: GitHubAdapter,
+  defaultBranch: string,
+): Promise<EnforcementReport> {
+  let branchProtection: Reading<BranchProtection>;
+  try {
+    branchProtection = readProtection(
+      await githubAdapter.branchProtectionRaw(defaultBranch),
+    );
+  } catch (error) {
+    branchProtection = classifyProbe(
+      error,
+      "branch protection",
+      `no branch protection is configured on ${defaultBranch}`,
+    );
+  }
+
+  let rulesets: Reading<RulesetSummary>;
+  try {
+    rulesets = readRulesets(await githubAdapter.rulesetsRaw());
+  } catch (error) {
+    rulesets = classifyProbe(error, "rulesets", "no ruleset is configured");
+  }
+
+  let codeownersFile: Reading<{ path: string }>;
+  try {
+    await githubAdapter.getFileAtRef(".github/CODEOWNERS", defaultBranch);
+    codeownersFile = present({ path: ".github/CODEOWNERS" });
+  } catch (error) {
+    codeownersFile = classifyProbe(
+      error,
+      "CODEOWNERS",
+      "no .github/CODEOWNERS on the default branch",
+    );
+  }
+
+  // Enforcement is a fact about protection, not about the file. A CODEOWNERS
+  // that nothing requires is a list of names, so an unreadable protection makes
+  // this unreadable too rather than false.
+  const codeownersEnforced: Reading<boolean> =
+    branchProtection.state === "unreadable"
+      ? unreadable("branch protection is unreadable, so enforcement is unknown")
+      : codeownersFile.state !== "present"
+        ? absent("there is no CODEOWNERS to enforce")
+        : branchProtection.state === "absent"
+          ? absent("no branch protection requires a code owner's review")
+          : present(branchProtection.value.requiresCodeOwnerReview);
+
+  const mergeQueue: Reading<boolean> =
+    rulesets.state === "present"
+      ? present(rulesets.value.mergeQueue)
+      : rulesets.state === "absent"
+        ? absent(rulesets.reason)
+        : unreadable(rulesets.reason);
+
+  const partial = {
+    repository: githubAdapter.repository,
+    defaultBranch,
+    branchProtection,
+    rulesets,
+    codeownersFile,
+    codeownersEnforced,
+    mergeQueue,
+  };
+  return { ...partial, summary: summariseEnforcement(partial) };
+}
+
 async function commandDoctor(
   commandContext: CommandContext,
   parsed: ParsedArguments,
@@ -602,12 +688,16 @@ async function commandDoctor(
       },
     );
   }
+  const enforcement = await enforcementReport(githubAdapter, policy.refName);
   return success("Repository doctor checks passed", {
     root: await commandContext.git.root(),
     clean,
     repository: githubAdapter.repository,
     trustedPolicySha: policy.commitSha,
     trustedConfigDigest: policy.configDigest,
+    // What the PLATFORM enforces, separate from what the pipeline enforces.
+    // A pipeline gate holding is not evidence that a branch is guarded.
+    enforcement,
   });
 }
 

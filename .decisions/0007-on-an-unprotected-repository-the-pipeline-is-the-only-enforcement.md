@@ -106,3 +106,33 @@ the personal account is active fails on permissions, which the board reports as 
 its reason — correct behaviour, and an easy thing to misread as an outage. Whether the pipeline
 should assert an expected identity, rather than inheriting the ambient one, is undecided and is the
 next thing worth ruling on.
+
+## Amendment, 2026-09-03 — the owed read is built
+
+The amendment above recorded that enforcement availability is a per-repository fact to be read
+rather than assumed, and that nothing read it. `repository doctor` now does, and the honesty patch
+in the operator documentation is withdrawn.
+
+The read is three-state per field, carried by a real type (`Reading<T>` in `reading.ts`) rather
+than by convention: `present` with a value, `absent` with the reason it is provably absent, or
+`unreadable` with the reason nobody could look.
+
+**The case that made a shared classifier worth building** is that GitHub answers a branch-protection
+read with `403` in two opposite situations. When the repository's plan does not offer protection the
+403 carries `Upgrade to GitHub Pro or make this repository public`, and that is GitHub *telling us
+the feature is not there* — knowledge, and therefore `absent`. When the caller lacks admin rights
+the 403 carries `You must have admin rights`, and the gate may well be in force while we cannot see
+it — therefore `unreadable`.
+
+Same status code, opposite meanings, and only the message separates them. Reading the second as
+absent would report a branch as unguarded when it is guarded, which is the expensive direction to be
+wrong in. `classifyProbe` is that decision, tested on both messages, and an unclassified 403 is
+`unreadable` rather than either guess.
+
+`codeownersEnforced` composes rather than reads: a CODEOWNERS file nothing requires is a list of
+names, so enforcement is a fact about protection. An unreadable protection therefore makes
+enforcement unreadable rather than false.
+
+What this does not change: the pipeline still claims no backstop it has not verified, and the
+gates it owns still hold on any plan. The read tells the operator which of the two worlds they are
+in; it does not move the bar in either.

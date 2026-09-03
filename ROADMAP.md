@@ -34,30 +34,14 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | — | `orchestrator` shell: drives what it is handed, reports once | ADR 0006 amendment |
 | — | Opt-in trivial tier, default-deny | ADR 0008 |
 | — | Three entry points: README, OPERATOR, AGENTS | — |
+| #3 | This repository verifies its own pull requests | roadmap item 1 |
+| #4 | `repository doctor` reads what GitHub actually enforces | roadmap item 2, ADR 0007 amendment |
 
 ---
 
 ## Next, in this order
 
-### 1. CI for this repository
-
-[#3](https://github.com/atilayyuri/agent-pipeline/issues/3)
-
-Nothing on GitHub verifies a change to the pipeline. Every workflow in `.github/workflows` is a `reusable-*` definition meant to be *called* by a target repository, so a pull request here is checked only by whatever its author ran locally.
-
-**This is first because everything else depends on the pipeline being correct.** A bad change here degrades every project that installs it, and right now nothing would catch it.
-
-Runs `prettier`, `eslint`, `tsc`, the test suite, the build, the plugin validator, and the bash-policy tests on every pull request.
-
-### 2. `repository doctor` reads what GitHub actually enforces
-
-[#4](https://github.com/atilayyuri/agent-pipeline/issues/4)
-
-Branch protection, required checks, merge queue, CODEOWNERS. Reported with the three-state discipline the rest of the corpus uses: present, provably absent, or unreadable.
-
-Owed by [ADR 0007](.decisions/0007-on-an-unprotected-repository-the-pipeline-is-the-only-enforcement.md)'s amendment. Until it exists, the documentation has to tell the operator to go and check the repository settings by hand, which is an honesty patch over a missing read.
-
-### 3. `onboard` writes an `AGENTS.md` into the target repository
+### 1. `onboard` writes an `AGENTS.md` into the target repository
 
 [#5](https://github.com/atilayyuri/agent-pipeline/issues/5)
 
@@ -65,7 +49,7 @@ Owed by [ADR 0007](.decisions/0007-on-an-unprotected-repository-the-pipeline-is-
 
 Small, and it is what makes the pipeline coherent across many projects rather than only in its own.
 
-### 4. Epic assembly: one pull request per epic
+### 2. Epic assembly: one pull request per epic
 
 [#6](https://github.com/atilayyuri/agent-pipeline/issues/6)
 
@@ -73,21 +57,21 @@ Today a broken-down epic produces one pull request per child. That means one CI 
 
 Children land as commits on one branch; the repair loop stays local and never leaves the machine.
 
-### 5. Parallel lane dispatch
+### 3. Parallel lane dispatch
 
 [#7](https://github.com/atilayyuri/agent-pipeline/issues/7)
 
 The orchestrator drives one lane at a time. Concurrency is what makes handing over a batch fast rather than merely unattended.
 
-**Deliberately after 4**, because parallel dispatch over one-pull-request-per-child multiplies the cost that item 4 removes.
+**Deliberately after item 2**, because parallel dispatch over one-pull-request-per-child multiplies the cost that item 4 removes.
 
-### 6. Scheduled sweep for abandoned work
+### 4. Scheduled sweep for abandoned work
 
 [#8](https://github.com/atilayyuri/agent-pipeline/issues/8)
 
 `board --claims` can already find a lapsed claim, but only when someone asks. Nothing notices on its own, so an abandoned lane sits until a person happens to look.
 
-### 7. Shorter prompts for a trivial review
+### 5. Shorter prompts for a trivial review
 
 [#9](https://github.com/atilayyuri/agent-pipeline/issues/9)
 
@@ -127,6 +111,6 @@ Not code, so not on the numbered list. Two setup steps, both one-time:
 
 ## How this file changes
 
-Reordering is a decision, and decisions get recorded. An item moves because something was learned, and the learning goes in `.decisions/` with the move — the way item 5 landed behind item 4, and the way the board moved ahead of epic assembly in [ADR 0006](.decisions/0006-burst-correctness-ships-before-burst-throughput.md)'s amendment.
+Reordering is a decision, and decisions get recorded. An item moves because something was learned, and the learning goes in `.decisions/` with the move — the way parallel dispatch landed behind epic assembly, and the way the board moved ahead of epic assembly in [ADR 0006](.decisions/0006-burst-correctness-ships-before-burst-throughput.md)'s amendment.
 
 An item is finished when its issue closes. It moves to **Done** with a pointer to what recorded it.

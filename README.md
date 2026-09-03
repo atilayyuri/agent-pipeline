@@ -22,6 +22,7 @@ The project is inspired by the MIT-licensed [kamp.us fabrika](https://github.com
 - **A cross-project board** that sorts every open lane into one phase and holds unreachable repositories strictly apart from empty ones.
 - Intake, triage, epic planning, build, independent review, CI healing, merge, deployment, and release gates.
 - SHA-bound verification evidence and review verdicts. A new commit invalidates both.
+- **An opt-in trivial tier**: a small, low-risk diff is reviewed under one namespace instead of several, routed default-deny by a pure function and never by an agent.
 - Renewable lane claims, with a lapsed claim reported as distinct from an unclaimed issue, so an abandoned lane is findable.
 - Trusted base-branch policy loading rather than pull-request-controlled policy.
 - **A two-tier decision corpus.** Rulings that govern pipeline behaviour live in [`.decisions/`](.decisions/README.md) here and apply to every repository; project-specific choices stay in that project. Recording one is refused to every role agent.

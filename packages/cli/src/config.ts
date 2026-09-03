@@ -90,6 +90,29 @@ export const PipelineConfigSchema = z
         requireIndependentReview: true,
         requireResolvedConversations: true,
       }),
+    /**
+     * Routes a small, low-risk diff to a reduced review. `enabled` defaults to
+     * FALSE: a gate is never lightened by upgrading the CLI, only by a
+     * repository saying so out loud.
+     */
+    trivialTier: z
+      .object({
+        enabled: z.boolean().default(false),
+        namespace: z
+          .string()
+          .regex(/^[a-z][a-z0-9-]{0,62}$/)
+          .optional(),
+        maxFiles: z.number().int().min(1).max(100).default(3),
+        maxLines: z.number().int().min(1).max(10_000).default(40),
+        neverTrivial: z.array(z.string().min(1)).default([]),
+      })
+      .strict()
+      .default({
+        enabled: false,
+        maxFiles: 3,
+        maxLines: 40,
+        neverTrivial: [],
+      }),
     controlPlanePaths: z.array(z.string().min(1)).min(1),
     highRiskPaths: z.array(z.string().min(1)).default([]),
     merge: z
@@ -140,6 +163,26 @@ export const PipelineConfigSchema = z
           code: "custom",
           path: ["ciHealing", "flakyChecks"],
           message: `Flaky check is not gating: ${check}`,
+        });
+      }
+    }
+    if (config.trivialTier.enabled) {
+      const declared = config.trivialTier.namespace;
+      if (declared === undefined) {
+        refinement.addIssue({
+          code: "custom",
+          path: ["trivialTier", "namespace"],
+          message: "An enabled trivial tier must name its review namespace",
+        });
+      } else if (
+        !config.reviews.namespaces.some(
+          (namespace) => namespace.name === declared,
+        )
+      ) {
+        refinement.addIssue({
+          code: "custom",
+          path: ["trivialTier", "namespace"],
+          message: `Trivial-tier namespace is not a declared review namespace: ${declared}`,
         });
       }
     }
@@ -272,6 +315,12 @@ export function createDefaultConfig(
     pullRequestPolicy: {
       requireIndependentReview: true,
       requireResolvedConversations: true,
+    },
+    trivialTier: {
+      enabled: false,
+      maxFiles: 3,
+      maxLines: 40,
+      neverTrivial: [],
     },
     controlPlanePaths: [
       ".agent-pipeline.yml",

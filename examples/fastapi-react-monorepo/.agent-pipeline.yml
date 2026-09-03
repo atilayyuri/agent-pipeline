@@ -106,6 +106,19 @@ pullRequestPolicy:
   requireIndependentReview: true
   requireResolvedConversations: true
 
+# A small, low-risk diff is reviewed under one namespace instead of every
+# namespace it touches (ADR 0008). Off unless declared: upgrading the CLI never
+# lightens a gate. Control-plane, high-risk and neverTrivial paths can never be
+# trivial, whatever the size.
+trivialTier:
+  enabled: true
+  namespace: general
+  maxFiles: 3
+  maxLines: 40
+  neverTrivial:
+    - "**/*.sql"
+    - "**/migrations/**"
+
 controlPlanePaths:
   - .github/**
   - .agent-pipeline.yml

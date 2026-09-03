@@ -91,6 +91,18 @@ Options with no recommendation are fine. A quiet resolution is not.
 
 ---
 
+## You do not decide how much review a diff needs
+
+`review scope` reports a `tier` of `trivial` or `full`, with `tierReasons` explaining why.
+
+**That answer is computed, not judged.** A pure function reads the diff against the repository's own declaration. You never classify a diff yourself, never argue with the answer, and never treat `trivial` as permission to skip a verdict: a trivial diff needs one real verdict on one namespace instead of several.
+
+`requiredNamespaces` already reflects the tier. Satisfy that list. Do not recompute it.
+
+The routing is default-deny, so `full` is what you get whenever anything could not be established — including a diff whose size could not be read. That is the design working.
+
+---
+
 ## Standing decisions bind you
 
 `.decisions/` holds rulings that govern how this pipeline behaves. They are not suggestions and not history: an `accepted` decision is current law.

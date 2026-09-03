@@ -64,6 +64,7 @@ import {
   type LifecycleState,
 } from "./lifecycle.js";
 import { matchesAny } from "./pattern.js";
+import { classifyTier, type TierDecision } from "./tier.js";
 import { loadPlan, validatePlan } from "./plan.js";
 import {
   resolveDefaultPolicy,
@@ -88,6 +89,7 @@ interface ReviewScope {
   policy: TrustedPolicy;
   pr: GitHubPullRequest;
   files: string[];
+  tier: TierDecision;
   namespaces: string[];
   requiredNamespaces: string[];
   controlPlane: boolean;
@@ -203,20 +205,49 @@ async function reviewScope(
       "No trusted review namespace covers the immutable diff",
     );
   }
+  const controlPlane = files.some((file) =>
+    matchesAny(policy.config.controlPlanePaths, file),
+  );
+  const highRisk = files.some((file) =>
+    matchesAny(policy.config.highRiskPaths, file),
+  );
+  const namespaces = applicable.map((namespace) => namespace.name);
+  const required = applicable
+    .filter((namespace) => namespace.required)
+    .map((namespace) => namespace.name);
+  const tierConfig = policy.config.trivialTier;
+  const tier = classifyTier({
+    enabled: tierConfig.enabled,
+    namespace: tierConfig.namespace,
+    applicable: namespaces,
+    files,
+    // Absent counts force the full tier rather than defaulting to zero, which
+    // would read an unreadable diff as the smallest possible one.
+    changedLines:
+      pr.additions === undefined || pr.deletions === undefined
+        ? undefined
+        : pr.additions + pr.deletions,
+    maxFiles: tierConfig.maxFiles,
+    maxLines: tierConfig.maxLines,
+    controlPlane,
+    highRisk,
+    neverTrivial: tierConfig.neverTrivial,
+  });
   return {
     policy,
     pr,
     files,
-    namespaces: applicable.map((namespace) => namespace.name),
-    requiredNamespaces: applicable
-      .filter((namespace) => namespace.required)
-      .map((namespace) => namespace.name),
-    controlPlane: files.some((file) =>
-      matchesAny(policy.config.controlPlanePaths, file),
-    ),
-    highRisk: files.some((file) =>
-      matchesAny(policy.config.highRiskPaths, file),
-    ),
+    tier,
+    namespaces,
+    // A trivial diff still needs a real verdict; it needs ONE instead of
+    // several. The reduced set is always a subset of what the full tier would
+    // have demanded, so this can never require something the full path did not.
+    requiredNamespaces:
+      tier.tier === "trivial" && tier.namespace !== undefined
+        ? [tier.namespace]
+        : required,
+    controlPlane,
+    highRisk,
   };
 }
 
@@ -1599,6 +1630,8 @@ async function commandReviewScope(
         ? scope.namespaces
         : [requestedNamespace],
     requiredNamespaces: scope.requiredNamespaces,
+    tier: scope.tier.tier,
+    tierReasons: scope.tier.reasons,
     controlPlane: scope.controlPlane,
     highRisk: scope.highRisk,
     evidenceDigest: verified.evidence.digest,

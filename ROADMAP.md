@@ -42,7 +42,17 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 
 ## Next, in this order
 
-### 1. Epic assembly: one pull request per epic
+### 1. Range-scoped review: a verdict that binds a commit range
+
+[#10](https://github.com/atilayyuri/agent-pipeline/issues/10)
+
+**Found while starting epic assembly, and it blocks it.** Every review path is pull-request shaped: `reviewScope` takes a PR number, a verdict binds a PR head, evidence is written onto a PR. Epic assembly has children landing as commits with no pull request, so a child has nothing to be reviewed against.
+
+Building epic assembly first would have meant either children keep opening pull requests — the exact cost it exists to remove — or children merging with no verdict, which breaks the rule everything else rests on.
+
+A range-scoped verdict binds the **content** of the range rather than only a head, so a rebase that preserves content does not void it and a change to content does.
+
+### 2. Epic assembly: one pull request per epic
 
 [#6](https://github.com/atilayyuri/agent-pipeline/issues/6)
 
@@ -50,21 +60,23 @@ Today a broken-down epic produces one pull request per child. That means one CI 
 
 Children land as commits on one branch; the repair loop stays local and never leaves the machine.
 
-### 2. Parallel lane dispatch
+### 3. Parallel lane dispatch
 
 [#7](https://github.com/atilayyuri/agent-pipeline/issues/7)
 
 The orchestrator drives one lane at a time. Concurrency is what makes handing over a batch fast rather than merely unattended.
 
-**Deliberately after item 1**, because parallel dispatch over one-pull-request-per-child multiplies the cost that item 4 removes.
+**Deliberately after item 2**, because parallel dispatch over one-pull-request-per-child multiplies the cost that item 4 removes.
 
-### 3. Scheduled sweep for abandoned work
+### 4. Scheduled sweep for abandoned work
 
 [#8](https://github.com/atilayyuri/agent-pipeline/issues/8)
 
 `board --claims` can already find a lapsed claim, but only when someone asks. Nothing notices on its own, so an abandoned lane sits until a person happens to look.
 
-### 4. Shorter prompts for a trivial review
+**Blocked on a token scope.** It needs a scheduled GitHub Actions workflow, and the token in use lacks `workflow`, so the file cannot be pushed. Same blocker as the CI workflow on [#3](https://github.com/atilayyuri/agent-pipeline/issues/3): `gh auth refresh -h github.com -s workflow` clears both.
+
+### 5. Shorter prompts for a trivial review
 
 [#9](https://github.com/atilayyuri/agent-pipeline/issues/9)
 
@@ -107,3 +119,5 @@ Not code, so not on the numbered list. Two setup steps, both one-time:
 Reordering is a decision, and decisions get recorded. An item moves because something was learned, and the learning goes in `.decisions/` with the move — the way parallel dispatch landed behind epic assembly, and the way the board moved ahead of epic assembly in [ADR 0006](.decisions/0006-burst-correctness-ships-before-burst-throughput.md)'s amendment.
 
 An item is finished when its issue closes. It moves to **Done** with a pointer to what recorded it.
+
+An item also **arrives** here, not only moves. Range-scoped review was discovered as a prerequisite while starting epic assembly and was filed rather than folded into it, because epic assembly's own acceptance criteria assumed a child could be reviewed and that assumption was false. A dependency found mid-build belongs on the board, not in the session that found it.

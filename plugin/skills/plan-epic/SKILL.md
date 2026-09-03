@@ -1,6 +1,6 @@
 ---
 name: plan-epic
-description: Produce an epic dependency graph and validate its local plan file through the planner role.
+description: Break one large issue into smaller dependent issues for the operator to approve. Use on "plan 412", "break this down", "decompose this", "this is too big for one issue", "plan the epic", and whenever work is too large to build in one pass. The operator approves the result before the structural check runs.
 argument-hint: "<plan-file>"
 context: fork
 agent: agent-pipeline:planner

@@ -1,6 +1,6 @@
 ---
 name: triage
-description: Classify and disposition an issue through an independent read-only triager.
+description: Turn one raw issue into something an agent can pick up cold — classified, scoped, prioritised. Use on "triage 412", "triage this", "is this ready for an agent", "sort out the new issues", and on any issue still carrying needs-triage.
 argument-hint: "<issue-number>"
 context: fork
 agent: agent-pipeline:triager

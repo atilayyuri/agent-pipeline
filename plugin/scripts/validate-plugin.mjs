@@ -251,12 +251,18 @@ function sameSet(actual, expected) {
 }
 
 function validateCliReferences(path, body) {
+  // Mirrors commandKey in bash-policy.mjs: a group whose next token is an
+  // option takes no subcommand. Without that, `agent-pipeline board --claims`
+  // extracts as "board --claims" and matches no roster entry, so documenting a
+  // real flag would fail the check.
   const references = [
-    ...body.matchAll(/`agent-pipeline\s+([a-z-]+)(?:\s+([a-z-]+))?/g),
+    ...body.matchAll(/`agent-pipeline\s+([a-z-]+)(?:\s+(--)?([a-z-]+))?/g),
   ].map((match) => {
     const group = match[1];
     if (group === "init" || group === "report") return group;
-    return `${group} ${match[2] ?? ""}`.trim();
+    const isOption = match[2] !== undefined;
+    const next = isOption ? undefined : match[3];
+    return next === undefined ? group : `${group} ${next}`;
   });
   if (references.length === 0) {
     errors.push(

@@ -43,6 +43,27 @@ That's it. You don't review code — an agent does that, and it has to be an age
 
 ---
 
+## Who is actually doing the work
+
+When you start a session, that session is **yours**. When you hand work over, the helpers run *inside* it, each with its own separate memory:
+
+```
+Your session                  you talk to this one
+  └─ orchestrator             own memory, cannot see your conversation
+       ├─ builder             own memory, own private copy of the code
+       ├─ reviewer            own memory, never sees why the builder did what it did
+       └─ shipper             own memory
+```
+
+Not separate terminal windows. Nested helpers with clean slates.
+
+**Why the separation matters.** The reviewer cannot see the builder's reasoning, so it judges the code rather than the argument for the code. And the builder works in its own copy of the files, so it cannot disturb what you have open.
+
+**What stays in your session:** turning an idea into an issue. Grilling, planning, deciding. That part is you.
+**What leaves your session:** driving an existing issue to a merge. That is the orchestrator's.
+
+---
+
 ## A normal day
 
 Say you want to build something in Project A.
@@ -82,7 +103,7 @@ Now there's a real GitHub issue with acceptance criteria someone could actually 
 
 An orchestrator agent takes over. It works out what the issue needs next, spawns the right specialist (a builder, then a reviewer, then a shipper), handles the bookkeeping, and reports back once — when it's done, or when it's stuck.
 
-**7. Walk away.** Check the board whenever you feel like it.
+**7. Walk away.** Ask "where do things stand" whenever you feel like it.
 
 ### If it's a big feature
 
@@ -124,8 +145,8 @@ Approve it **before** the automated check runs. Approving afterwards means redoi
 
 | Say this | What happens |
 | --- | --- |
-| "show me the board" | Everything open across your projects, sorted by what needs you. |
-| `/agent-pipeline:front-door` | You've been away and don't know where anything stands. |
+| "where do things stand" / "show me the board" | Everything open across your projects, sorted by what needs you. |
+| "catch me up" / "what needs me" | Same thing. Use it when you've been away. |
 
 ### Managing context
 
@@ -318,13 +339,13 @@ The limits are guesses. Change them once you've seen your real changes — it's 
 
 ---
 
-## Not built yet
+## What's being built next
 
-1. **Epic assembly** — one pull request for a whole big feature instead of one per piece.
-2. **Parallel work** — the orchestrator does one item at a time today.
-3. **Automatic stuck-work sweep** — nothing checks for abandoned work on a schedule.
-4. **Shorter prompts for small reviews** — a small change gets fewer reviewers, but each still reads everything.
-5. **Reading your repo's real GitHub settings** — so it stops guessing about protection.
+**[ROADMAP.md](ROADMAP.md) is the plan.** It is ordered, it says why that order, and every item is a real issue you can see on the board.
+
+If a session tells you something different is next, it's improvising. Point it at the roadmap.
+
+Nothing on that list blocks you from using the pipeline today.
 
 ---
 
@@ -334,4 +355,5 @@ The limits are guesses. Change them once you've seen your real changes — it's 
 | --- | --- |
 | [README.md](README.md) | What this is and how it's built |
 | [AGENTS.md](AGENTS.md) | What agents read to learn the rules |
+| [ROADMAP.md](ROADMAP.md) | What is being built next, and why in that order |
 | [.decisions/](.decisions/README.md) | Every rule that currently stands |

@@ -635,6 +635,7 @@ Start with whichever question you actually have.
 | Page | Answers |
 | --- | --- |
 | [OPERATOR.md](OPERATOR.md) | I am running this. What is my job, what do I say, and what should I watch out for? |
+| [ROADMAP.md](ROADMAP.md) | What is being built next, in what order, and why that order? |
 | [AGENTS.md](AGENTS.md) | I am an agent. What are the rules and which verb answers my question? |
 | [Global decision corpus](.decisions/README.md) | What rules govern pipeline behaviour, and how do I add one? |
 | [Architecture design](docs/specs/2026-08-19-ai-native-pipeline-design.md) | What is the whole system, precisely? |

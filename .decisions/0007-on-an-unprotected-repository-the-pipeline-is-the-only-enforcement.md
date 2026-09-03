@@ -76,3 +76,33 @@ the thing every other repository's gates depend on.
 Recording this stops a future reader inferring a backstop from the guard chain's thoroughness. A
 gate chain that looks exhaustive invites the assumption that something underneath it is also
 holding, and on these repositories nothing is.
+
+## Amendment, 2026-09-03 — the premise was wrong, the decision stands
+
+The context above said the target repositories are private repositories on a free plan. The operator
+corrected that: the real work lives in a GitHub organisation, where branch protection, rulesets and
+required checks are generally available. The free-plan observation was true of one personal
+repository and was wrong as a description of where work happens.
+
+**The decision is unchanged, and the correction is why.** It was never "there is no backstop, so
+lower the bar." It was "claim no backstop you have not verified." Written that way it holds in both
+worlds, and it is the reason nothing in the implementation keyed off a plan or an org.
+
+What the correction does change is that **enforcement availability is a per-repository fact to be
+read, not a global assumption to be made**. A pipeline installed across a personal repository and an
+organisation repository faces both cases at once, so neither may be compiled in. Two consequences:
+
+- `repository doctor` should report what the platform actually enforces for the repository in front
+  of it — protection, required checks, queue — as a live read with the three-state discipline the
+  rest of the corpus uses: present, provably absent, or unreadable. Nothing reads it today, and
+  until something does, the honest statement is that the pipeline does not know.
+- The operator-facing wording must stop asserting a plan. Documentation that says "your repositories
+  are on a free plan" is a fact about an account that will drift, and it drifted within a day of
+  being written.
+
+**A second identity is now part of the picture.** Two GitHub accounts are authenticated on this
+machine, and every verb runs as whichever one `gh` has active. An organisation repository read while
+the personal account is active fails on permissions, which the board reports as `unreachable` with
+its reason — correct behaviour, and an easy thing to misread as an outage. Whether the pipeline
+should assert an expected identity, rather than inheriting the ambient one, is undecided and is the
+next thing worth ruling on.

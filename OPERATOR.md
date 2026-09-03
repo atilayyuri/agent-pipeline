@@ -162,15 +162,28 @@ The board only checks who's working on something if you ask with `--claims`. Wit
 
 ---
 
-## Something you should know about your setup
+## What GitHub enforces, and what only the pipeline enforces
 
-Your repos are private on a free GitHub plan. That means GitHub can't enforce branch protection, required checks, or a merge queue.
+Two layers protect your main branch, and they are not the same thing.
 
-**What still works:** the pipeline's own gates. Reviews are tied to exact commits, and merges are pinned to a specific commit — GitHub itself refuses if the code changed underneath. Those don't need a paid plan.
+**The pipeline's own gates always work.** A review is tied to one exact commit, and a merge is pinned to that commit — GitHub itself refuses the merge if the code changed underneath. This needs no particular plan or setting.
 
-**What's missing:** nothing stops someone (or something) bypassing the pipeline entirely and pushing straight to the main branch.
+**GitHub's own gates depend on the repository.** Branch protection, required checks, and merge queue are settings on the repo. In an organisation they are usually available. On a personal repo on a free plan they are not available at all.
 
-For one person working alone, that's fine — the only person who could bypass it is you, and you don't want to. **The moment a second person or another tool gets write access, this needs revisiting.** The full reasoning is in [ADR 0007](.decisions/0007-on-an-unprotected-repository-the-pipeline-is-the-only-enforcement.md).
+Why the difference matters: the pipeline can refuse to do the wrong thing. Only GitHub can stop *something else* doing it — a direct push that bypasses the pipeline entirely.
+
+**Nothing in the pipeline reads this yet**, so it does not know which case a given repo is in. Assume it is not protected until you have checked the repo's settings yourself. Reasoning in [ADR 0007](.decisions/0007-on-an-unprotected-repository-the-pipeline-is-the-only-enforcement.md).
+
+### You have two GitHub logins
+
+`atilayyuri` and your BASF account. **Every command runs as whichever one `gh` has active right now.**
+
+```bash
+gh auth status              # which one am I?
+gh auth switch --user <name>
+```
+
+If the board says a repo is `unreachable`, the usual cause is the wrong account being active, not an outage.
 
 ---
 

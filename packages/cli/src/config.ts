@@ -198,10 +198,23 @@ export const PipelineConfigSchema = z
 
 export type PipelineConfig = z.infer<typeof PipelineConfigSchema>;
 
-export const pipelineConfigJsonSchema = z.toJSONSchema(PipelineConfigSchema, {
-  target: "draft-2020-12",
-  io: "input",
-});
+/**
+ * The published contract schema. `$id` is a URN rather than a URL on purpose:
+ * this package is private, so an `https://` id would promise a document nobody
+ * can fetch. The trailing segment is the adapter's `schemaVersion`, so the
+ * identity changes when the contract's shape does.
+ *
+ * The integrity workflow requires `$id` and `$schema` on every published
+ * schema, and it is declared here rather than in the generator so the runtime
+ * export and the committed file cannot disagree.
+ */
+export const pipelineConfigJsonSchema = {
+  $id: "urn:ai-native-pipeline:pipeline-config:1",
+  ...z.toJSONSchema(PipelineConfigSchema, {
+    target: "draft-2020-12",
+    io: "input",
+  }),
+};
 
 function canonicalize(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonicalize);

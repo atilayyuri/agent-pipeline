@@ -57,7 +57,15 @@ for (const file of workflowRoots.flatMap(filesIn)) {
         fail(`${file}:${jobName}: bash steps must enable strict mode first`);
       }
     }
-    if (typeof job.uses === "string" && !/@[0-9a-f]{40}$/.test(job.uses)) {
+    // A `./`-prefixed reusable workflow resolves inside this repository at the
+    // caller's own commit, so it is pinned by construction — more tightly than
+    // a SHA, which could name a different repository. Everything else must
+    // carry one.
+    if (
+      typeof job.uses === "string" &&
+      !job.uses.startsWith("./") &&
+      !/@[0-9a-f]{40}$/.test(job.uses)
+    ) {
       fail(`${file}:${jobName}: reusable workflow reference is not pinned`);
     }
   }

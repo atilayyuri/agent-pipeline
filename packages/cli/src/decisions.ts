@@ -1,6 +1,9 @@
 import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import {
+  discoverBundledDirectory,
+  moduleDirectory as thisModuleDirectory,
+} from "./bundled.js";
 import YAML from "yaml";
 import { z } from "zod";
 import { OutcomeError } from "./outcome.js";
@@ -229,30 +232,17 @@ export function nextDecisionId(records: readonly DecisionRecord[]): string {
 }
 
 /**
- * Walks up from this module looking for the pipeline's own corpus, which is what
- * makes the global corpus discoverable from inside any project without
- * configuration (ADR 0001).
+ * Finds the pipeline's own corpus, which is what makes the global corpus
+ * discoverable from inside any project without configuration (ADR 0001).
  *
- * The walk STOPS at a `node_modules` boundary. When the CLI is installed as a
- * dependency its module path is `<project>/node_modules/@scope/cli/dist`, and
- * walking past that boundary would find the HOST PROJECT's `.decisions/` and
- * serve it as the global corpus — silently governing the pipeline by whichever
- * project it happened to be invoked from. Stopping means an installed copy finds
- * nothing and refuses, naming the env var and config key that answer properly.
+ * The `node_modules` boundary rule lives in `bundled.ts` and is shared with the
+ * bundled-document lookup, so there is one implementation of "do not escape into
+ * the host project" rather than two that can drift apart.
  */
 async function discoverBundledCorpus(
   from: string,
 ): Promise<string | undefined> {
-  let current = from;
-  for (let depth = 0; depth < 12; depth += 1) {
-    if (path.basename(current) === "node_modules") return undefined;
-    const candidate = path.join(current, DECISION_DIRECTORY);
-    if (await directoryExists(candidate)) return candidate;
-    const parent = path.dirname(current);
-    if (parent === current) break;
-    current = parent;
-  }
-  return undefined;
+  return await discoverBundledDirectory(from, DECISION_DIRECTORY);
 }
 
 export interface CorpusLocations {
@@ -302,8 +292,7 @@ export async function resolveCorpusLocations(options: {
   if (configured !== undefined && configured !== "") {
     return answer(configured, "user-config");
   }
-  const moduleDirectory =
-    options.moduleDirectory ?? path.dirname(fileURLToPath(import.meta.url));
+  const moduleDirectory = options.moduleDirectory ?? thisModuleDirectory();
   const bundled = await discoverBundledCorpus(moduleDirectory);
   if (bundled === undefined) {
     throw new OutcomeError(

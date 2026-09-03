@@ -79,7 +79,14 @@ claude
 
 > "onboard this repository"
 
-It looks at your project, works out your build and test commands, and writes a config file for you to approve. One time per project.
+It looks at your project, works out your build and test commands, and proposes **two** files for you to approve:
+
+- `.agent-pipeline.yml` — the config: your commands, your review areas, which paths always need a human.
+- `AGENTS.md` — so agents working in *that* project know the rules.
+
+The `AGENTS.md` it writes **points at** the rules rather than copying them, so they can't drift apart across your projects. It only spells out what's genuinely local: your commands and review areas. If the project already has an `AGENTS.md`, yours is kept and a section is added below it.
+
+One time per project.
 
 **3. Describe what you want.**
 
@@ -127,7 +134,7 @@ You never need to type a pipeline command yourself — saying it is the interfac
 
 | Say this | What happens |
 | --- | --- |
-| "onboard this repository" | Sets up a project that has never used the pipeline. One time only. |
+| "onboard this repository" | Proposes the config and an `AGENTS.md` for a project that has never used the pipeline. One time only. |
 
 ### Shaping an idea into work
 

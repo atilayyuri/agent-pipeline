@@ -65,6 +65,8 @@ import {
   type LifecycleState,
 } from "./lifecycle.js";
 import { matchesAny } from "./pattern.js";
+import { bundledDocs, readBundledDoc, type BundledDoc } from "./bundled.js";
+import { mergeProjectAgents, renderProjectAgents } from "./project-agents.js";
 import {
   classifyProbe,
   readProtection,
@@ -544,18 +546,45 @@ async function commandInit(
       `Refusing to overwrite existing file: ${output}`,
     );
   }
+  // A repository's own agent instructions are not ours to replace, so an
+  // existing AGENTS.md is appended to and only a section this tool wrote before
+  // is rewritten.
+  const agentsPath = path.resolve(commandContext.cwd, "AGENTS.md");
+  const section = renderProjectAgents(config);
+  let agentsText = section;
+  let agentsAction: "created" | "appended" | "replaced" = "created";
+  try {
+    const existing = await readFile(agentsPath, "utf8");
+    const merged = mergeProjectAgents(existing, section);
+    agentsText = merged.text;
+    agentsAction = merged.action;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw new OutcomeError("BLOCKED", "Unable to inspect AGENTS.md", {
+        path: agentsPath,
+      });
+    }
+  }
+
   if (booleanOption(parsed, "dry-run")) {
     return planned("Repository initialization", {
       output,
       inspection,
       config,
+      agents: { path: agentsPath, action: agentsAction, text: agentsText },
     });
   }
   await writeFile(output, configToYaml(config), {
     encoding: "utf8",
     mode: 0o600,
   });
-  return success("Repository initialized", { output, inspection, config });
+  await writeFile(agentsPath, agentsText, { encoding: "utf8" });
+  return success("Repository initialized", {
+    output,
+    inspection,
+    config,
+    agents: { path: agentsPath, action: agentsAction },
+  });
 }
 
 async function commandOnboard(
@@ -564,12 +593,39 @@ async function commandOnboard(
 ): Promise<Outcome> {
   rejectUnknownOptions(parsed, []);
   const inspection = await inspectRepository(commandContext);
+  const proposedConfig = createDefaultConfig(
+    inspection.projectName as string,
+    inspection.repository as string | undefined,
+  );
   return success("Repository inspected for onboarding", {
     inspection,
-    proposedConfig: createDefaultConfig(
-      inspection.projectName as string,
-      inspection.repository as string | undefined,
-    ),
+    proposedConfig,
+    // Proposed for the SAME human approval as the adapter. It points at the
+    // pipeline's contract rather than copying it, so the rules cannot drift
+    // per project.
+    proposedAgents: {
+      path: path.resolve(commandContext.cwd, "AGENTS.md"),
+      text: renderProjectAgents(proposedConfig),
+    },
+  });
+}
+
+async function commandDocs(
+  parsed: ParsedArguments,
+  requested: string | undefined,
+): Promise<Outcome> {
+  rejectUnknownOptions(parsed, []);
+  if (requested === undefined || !(requested in bundledDocs)) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      `Unknown document; expected one of: ${Object.keys(bundledDocs).join(", ")}`,
+    );
+  }
+  const doc = await readBundledDoc(requested as BundledDoc);
+  return success(`Bundled document: ${requested}`, {
+    document: requested,
+    path: doc.path,
+    text: doc.text,
   });
 }
 
@@ -2566,6 +2622,7 @@ export async function executeCommand(
     return await commandInit(commandContext, parsed);
   if (group === "onboard" && (second === undefined || second === "inspect"))
     return await commandOnboard(commandContext, parsed);
+  if (group === "docs") return await commandDocs(parsed, second);
   if (group === "config" && second === "user")
     return await commandConfigUser(commandContext, parsed);
   if (group === "board" && second === undefined) {

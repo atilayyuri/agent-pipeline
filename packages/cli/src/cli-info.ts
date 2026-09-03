@@ -3,7 +3,8 @@ export const CLI_VERSION = "0.1.1";
 const commandHelp: Readonly<Record<string, string>> = {
   status: "status [issue-or-pr-number]",
   onboard: "onboard [inspect]",
-  init: "init [--output PATH] [--dry-run]",
+  init: "init [--output PATH] [--force] [--dry-run]",
+  docs: "docs agents|operator|roadmap|readme",
   config: "config validate [--config PATH] [--schema] | config user [--schema]",
   board: "board [--project OWNER/NAME] [--phase PHASE] [--claims]",
   decide:

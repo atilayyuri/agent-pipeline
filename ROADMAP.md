@@ -36,20 +36,13 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | — | Three entry points: README, OPERATOR, AGENTS | — |
 | #3 | This repository verifies its own pull requests | roadmap item 1 |
 | #4 | `repository doctor` reads what GitHub actually enforces | roadmap item 2, ADR 0007 amendment |
+| #5 | `onboard` writes an `AGENTS.md` into the target repository | roadmap item 3 |
 
 ---
 
 ## Next, in this order
 
-### 1. `onboard` writes an `AGENTS.md` into the target repository
-
-[#5](https://github.com/atilayyuri/agent-pipeline/issues/5)
-
-`AGENTS.md` currently exists only here. An agent working inside a target project has no local statement of the rules, so it either infers them or does without.
-
-Small, and it is what makes the pipeline coherent across many projects rather than only in its own.
-
-### 2. Epic assembly: one pull request per epic
+### 1. Epic assembly: one pull request per epic
 
 [#6](https://github.com/atilayyuri/agent-pipeline/issues/6)
 
@@ -57,21 +50,21 @@ Today a broken-down epic produces one pull request per child. That means one CI 
 
 Children land as commits on one branch; the repair loop stays local and never leaves the machine.
 
-### 3. Parallel lane dispatch
+### 2. Parallel lane dispatch
 
 [#7](https://github.com/atilayyuri/agent-pipeline/issues/7)
 
 The orchestrator drives one lane at a time. Concurrency is what makes handing over a batch fast rather than merely unattended.
 
-**Deliberately after item 2**, because parallel dispatch over one-pull-request-per-child multiplies the cost that item 4 removes.
+**Deliberately after item 1**, because parallel dispatch over one-pull-request-per-child multiplies the cost that item 4 removes.
 
-### 4. Scheduled sweep for abandoned work
+### 3. Scheduled sweep for abandoned work
 
 [#8](https://github.com/atilayyuri/agent-pipeline/issues/8)
 
 `board --claims` can already find a lapsed claim, but only when someone asks. Nothing notices on its own, so an abandoned lane sits until a person happens to look.
 
-### 5. Shorter prompts for a trivial review
+### 4. Shorter prompts for a trivial review
 
 [#9](https://github.com/atilayyuri/agent-pipeline/issues/9)
 

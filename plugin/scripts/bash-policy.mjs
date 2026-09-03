@@ -51,6 +51,9 @@ const commonCommands = new Set([
   // a ruling is the orchestrator's act, and a role agent that could record one
   // would be granting itself the rules it runs under.
   "board",
+  "docs agents",
+  "docs operator",
+  "docs roadmap",
   "config user",
   "decide list",
   "decide show",

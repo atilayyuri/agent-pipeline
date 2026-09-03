@@ -121,6 +121,26 @@ optional rather than required.
 
 ---
 
+## Picking this up in a fresh session
+
+Long sessions are the expensive part. Cost is dominated by the context resident in a session, not
+by the size of the task, so a new session per item is cheaper than one session that does several.
+
+To resume cold, in a new session, with no history:
+
+1. `cd` into this repository and read this file plus [OPERATOR.md](OPERATOR.md).
+2. `agent-pipeline decide list` for the rules that bind the work.
+3. Pick the top item under **Next**, read its issue, and build only that.
+4. Open one pull request for it. CI verifies it now.
+
+**Nothing here is a blocker.** The pipeline works today: onboard a project, file work, hand it over
+with `orchestrate`, watch the board. Every remaining item is an improvement, and two of them only
+pay off at a volume that is not here yet.
+
+**Push workflow files over SSH.** The OAuth token lacks `workflow` scope; SSH is not OAuth-scoped.
+
+---
+
 ## How this file changes
 
 Reordering is a decision, and decisions get recorded. An item moves because something was learned, and the learning goes in `.decisions/` with the move — the way parallel dispatch landed behind epic assembly, and the way the board moved ahead of epic assembly in [ADR 0006](.decisions/0006-burst-correctness-ships-before-burst-throughput.md)'s amendment.

@@ -34,7 +34,7 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | — | `orchestrator` shell: drives what it is handed, reports once | ADR 0006 amendment |
 | — | Opt-in trivial tier, default-deny | ADR 0008 |
 | — | Three entry points: README, OPERATOR, AGENTS | — |
-| #3 | This repository verifies its own pull requests | roadmap item 1 |
+| #3 | This repository verifies its own pull requests, green on PR #2 | roadmap item 1 |
 | #4 | `repository doctor` reads what GitHub actually enforces | roadmap item 2, ADR 0007 amendment |
 | #5 | `onboard` writes an `AGENTS.md` into the target repository | roadmap item 3 |
 
@@ -111,6 +111,13 @@ Not code, so not on the numbered list. Two setup steps, both one-time:
 
 - [ ] Write `~/.config/agent-pipeline/config.yml` listing your projects, so `board` sees more than the folder you are standing in. Shape is in [OPERATOR.md](OPERATOR.md).
 - [ ] Turn on `trivialTier` in one project and watch what it classifies, before handing over a batch.
+
+## A note on pushing workflow files
+
+The OAuth token `gh` holds lacks `workflow` scope, so an HTTPS push that touches
+`.github/workflows/**` is rejected. SSH is not OAuth-scoped, so a `git@github.com:` remote pushes
+them without any token change. That is the route this repository uses; granting the scope is
+optional rather than required.
 
 ---
 

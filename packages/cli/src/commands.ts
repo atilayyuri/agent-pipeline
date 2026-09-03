@@ -1744,6 +1744,28 @@ async function commandBuildOpenPr(
   });
 }
 
+/**
+ * The `## Deviations` section a builder writes into the pull request body.
+ *
+ * A reduced review may drop the body's free narrative but never this: it is the
+ * builder's disclosure that it departed from the issue contract, and it is the
+ * one thing a reviewer must read no matter how small the diff. Hiding it would
+ * make a trivial review a weaker gate rather than a cheaper one.
+ */
+export function deviationsFrom(body: string): string | undefined {
+  const match = /^##\s+Deviations\s*$/m.exec(body);
+  if (match?.index === undefined) return undefined;
+  const rest = body.slice(match.index + match[0].length);
+  const next = /^##\s+/m.exec(rest);
+  const section = (next?.index === undefined ? rest : rest.slice(0, next.index))
+    // The closing reference and the build-record marker follow the section and
+    // are not part of the disclosure.
+    .replace(/^\s*Closes #\d+\s*$/m, "")
+    .replace(/<!-- agent-pipeline:[\s\S]*$/, "")
+    .trim();
+  return section === "" ? undefined : section;
+}
+
 async function commandReviewScope(
   commandContext: CommandContext,
   parsed: ParsedArguments,
@@ -1765,6 +1787,19 @@ async function commandReviewScope(
   const pushers = await githubAdapter.listPullRequestCommitActors(
     scope.pr.number,
   );
+  const trivial = scope.tier.tier === "trivial";
+  // A trivial reviewer only ever acts on the one required namespace, so the
+  // other applicable namespaces are dead weight in its context. The PR body is
+  // free-form narrative a reduced review does not need to carry; the title
+  // still says what the change claims to be. Nothing a gate reads is trimmed:
+  // headSha, baseSha, policySha, configDigest, requiredNamespaces,
+  // evidenceDigest and disallowedReviewers are unchanged either way.
+  const namespaces =
+    requestedNamespace !== undefined
+      ? [requestedNamespace]
+      : trivial
+        ? scope.requiredNamespaces
+        : scope.namespaces;
   return success("Immutable review scope loaded", {
     pr: scope.pr.number,
     headSha: scope.pr.headSha,
@@ -1772,10 +1807,7 @@ async function commandReviewScope(
     policySha: scope.policy.commitSha,
     configDigest: scope.policy.configDigest,
     files: scope.files,
-    namespaces:
-      requestedNamespace === undefined
-        ? scope.namespaces
-        : [requestedNamespace],
+    namespaces,
     requiredNamespaces: scope.requiredNamespaces,
     tier: scope.tier.tier,
     tierReasons: scope.tier.reasons,
@@ -1792,7 +1824,18 @@ async function commandReviewScope(
         ...pushers,
       ]),
     ],
-    untrusted: { title: scope.pr.title, body: scope.pr.body },
+    // The body's narrative is dropped on the trivial tier, but its
+    // `## Deviations` section is carried through: that section is the builder
+    // disclosing it departed from the issue contract, and a review that cannot
+    // see it is a weaker gate rather than a cheaper one.
+    untrusted: trivial
+      ? {
+          title: scope.pr.title,
+          ...(deviationsFrom(scope.pr.body) === undefined
+            ? {}
+            : { deviations: deviationsFrom(scope.pr.body) }),
+        }
+      : { title: scope.pr.title, body: scope.pr.body },
   });
 }
 

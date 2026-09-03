@@ -11,7 +11,7 @@ Four sentences of architecture, and everything else follows from them:
 
 When something goes wrong, the diagnostic question is always which of those four was violated.
 
-New here and steering rather than coding? Read **[the orchestrator's guide](docs/orchestrator-guide.md)** and **[HOW-TO-ORCHESTRATE.md](HOW-TO-ORCHESTRATE.md)**.
+**Running this rather than coding in it? Read [OPERATOR.md](OPERATOR.md).** If you are an agent, read [AGENTS.md](AGENTS.md).
 
 The project is inspired by the MIT-licensed [kamp.us fabrika](https://github.com/kamp-us/phoenix), but it is an independent implementation. It keeps the general architecture while removing kamp.us-specific product, deployment, and governance policy.
 
@@ -633,8 +633,8 @@ Start with whichever question you actually have.
 
 | Page | Answers |
 | --- | --- |
-| [HOW-TO-ORCHESTRATE.md](HOW-TO-ORCHESTRATE.md) | I am steering this. What do I do, in what order, and what do I say? |
-| [The orchestrator's guide](docs/orchestrator-guide.md) | What is my role, what are the caveats, and why is it shaped this way? |
+| [OPERATOR.md](OPERATOR.md) | I am running this. What is my job, what do I say, and what should I watch out for? |
+| [AGENTS.md](AGENTS.md) | I am an agent. What are the rules and which verb answers my question? |
 | [Global decision corpus](.decisions/README.md) | What rules govern pipeline behaviour, and how do I add one? |
 | [Architecture design](docs/specs/2026-08-19-ai-native-pipeline-design.md) | What is the whole system, precisely? |
 

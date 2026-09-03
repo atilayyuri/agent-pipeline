@@ -35,9 +35,11 @@ import {
   type Clock,
 } from "./claims.js";
 import {
+  commandBoard,
   commandConfigUser,
   commandDecide,
   commandHandoff,
+  type BoardAccess,
   type OrchestratorGitHub,
 } from "./orchestrator.js";
 import {
@@ -2434,6 +2436,25 @@ export async function executeCommand(
     return await commandOnboard(commandContext, parsed);
   if (group === "config" && second === "user")
     return await commandConfigUser(commandContext, parsed);
+  if (group === "board" && second === undefined) {
+    // The adapter scopes every call by API path rather than by cwd, so one
+    // process can read many repositories without changing directory.
+    return await commandBoard(
+      commandContext,
+      parsed,
+      (repository): Promise<BoardAccess> => {
+        const adapter = new GitHubAdapter(
+          commandContext.runner,
+          repository,
+          commandContext.cwd,
+        );
+        return Promise.resolve({
+          adapter,
+          policy: () => resolveDefaultPolicy(adapter),
+        });
+      },
+    );
+  }
   if (
     group === "decide" &&
     ["next", "record", "list", "show", "scope"].includes(second ?? "")

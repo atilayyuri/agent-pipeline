@@ -1,7 +1,7 @@
 ---
 id: 0002
 title: The CLI pins to a release tag; the decision corpus tracks main
-status: proposed
+status: accepted
 date: 2026-09-02
 tags: [decisions, governance, packaging, installer]
 ---
@@ -40,6 +40,8 @@ this repository was a release.
 An ADR therefore carries a status that distinguishes ruled from enforced (`accepted` versus
 `implemented`, per [`README.md`](README.md)). This is not bookkeeping: it is the only thing that
 stops the corpus being read as a description of the installed binary.
+
+**Ruled by the operator on 2026-09-03.**
 
 ## Consequences
 

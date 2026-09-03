@@ -76,10 +76,13 @@ Do not let a session go from fog straight to building. The output of this shape 
 ```text
 /agent-pipeline:report          # or just describe it
 /agent-pipeline:triage 123
-/agent-pipeline:operate 123
 ```
 
-Then walk away. This is the shape you should be least involved in.
+Then hand it off and walk away:
+
+> **"orchestrate 123"** — or several: **"drive 123 145 150"**
+
+This is the shape you should be least involved in.
 
 ### Shape 3 — Epic
 
@@ -110,6 +113,47 @@ agent-pipeline handoff read --issue 123
 ```
 
 Never resume from memory. Your memory of a project you last touched three months ago is worse than the board's, and the board is right where they disagree.
+
+---
+
+## Delegating, and watching what you delegated
+
+**Hand over lanes:**
+
+> "orchestrate 123 145" · "drive these" · "work through what is available"
+
+The orchestrator routes each lane, dispatches the role that state names, handles the claims, and **reports once when every lane you gave it is terminal or parked**. A park never stops the run. It will not touch a lane in `needs-operator`, because that phase is yours.
+
+**Watch in aggregate, not lane by lane:**
+
+```bash
+agent-pipeline board                          # every registered project
+agent-pipeline board --phase needs-operator   # only what is yours
+agent-pipeline board --project owner/alpha --claims
+```
+
+The headline is the whole glance, and it is ordered by what demands you first:
+
+```
+1 unreachable, 2 need you, 1 defective, 3 in flight, 5 available, claims not read
+```
+
+| Phase | Meaning | Yours? |
+| --- | --- | --- |
+| `needs-operator` | `ready-for-human` or `parked` | **Yes** |
+| `in-flight` | An agent is working | No |
+| `available` | Unclaimed, pickable | No |
+| `done` | Merged | No |
+| `outside` | Open but no `status:` label, so not in the pipeline | Only to decide whether it should be |
+| `defective` | Several `status:` labels, or an unrecognised one | **Yes**, it routes nowhere |
+
+Three readings that look alike and are not:
+
+- **`unreachable` is never an empty project.** A repository the board could not read is listed separately with its reason. A summary that folded them together would report a clean all-clear over a repository nobody looked at.
+- **A missing `claim` field means not read, not unclaimed.** Without `--claims` no claim was read at all.
+- **`claim: "abandoned"` means a claim lapsed and none is live.** Someone stopped reporting. That is not the same as `"none"`, which means nobody ever picked it up.
+
+Check the board on your own schedule. Watching it live turns you back into the orchestrator, which is exactly what handing lanes over is meant to stop.
 
 ---
 
@@ -177,6 +221,7 @@ Not every misbehaviour earns a ruling. A one-off with no class behind it is a mi
 ## Reading the machine
 
 ```bash
+agent-pipeline board                      # everything, everywhere
 agent-pipeline status 123                 # one issue or PR
 agent-pipeline operate next-state 123     # what happens next
 agent-pipeline claim status --issue 123   # who holds this lane
@@ -228,10 +273,9 @@ A lapsed claim and an unclaimed issue are opposite situations. Folding them toge
 
 Named so you find out here rather than mid-session. The reasoning and the order are [ADR 0006](.decisions/0006-burst-correctness-ships-before-burst-throughput.md).
 
-1. A **trivial tier**, so a one-line change skips the full fan-out. Take this before trusting `operate` unattended.
-2. **Cross-project enumeration** over the registry your user config already carries.
-3. An **epic assembly branch**: one branch, one PR, children as commits, repair loop staying local.
-4. **Parallel lane dispatch.**
-5. A **stranded-lane sweep**, which lapsed-claim reporting now makes answerable.
+1. A **trivial tier**, so a one-line change skips the full fan-out. **Take this before handing the orchestrator lanes in bulk.**
+2. An **epic assembly branch**: one branch, one PR, children as commits, repair loop staying local.
+3. **Parallel lane dispatch.** The orchestrator drives lanes one at a time today.
+4. A **stranded-lane sweep**, which `board --claims` now makes answerable but does not yet run on a schedule.
 
-Until 2 exists, cross-project status is one `front-door` per repository.
+The board and the orchestrator shell were items 2 and 4 on the original list; they moved to the front once the role was settled, because there is no point optimising a loop nobody can watch. That reorder is the 2026-09-03 amendment to [ADR 0006](.decisions/0006-burst-correctness-ships-before-burst-throughput.md).

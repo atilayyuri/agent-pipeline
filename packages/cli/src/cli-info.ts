@@ -5,6 +5,7 @@ const commandHelp: Readonly<Record<string, string>> = {
   onboard: "onboard [inspect]",
   init: "init [--output PATH] [--dry-run]",
   config: "config validate [--config PATH] [--schema] | config user [--schema]",
+  board: "board [--project OWNER/NAME] [--phase PHASE] [--claims]",
   decide:
     "decide next|list|show|record [--tier global|project] [options] | decide scope --portable true|false",
   handoff:

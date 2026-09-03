@@ -32,6 +32,15 @@ export const roleCommands = Object.freeze({
     "handoff seal",
   ],
   shipper: ["ship check", "ship enqueue"],
+  // The orchestrator routes and claims; it never builds, judges or merges, so it
+  // holds no build, review or ship verb. `board` and `operate next-state` are
+  // reads it shares with every other role.
+  orchestrator: [
+    "claim acquire",
+    "claim renew",
+    "claim release",
+    "claim status",
+  ],
 });
 
 const commonCommands = new Set([
@@ -41,6 +50,7 @@ const commonCommands = new Set([
   // Reads any role may perform. `decide record` is deliberately ABSENT: writing
   // a ruling is the orchestrator's act, and a role agent that could record one
   // would be granting itself the rules it runs under.
+  "board",
   "config user",
   "decide list",
   "decide show",
@@ -163,8 +173,13 @@ function tokenize(command) {
 function commandKey(tokens) {
   const group = tokens[1];
   if (group === undefined) return "";
-  if (group === "report" || group === "init") return group;
-  return `${group} ${tokens[2] ?? ""}`.trim();
+  // A group whose next token is an option takes no subcommand, so the group IS
+  // the key. Without this a bare-group verb keys as `board --claims` and never
+  // matches its allowlist entry. This cannot widen the policy: the previous key
+  // was equally absent from every allowlist, so both readings refuse.
+  const next = tokens[2];
+  if (next === undefined || next.startsWith("--")) return group;
+  return `${group} ${next}`;
 }
 
 function evaluatePipeline(tokens, role) {

@@ -25,6 +25,7 @@ const skillNames = [
   "graduate",
   "adr",
   "handoff",
+  "orchestrate",
 ];
 const agentNames = [
   "triager",
@@ -34,6 +35,7 @@ const agentNames = [
   "reviewer",
   "ci-healer",
   "shipper",
+  "orchestrator",
 ];
 
 const skillFields = new Set([
@@ -75,6 +77,12 @@ const agentFields = new Set([
   "initialPrompt",
 ]);
 
+/**
+ * The single shell permitted to spawn other agents. Every other shell must deny
+ * Agent, which is what stops a role agent recursing into more agents.
+ */
+const DISPATCHING_AGENT = "orchestrator";
+
 const restrictedAgentTools = {
   triager: ["Read", "Grep", "Glob", "Bash"],
   planner: ["Read", "Grep", "Glob", "Bash"],
@@ -91,6 +99,7 @@ const agentSkills = {
   reviewer: "review",
   "ci-healer": "heal-ci",
   shipper: "ship",
+  orchestrator: "orchestrate",
 };
 
 const cliCommands = new Set([
@@ -117,6 +126,7 @@ const cliCommands = new Set([
   "ship enqueue",
   "operate next-state",
   "claim renew",
+  "board",
   "config user",
   "decide next",
   "decide record",
@@ -448,7 +458,20 @@ function validateAgent(name) {
   const denied = stringList(data.disallowedTools);
   const skills = stringList(data.skills);
   if (tools.length === 0) errors.push(`${path}: tools must be nonempty`);
-  if (tools.includes("Agent") || !denied.includes("Agent")) {
+  // Dispatching is the orchestrator's whole job, so it is the ONE shell that
+  // carries Agent. The exception is named rather than inferred from a role list,
+  // and it is paid for below: a shell that can spawn must not be able to
+  // construct, or it could do a builder's work without a builder's gates.
+  if (name === DISPATCHING_AGENT) {
+    if (!tools.includes("Agent")) {
+      errors.push(`${path}: the dispatching shell must carry Agent`);
+    }
+    for (const tool of ["Edit", "Write"]) {
+      if (tools.includes(tool) || !denied.includes(tool)) {
+        errors.push(`${path}: the dispatching shell must deny ${tool}`);
+      }
+    }
+  } else if (tools.includes("Agent") || !denied.includes("Agent")) {
     errors.push(`${path}: nested Agent access must be denied`);
   }
   if (!skills.includes(`agent-pipeline:${agentSkills[name]}`)) {

@@ -4,7 +4,11 @@ const commandHelp: Readonly<Record<string, string>> = {
   status: "status [issue-or-pr-number]",
   onboard: "onboard [inspect]",
   init: "init [--output PATH] [--dry-run]",
-  config: "config validate [--config PATH] [--schema]",
+  config: "config validate [--config PATH] [--schema] | config user [--schema]",
+  decide:
+    "decide next|list|show|record [--tier global|project] [options] | decide scope --portable true|false",
+  handoff:
+    "handoff capture --issue NUMBER | handoff seal --issue NUMBER --asserted-file PATH | handoff read --issue NUMBER",
   repository: "repository doctor [--config PATH] [--allow-dirty]",
   report: "report --title TITLE (--body TEXT | --body-file PATH) [--dry-run]",
   triage: "triage <issue-number> [--state STATE] [--dry-run]",
@@ -13,7 +17,7 @@ const commandHelp: Readonly<Record<string, string>> = {
   "check-epic-plan": "check-epic-plan <epic-issue-number> [--dry-run]",
   plan: "plan validate --file PATH",
   claim:
-    "claim acquire|release|status --issue NUMBER [--pr NUMBER] [--lane-nonce UUID]",
+    "claim acquire|release|status|renew --issue NUMBER [--pr NUMBER] [--lane-nonce UUID]",
   build:
     "build <issue-number> | build prepare|open-pr --issue NUMBER [options]",
   verify:

@@ -1,20 +1,32 @@
 # AI-native pipeline
 
-AI-native pipeline is a Claude Code-first software delivery system.
+**You file an issue. A chain of agents triages it, plans it, builds it, reviews it, and merges it. Every stage leaves its record on GitHub rather than in a chat log.**
 
-Claude agents perform creative work such as triage, planning, implementation, review, and repair. The `agent-pipeline` CLI controls workflow state, validates evidence, and refuses unsafe or incomplete transitions. GitHub Issues, pull requests, checks, reviews, labels, and merge queue remain the shared source of truth.
+Four sentences of architecture, and everything else follows from them:
+
+- **The CLI is the brain.** Every decision that can be deterministic is a verb with a typed JSON outcome and a symbolic exit code. Agents relay those answers; they never derive them.
+- **GitHub is the memory.** Labels, claims, verdicts, evidence, approvals, merge state. Anything another person or machine reads lives where they already look.
+- **The agents are separate actors with no shared memory.** Each stage gets only its own question's material. The reviewer never sees the builder's transcript and reads its rules from the base branch, not from the head it is judging.
+- **You are the taste.** Product intent, epic approval, control-plane changes, and release. Four decisions. Everything else is designed to run without you.
+
+When something goes wrong, the diagnostic question is always which of those four was violated.
+
+New here and steering rather than coding? Read **[the orchestrator's guide](docs/orchestrator-guide.md)** and **[HOW-TO-ORCHESTRATE.md](HOW-TO-ORCHESTRATE.md)**.
 
 The project is inspired by the MIT-licensed [kamp.us fabrika](https://github.com/kamp-us/phoenix), but it is an independent implementation. It keeps the general architecture while removing kamp.us-specific product, deployment, and governance policy.
 
 ## What it provides
 
 - A deterministic TypeScript CLI with typed JSON outcomes and fail-closed errors.
-- A Claude Code plugin with 11 lifecycle skills and 7 role-restricted agents.
+- A Claude Code plugin with 15 skills and 7 role-restricted agents: 11 that run the delivery chain, plus 4 the operator runs.
 - Intake, triage, epic planning, build, independent review, CI healing, merge, deployment, and release gates.
-- SHA-bound verification evidence and review verdicts.
+- SHA-bound verification evidence and review verdicts. A new commit invalidates both.
+- Renewable lane claims, with a lapsed claim reported as distinct from an unclaimed issue, so an abandoned lane is findable.
 - Trusted base-branch policy loading rather than pull-request-controlled policy.
+- **A two-tier decision corpus.** Rulings that govern pipeline behaviour live in [`.decisions/`](.decisions/README.md) here and apply to every repository; project-specific choices stay in that project. Recording one is refused to every role agent.
+- **Session handoff packs** that split what a verb derived from what a session believed, so a fresh session resumes cold from an issue number.
 - GitHub workflow, issue form, pull request, label, CODEOWNERS, and ruleset templates.
-- A stack-agnostic `.agent-pipeline.yml` repository contract.
+- A stack-agnostic `.agent-pipeline.yml` repository contract, plus optional user-level configuration for identity and a cross-project registry.
 - A runnable FastAPI and React reference monorepo.
 
 It is not a continuously running hosted service. A Claude Code session drives agent work, while the CLI and GitHub Actions enforce state transitions and repository policy.
@@ -99,6 +111,25 @@ needs-triage
 ```
 
 A failed review or deterministic code failure returns work to repair. An unknown condition, exhausted retry budget, missing platform capability, or unresolved product decision parks the lane for a human.
+
+### The orchestrator's seat
+
+The stages above are run by role agents. Four more skills are run by the person steering them, and they are the operator's own working surface rather than part of the delivery chain.
+
+| Skill | What you say | What it does |
+| --- | --- | --- |
+| `grilling` | "grill me", "poke holes in this", "what am I missing" | Numbered rounds of open questions, worked down until the fog clears. It answers nothing and builds nothing. |
+| `graduate` | "graduate this", "this is decided, write it up" | Turns one cleared trail into exactly one buildable issue. Refuses while a question is open. |
+| `adr` | "rule on this", "record that decision" | Records a ruling into the decision corpus. |
+| `handoff` | "let's get ready for compaction", "I'm running out of context" | Seals the session onto the issue so a fresh one resumes from the issue number alone. |
+
+The shape of a working session is **fog → `grilling` → `graduate` → issue → `operate` → walk away**: heavily involved at the front, absent in the middle, present again only at release.
+
+Two properties are worth knowing before you rely on them.
+
+**A ruling that stays in the session did not happen.** A correction made inside a session is lost at the next `/clear`, so the same wrong behaviour returns and costs attention again. `adr` is how a correction outlives the session, and the rule is recorded as [ADR 0003](.decisions/0003-rule-and-record-never-argue-with-the-agent.md).
+
+**A handoff pack is not `/compact`.** It splits a **proven** half the CLI derives from the repository and the board from an **asserted** half that is explicitly marked as the session's own word, and it binds the prose with a digest so a later edit is detectable. A successor re-derives the first and re-verifies the second. `/compact` hands over an unlabelled blend of the two. A pack records what a session believed; it confers no permission.
 
 ### Example
 
@@ -372,6 +403,15 @@ Explicit stage entry points are:
 /agent-pipeline:ship 456
 ```
 
+The operator's own skills are usually reached by saying what you want rather than by typing a path, and they are also addressable directly:
+
+```text
+/agent-pipeline:grilling
+/agent-pipeline:graduate
+/agent-pipeline:adr
+/agent-pipeline:handoff 123
+```
+
 The normal lifecycle is:
 
 ```text
@@ -396,8 +436,45 @@ Validate configuration and repository prerequisites:
 
 ```bash
 agent-pipeline config validate
+agent-pipeline config user
 agent-pipeline repository doctor
 ```
+
+Read and write the decision corpus:
+
+```bash
+agent-pipeline decide list --status accepted
+agent-pipeline decide show --id 0003
+agent-pipeline decide scope --portable true
+agent-pipeline decide next --tier global
+```
+
+Pack and resume a session:
+
+```bash
+agent-pipeline handoff capture --issue 123
+agent-pipeline handoff seal --issue 123 --asserted-file pack.md
+agent-pipeline handoff read --issue 123
+```
+
+### User-level configuration
+
+The pipeline runs per repository without it. Declaring it once removes the need to retype your identity into every project, and registers the projects a future cross-project readout will enumerate.
+
+`~/.config/agent-pipeline/config.yml` (override the directory with `AGENT_PIPELINE_CONFIG_HOME`, or use `XDG_CONFIG_HOME`):
+
+```yaml
+schemaVersion: 1
+orchestrator: your-github-handle
+projects:
+  - repository: owner/alpha
+    initiative: Alpha
+  - repository: owner/beta
+```
+
+An absent file is reported as absent rather than as a failure. A file that exists and does not parse is a failure, because a misconfigured orchestrator identity must never read as none.
+
+The global decision corpus resolves from `AGENT_PIPELINE_DECISIONS`, then the optional `globalDecisions` key, then by discovery from the installed pipeline. Discovery deliberately stops at a `node_modules` boundary: an installed copy must never adopt the host project's `.decisions/` as the law governing the pipeline.
 
 Preview supported mutations without writing:
 
@@ -519,7 +596,15 @@ Any new pull request commit invalidates evidence and verdicts bound to the previ
 
 ## Documentation
 
-- [Architecture design](docs/specs/2026-08-19-ai-native-pipeline-design.md)
+Start with whichever question you actually have.
+
+| Page | Answers |
+| --- | --- |
+| [HOW-TO-ORCHESTRATE.md](HOW-TO-ORCHESTRATE.md) | I am steering this. What do I do, in what order, and what do I say? |
+| [The orchestrator's guide](docs/orchestrator-guide.md) | What is my role, what are the caveats, and why is it shaped this way? |
+| [Global decision corpus](.decisions/README.md) | What rules govern pipeline behaviour, and how do I add one? |
+| [Architecture design](docs/specs/2026-08-19-ai-native-pipeline-design.md) | What is the whole system, precisely? |
+
 - [Target repository GitHub bootstrap](docs/operations/target-repository-bootstrap.md)
 - [GitHub enforcement and trust model](docs/operations/github-enforcement.md)
 - [Claude Code plugin reference](plugin/README.md)

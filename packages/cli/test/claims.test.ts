@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { encodeArtifact } from "../src/artifacts.js";
-import { resolveLiveClaims } from "../src/claims.js";
+import { resolveClaimState, resolveLiveClaims } from "../src/claims.js";
 import { configDigest } from "../src/config.js";
 import { testConfig } from "./helpers.js";
 
@@ -174,6 +174,133 @@ describe("lane claim resolution", () => {
         new Date("2026-08-19T10:16:00.000Z"),
       ),
     ).toEqual([]);
+  });
+
+  it("tells an abandoned lane apart from one that was never claimed", () => {
+    const config = testConfig();
+    const acquire = claim(
+      "builder",
+      laneOne,
+      tokenOne,
+      "2026-08-19T10:00:00.000Z",
+      "2026-08-19T10:15:00.000Z",
+    );
+    const comments = [
+      {
+        id: 1,
+        author: "builder",
+        createdAt: acquire.createdAt,
+        body: encodeArtifact("claim", acquire),
+      },
+    ];
+    const abandoned = resolveClaimState(
+      comments,
+      9,
+      config,
+      policySha,
+      configDigest(config),
+      new Date("2026-08-19T10:16:00.000Z"),
+    );
+    expect(abandoned.live).toEqual([]);
+    expect(abandoned.lapsed.map((entry) => entry.tokenNonce)).toEqual([
+      tokenOne,
+    ]);
+
+    const untouched = resolveClaimState(
+      [],
+      9,
+      config,
+      policySha,
+      configDigest(config),
+      new Date("2026-08-19T10:16:00.000Z"),
+    );
+    expect(untouched.live).toEqual([]);
+    expect(untouched.lapsed).toEqual([]);
+  });
+
+  it("does not report a released claim as lapsed", () => {
+    const config = testConfig();
+    const acquire = claim(
+      "builder",
+      laneOne,
+      tokenOne,
+      "2026-08-19T10:00:00.000Z",
+      "2026-08-19T10:15:00.000Z",
+    );
+    const release = claim(
+      "builder",
+      laneOne,
+      tokenOne,
+      "2026-08-19T10:01:00.000Z",
+      "2026-08-19T10:15:00.000Z",
+      "release",
+    );
+    const state = resolveClaimState(
+      [
+        {
+          id: 1,
+          author: "builder",
+          createdAt: acquire.createdAt,
+          body: encodeArtifact("claim", acquire),
+        },
+        {
+          id: 2,
+          author: "builder",
+          createdAt: release.createdAt,
+          body: encodeArtifact("claim", release),
+        },
+      ],
+      9,
+      config,
+      policySha,
+      configDigest(config),
+      new Date("2026-08-19T10:16:00.000Z"),
+    );
+    expect(state.live).toEqual([]);
+    expect(state.lapsed).toEqual([]);
+  });
+
+  it("treats a re-posted acquire under the same token as a renewal", () => {
+    const config = testConfig();
+    const first = claim(
+      "builder",
+      laneOne,
+      tokenOne,
+      "2026-08-19T10:00:00.000Z",
+      "2026-08-19T10:15:00.000Z",
+    );
+    const renewal = claim(
+      "builder",
+      laneOne,
+      tokenOne,
+      "2026-08-19T10:14:00.000Z",
+      "2026-08-19T10:29:00.000Z",
+    );
+    const live = resolveLiveClaims(
+      [
+        {
+          id: 1,
+          author: "builder",
+          createdAt: first.createdAt,
+          body: encodeArtifact("claim", first),
+        },
+        {
+          id: 2,
+          author: "builder",
+          createdAt: renewal.createdAt,
+          body: encodeArtifact("claim", renewal),
+        },
+      ],
+      9,
+      config,
+      policySha,
+      configDigest(config),
+      // Past the first window, inside the renewed one.
+      new Date("2026-08-19T10:20:00.000Z"),
+    );
+    expect(live).toHaveLength(1);
+    expect(live[0]!.tokenNonce).toBe(tokenOne);
+    expect(live[0]!.expiresAt).toBe("2026-08-19T10:29:00.000Z");
   });
 
   it("rejects a trusted actor attempting to release another lane", () => {

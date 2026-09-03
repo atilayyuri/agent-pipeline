@@ -35,14 +35,27 @@ function timestamp(value: string, field: string): number {
   return milliseconds;
 }
 
-export function resolveLiveClaims(
+export interface ClaimState {
+  /** Claims whose window still covers `now`. Exactly one may hold a lane. */
+  live: LiveClaim[];
+  /**
+   * Claims that were acquired, never released, and whose window has closed. A
+   * lapsed claim is a PROVEN NEGATIVE and never the same answer as "no claim
+   * was ever made": the first says a builder stopped reporting, the second says
+   * the issue was never picked up, and they take opposite remedies. Folding
+   * them together is how an abandoned lane looks identical to a fresh one.
+   */
+  lapsed: LiveClaim[];
+}
+
+export function resolveClaimState(
   comments: readonly GitHubComment[],
   issue: number,
   config: PipelineConfig,
   policySha: string,
   policyDigest: string,
   now: Date,
-): LiveClaim[] {
+): ClaimState {
   const trusted = new Set(config.roles.builders);
   const nowMs = now.getTime();
   const records: Array<{ comment: GitHubComment; record: ClaimRecord }> = [];
@@ -132,12 +145,35 @@ export function resolveLiveClaims(
       active.delete(record.tokenNonce);
     }
   }
-  return [...active.values()]
-    .filter((claim) => timestamp(claim.expiresAt, "expiresAt") > nowMs)
-    .sort(
-      (left, right) =>
-        timestamp(left.createdAt, "createdAt") -
-          timestamp(right.createdAt, "createdAt") ||
-        left.commentId - right.commentId,
-    );
+  const byAge = (left: LiveClaim, right: LiveClaim): number =>
+    timestamp(left.createdAt, "createdAt") -
+      timestamp(right.createdAt, "createdAt") ||
+    left.commentId - right.commentId;
+  const outstanding = [...active.values()];
+  return {
+    live: outstanding
+      .filter((claim) => timestamp(claim.expiresAt, "expiresAt") > nowMs)
+      .sort(byAge),
+    lapsed: outstanding
+      .filter((claim) => timestamp(claim.expiresAt, "expiresAt") <= nowMs)
+      .sort(byAge),
+  };
+}
+
+export function resolveLiveClaims(
+  comments: readonly GitHubComment[],
+  issue: number,
+  config: PipelineConfig,
+  policySha: string,
+  policyDigest: string,
+  now: Date,
+): LiveClaim[] {
+  return resolveClaimState(
+    comments,
+    issue,
+    config,
+    policySha,
+    policyDigest,
+    now,
+  ).live;
 }

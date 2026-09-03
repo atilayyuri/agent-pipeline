@@ -7,20 +7,29 @@ export const roleCommands = Object.freeze({
   builder: [
     "claim status",
     "claim release",
+    // A builder still working must be able to extend its own claim window.
+    // Without this the claim lapses mid-build and a sibling may acquire the
+    // same issue, which is two builders on one lane.
+    "claim renew",
     "build prepare",
     "build open-pr",
     "verify commands",
     "verify write",
+    // A role that can be killed mid-work can pack its own lane. The pack
+    // authorises nothing, so sealing one grants no privilege.
+    "handoff seal",
   ],
   reviewer: ["review scope", "review post"],
   "ci-healer": [
     "claim status",
+    "claim renew",
     "build prepare",
     "build open-pr",
     "verify commands",
     "verify write",
     "heal-ci inspect",
     "heal-ci rerun",
+    "handoff seal",
   ],
   shipper: ["ship check", "ship enqueue"],
 });
@@ -29,6 +38,15 @@ const commonCommands = new Set([
   "config validate",
   "repository doctor",
   "operate next-state",
+  // Reads any role may perform. `decide record` is deliberately ABSENT: writing
+  // a ruling is the orchestrator's act, and a role agent that could record one
+  // would be granting itself the rules it runs under.
+  "config user",
+  "decide list",
+  "decide show",
+  "decide scope",
+  "handoff capture",
+  "handoff read",
 ]);
 
 const bypassOptions = new Set([

@@ -1,5 +1,19 @@
 # ROADMAP.md
 
+**This is the roadmap for the pipeline itself** — the tool in this repository. Not for any session, and not for the projects the pipeline drives.
+
+Three things that are easy to confuse:
+
+| Thing | Where its plan lives |
+| --- | --- |
+| **A session** | Nowhere. Sessions are disposable, which is why this file exists. |
+| **This pipeline** | Here. |
+| **A project the pipeline drives** | That project's own issues, and its own roadmap if it wants one. |
+
+The same two-tier split as `.decisions/`: what governs the pipeline lives here, what belongs to a project stays in that project.
+
+---
+
 The ordered plan. **This file is the plan** — not a chat message, not a summary at the end of a session.
 
 If a session proposes work in a different order, that session is wrong or this file is out of date, and one of them gets fixed. Nothing is "next" because it came up in conversation.

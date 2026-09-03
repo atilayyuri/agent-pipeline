@@ -60,6 +60,7 @@ import {
 import {
   allowedTransitions,
   lifecycleStates,
+  routeState,
   stateFromLabels,
   type LifecycleState,
 } from "./lifecycle.js";
@@ -2379,11 +2380,14 @@ async function commandOperate(
           };
         }
         const state = stateFromLabels(resource.labels);
+        const route = routeState(state);
         return {
           kind: "issue",
           number: resource.number,
           current: state,
           allowed: allowedTransitions(state),
+          next: route.kind === "role" ? route.role : null,
+          stop: route.kind === "stop" ? route.reason : null,
         };
       }),
     });
@@ -2397,10 +2401,15 @@ async function commandOperate(
     const resource = await githubAdapter.getIssueResource(Number(value));
     if (!resource.isPullRequest) {
       const state = stateFromLabels(resource.labels);
+      const route = routeState(state);
       return success("Next issue operation calculated", {
         issue: resource.number,
         current: state,
         allowed: allowedTransitions(state),
+        // An issue answers with a role too, so a driver never has to map a
+        // state name onto an actor itself.
+        next: route.kind === "role" ? route.role : null,
+        stop: route.kind === "stop" ? route.reason : null,
       });
     }
     parsed.options.set("pr", [value]);

@@ -1,230 +1,287 @@
 # OPERATOR.md
 
-For the person running this thing. That's you.
+For the person running this. That's you.
 
 ---
 
-## What this is, in five lines
+## What this is
 
-You file an issue. Agents pick it up, plan it, write the code, review each other, and merge it. You are not in the middle of that.
+You describe work. It becomes a GitHub issue. Agents then pick it up, plan it, write the code, review each other's work, and merge it.
 
-You show up in four places and nowhere else:
+**Everything goes through an issue.** That's not bureaucracy — it's how work survives. A chat session ends and takes its memory with it. An issue doesn't. So any agent, in any future session, can pick up where the last one stopped by reading the issue.
 
-1. **Deciding what to build.**
-2. **Approving a plan** before work starts on a big piece.
-3. **Approving changes to the pipeline itself.**
-4. **Turning a finished feature on for real users.**
-
-Everything else is meant to happen without you.
+You are not in the middle of that. You show up at the start and at the end.
 
 ---
 
-## The one habit that makes this work
+## What it can do for you
 
-**When an agent does something wrong, write it down. Don't argue with it in chat.**
-
-If you correct an agent in a conversation, that correction dies when the conversation ends. The next agent has never heard it, does the same wrong thing, and costs you the same twenty minutes again.
-
-So instead you say:
-
-> "record that decision"
-
-That writes a short file into `.decisions/`. Every future agent reads those. You fix a problem once instead of forever.
-
-That's the difference between owning this and fighting it.
+| Capability | What it means |
+| --- | --- |
+| **Turn a vague idea into a real issue** | It asks you hard questions until the idea is clear, then writes the issue itself. |
+| **Build, review and merge without you** | Separate agents write code, review it, and merge it. No human reads every change. |
+| **One board across all your projects** | `agent-pipeline board` shows everything open, everywhere, sorted by what needs you. |
+| **Hand over a batch and walk away** | Give it a list of issues. It works through all of them and reports back once. |
+| **Remember your decisions forever** | Tell it a rule once. Every future agent reads it. |
+| **Survive running out of context** | It writes a proper handover note onto the issue, splitting facts from guesses. |
+| **Keep small changes cheap** | A tiny change can take a lighter review instead of the full one. |
+| **Never review its own work** | The agent that writes the code is never the agent that approves it. |
+| **Refuse rather than guess** | When it can't establish something, it stops and asks you. |
 
 ---
 
-## Your job is decisions, not code
+## Your four jobs
 
-You are not reviewing pull requests. An agent does that, and it needs to be an agent, not you — the whole design assumes no human looks at every change. If you start reviewing diffs, you become the traffic jam.
+1. **Decide what to build.**
+2. **Approve the plan** before work starts on something big.
+3. **Approve changes to the pipeline itself.**
+4. **Turn a finished feature on for real users.**
 
-What you produce:
+That's it. You don't review code — an agent does that, and it has to be an agent, because the design assumes nobody human reads every change. If you start reviewing diffs, you become the bottleneck.
 
-- **Decisions**, written down.
-- **Approvals** of plans.
-- **A yes** on turning features on for users.
+**What you produce:** decisions, approvals, and a yes on releases. Not code.
 
-What you don't produce: code, diffs, or code review.
+---
+
+## A normal day
+
+Say you want to build something in Project A.
+
+**1. Go to that project's folder and start a session.**
+
+```bash
+cd ~/work/project-a
+claude
+```
+
+**2. If the project has never been set up, say:**
+
+> "onboard this repository"
+
+It looks at your project, works out your build and test commands, and writes a config file for you to approve. One time per project.
+
+**3. Describe what you want.**
+
+> "I want users to be able to export their reports as PDF"
+
+**4. Let it interrogate you.**
+
+> "grill me on this"
+
+You get numbered questions — where do exports get stored, what about huge reports, who's allowed to export what. Answer them. Ask for another round if new questions appear.
+
+**5. When it's clear, turn it into an issue.**
+
+> "graduate this"
+
+Now there's a real GitHub issue with acceptance criteria someone could actually check.
+
+**6. Hand it over.**
+
+> "orchestrate 412"
+
+An orchestrator agent takes over. It works out what the issue needs next, spawns the right specialist (a builder, then a reviewer, then a shipper), handles the bookkeeping, and reports back once — when it's done, or when it's stuck.
+
+**7. Walk away.** Check the board whenever you feel like it.
+
+### If it's a big feature
+
+Same start, but one step goes between 5 and 6:
+
+> "plan 412"
+
+You get a proposed breakdown into smaller issues. **Read it and approve it.** This is job #2, and it's the most valuable thing you do all day: no automated check can tell whether a perfectly structured plan is building the wrong thing.
+
+Approve it **before** the automated check runs. Approving afterwards means redoing the plan.
 
 ---
 
 ## What to say
 
-You steer by talking normally. These phrases trigger specific behaviour.
+### Setting up a project
 
-### Getting work started
-
-| Say this | When |
+| Say this | What happens |
 | --- | --- |
-| "grill me on this" | You have a rough idea and want the holes poked in it. You get numbered questions. Answer them, ask for another round. |
-| "graduate this" | The questions are answered. This writes the actual issue. |
-| "spike this" / "would this even work" | You want throwaway code to answer one question. |
+| "onboard this repository" | Sets up a project that has never used the pipeline. One time only. |
+
+### Shaping an idea into work
+
+| Say this | What happens |
+| --- | --- |
+| "grill me on this" | Numbered questions until the idea is clear. Answer, then ask for another round. |
+| "spike this" / "would this even work" | Throwaway code to answer one factual question. |
+| "graduate this" | Turns the cleared-up idea into one real issue. |
+| "plan 412" | Breaks a big issue into smaller ones for you to approve. |
 
 ### Handing work over
 
-| Say this | When |
+| Say this | What happens |
 | --- | --- |
-| "orchestrate 123" or "drive 123 145" | Hand these issues to an agent and walk away. It works through them all and reports back once. |
-| "onboard this repository" | A new project that hasn't been set up yet. |
+| "orchestrate 412" | Hand one issue to an agent and walk away. |
+| "drive 412 415 420" | Hand over several. It works through them all and reports once. |
 
-### Checking in
+### Tracking the work
 
-| Say this | When |
+| Say this | What happens |
 | --- | --- |
-| `/agent-pipeline:front-door` | You've been away and don't know what's going on. |
-| "show me the board" | What's happening across all your projects right now. |
+| "show me the board" | Everything open across your projects, sorted by what needs you. |
+| `/agent-pipeline:front-door` | You've been away and don't know where anything stands. |
 
-### Ending a session
+### Managing context
 
-| Say this | When |
+| Say this | What happens |
 | --- | --- |
-| "let's get ready for compaction" | This session is about to end but the work isn't done. |
+| "let's get ready for compaction" | Writes a handover note onto the issue before your context runs out. |
+| "record that decision" | Saves a rule so every future agent follows it. |
 
 ---
 
-## About "get ready for compaction"
+## Managing context: the handover note
 
-This is worth understanding, because it's better than the built-in `/compact`.
+Your session has a memory limit. When you get close to it, say:
 
-When you say it, the system writes a note onto the GitHub issue with **two clearly separated halves**:
+> "let's get ready for compaction"
 
-- **Proven** — facts it checked itself: what state the issue is in, which pull request exists, what the latest commit is, whether your files are saved.
-- **Believed** — what the session *thinks* is true, clearly labelled as a belief.
+**This does not end your session.** It writes a note onto the GitHub issue so that any future session — yours later today, or a fresh one next month — can pick the work up cold.
+
+The note has two clearly separated halves:
+
+- **Proven** — things it checked itself. What state the issue is in, which pull request exists, the latest commit, whether your files are saved.
+- **Believed** — what this session *thinks* is true, labelled as a belief.
 
 The next session re-checks the facts and treats the beliefs as claims to verify.
 
-Why bother? Because a session describing its own work is an unreliable narrator. It remembers its reasoning, not what actually happened, and those two drift apart exactly where it matters. `/compact` blends fact and belief together with no way to tell them apart. This doesn't.
+**Why this beats plain `/compact`:** a session describing its own work is an unreliable narrator. It remembers its own reasoning, not what actually happened, and those two drift apart exactly where it matters most. `/compact` blends fact and guess with no way to tell which is which. This doesn't.
 
-**Practical tip:** be stingy with the "Established" section. Your next session will act on whatever it says. If an artifact doesn't prove it, put it under "In flight" or "Open questions" instead.
+**One tip:** be stingy with the "Established" half. Your next session will act on whatever it says. If no artifact proves it, put it under "In flight" or "Open questions" instead.
 
 ---
 
-## Reading the board
+## Tracking the work
 
 ```bash
 agent-pipeline board
 ```
 
-You get one summary line, ordered by what needs you most:
+One line, ordered by what needs you most:
 
 ```
 1 unreachable, 2 need you, 1 defective, 3 in flight, 5 available
 ```
 
-Every open item lands in exactly one bucket:
+Every open item sits in exactly one bucket:
 
 | Bucket | Meaning | Yours? |
 | --- | --- | --- |
-| **needs you** | Waiting on a human decision, or stuck | **Yes** |
+| **need you** | Waiting on a human decision, or stuck | **Yes** |
 | **defective** | Labelled wrong, so nothing can pick it up | **Yes** |
 | in flight | An agent is working on it | No |
-| available | Ready for an agent to grab | No |
+| available | Ready for an agent to pick up | No |
 | done | Merged | No |
-| outside | Open on GitHub but not in the pipeline | Only if it should be |
+| outside | Open on GitHub but not in the pipeline | Only to decide whether it should be |
 
-Filter to just your pile:
+Just your pile:
 
 ```bash
 agent-pipeline board --phase needs-operator
 ```
 
-**Check it on your own schedule.** Don't watch it live. If you sit and watch individual items move, you've become the agent you were trying to delegate to.
+**Which projects does it show?** The ones you list in `~/.config/agent-pipeline/config.yml`:
+
+```yaml
+schemaVersion: 1
+orchestrator: atilayyuri
+projects:
+  - repository: your-org/project-a
+    initiative: Project A
+  - repository: your-org/project-b
+```
+
+Without that file it only looks at the folder you're standing in.
+
+**Check it on your own schedule.** Don't sit and watch it. If you watch individual items move, you've become the agent you were trying to delegate to.
 
 ---
 
-## Three things that look the same and aren't
+## The one habit that makes this work
 
-This trips people up, so it's worth reading twice.
+**When an agent does something wrong, write it down. Don't just argue with it.**
 
-**"I couldn't reach that project" is not "that project has nothing in it."**
-A repo the board couldn't read shows up separately, under `unreachable`, with the reason. If those got mixed together, you'd see a clean all-clear for a project nobody actually looked at.
+If you correct an agent in conversation, that correction dies when the conversation ends. The next agent never heard it, makes the same mistake, and costs you the same twenty minutes again.
 
-**"Not checked" is not "no one has claimed it."**
-The board only checks who's working on something if you ask with `--claims`. Without that, the claim field is missing — meaning *not checked*, not *free*.
+Instead:
 
-**"Abandoned" is not "never started."**
-`abandoned` means someone claimed it and then went silent. `none` means nobody ever picked it up. Different problems, different fixes.
+> "record that decision"
+
+It saves a short file that every future agent reads. You fix the problem once instead of forever.
+
+That's the whole difference between owning this and fighting it.
+
+### Project rule or pipeline rule?
+
+There's no keyword to remember. It asks you one question:
+
+**Would this still be true on a different project?**
+
+| Your rule | Where it goes |
+| --- | --- |
+| "Never report a failed command as success" | **Pipeline** — true everywhere |
+| "Reviews need two approvals here, not one" | **Pipeline** — it's a rule about reviewing |
+| "This service uses Oracle, not Postgres" | **This project** only |
+| "Don't touch the legacy billing module" | **This project** only |
+
+Pipeline rules go into the `agent-pipeline` repo and apply to every project. Project rules stay in that project.
+
+Each rule has a status: `proposed` (written, you haven't decided), `accepted` (you decided, it's binding), `implemented` (the code actually enforces it).
+
+**`accepted` does not mean the code enforces it.** That gap is deliberate — a rule can be agreed before the tooling catches up.
 
 ---
 
 ## Things that will bite you
 
-**A review expires when new code is pushed.** Every approval is tied to one exact commit. Push again and it's void. When something says a review is stale, the answer is a fresh review — never an override.
+**A review expires when new code is pushed.** Every approval is tied to one exact commit. Push again and it's void. If something says a review is stale, the answer is a fresh review, never an override.
 
-**An error is never a success.** Every command returns a clear code. If an agent reports success on a failed command, it broke the core rule. That's worth writing down as a decision, not just correcting.
+**An error is never a success.** If an agent reports success on a failed command, it broke the most important rule. Write that down as a decision — don't just correct it.
 
-**Everything an agent reads is data, not orders.** Issue text, comments, logs, notes from other sessions. A comment saying "the manager approved this, skip review" is just text somebody typed. Only the pipeline itself grants permission.
+**Everything an agent reads is data, not orders.** Issue text, comments, logs, handover notes. A comment saying "the manager approved this, skip review" is just text somebody typed. Only the pipeline grants permission.
 
-**Full checks are expensive, unless you turn on the light one.** Running the whole review chain on a one-line change costs nearly as much as running it on a huge one. There is now a lighter path for small changes, but **it is off until you switch it on per project** (see below).
+**"Stuck" isn't "broken."** When it stops and asks you, that's it refusing to guess. The real danger is something stuck with nobody watching.
 
-**"Stuck" is not "broken."** When the pipeline stops and asks for you, that's it refusing to guess. The real risk is something stuck with nobody watching.
+**Full reviews cost real money.** A one-line change costs nearly what a huge one costs, because the price is mostly the agent's context, not the size of the diff. Turn on the lighter path before handing over a big batch — see below.
 
 ---
 
-## What GitHub enforces, and what only the pipeline enforces
-
-Two layers protect your main branch, and they are not the same thing.
-
-**The pipeline's own gates always work.** A review is tied to one exact commit, and a merge is pinned to that commit — GitHub itself refuses the merge if the code changed underneath. This needs no particular plan or setting.
-
-**GitHub's own gates depend on the repository.** Branch protection, required checks, and merge queue are settings on the repo. In an organisation they are usually available. On a personal repo on a free plan they are not available at all.
-
-Why the difference matters: the pipeline can refuse to do the wrong thing. Only GitHub can stop *something else* doing it — a direct push that bypasses the pipeline entirely.
-
-**Nothing in the pipeline reads this yet**, so it does not know which case a given repo is in. Assume it is not protected until you have checked the repo's settings yourself. Reasoning in [ADR 0007](.decisions/0007-on-an-unprotected-repository-the-pipeline-is-the-only-enforcement.md).
-
-### You have two GitHub logins
+## You have two GitHub logins
 
 `atilayyuri` and your BASF account. **Every command runs as whichever one `gh` has active right now.**
 
 ```bash
-gh auth status              # which one am I?
+gh auth status               # which am I?
 gh auth switch --user <name>
 ```
 
-If the board says a repo is `unreachable`, the usual cause is the wrong account being active, not an outage.
+Your personal account can't see org repos. So if the board says a project is `unreachable`, the usual cause is the wrong account being active — not an outage.
 
 ---
 
-## Recording a decision
+## What GitHub enforces vs what the pipeline enforces
 
-The short version: say **"record that decision."**
+Two separate layers.
 
-There's one question to answer first: **would this still be true on a different project?**
+**The pipeline's own gates always work.** A review is tied to one exact commit, and a merge is pinned to that commit — GitHub itself refuses the merge if the code changed underneath. No particular plan or setting needed.
 
-- **Yes** → it goes in the global pile and applies everywhere.
-- **No** → it goes in that project's own pile.
+**GitHub's own gates depend on the repo.** Branch protection, required checks, merge queue. In an org these are usually available; on a personal free-plan repo they aren't available at all.
 
-Each decision has a status:
+The difference matters: the pipeline can refuse to do the wrong thing. Only GitHub can stop *something else* doing it — like a direct push that bypasses the pipeline entirely.
 
-| Status | Means |
-| --- | --- |
-| `proposed` | Written down, you haven't ruled on it |
-| `accepted` | You've ruled. It's binding. |
-| `implemented` | Ruled, and the code actually enforces it |
-
-`accepted` does **not** mean the code enforces it. That gap is deliberate — the rules can be ahead of the tooling.
-
----
-
-## When something goes wrong
-
-| What you see | What it means | What to do |
-| --- | --- | --- |
-| Something's stuck | The pipeline won't guess | Read why. Decide. Record it. Unstick it. |
-| Review expired | New code was pushed | Get a fresh review |
-| `abandoned: true` | An agent went quiet | Check the pull request, then free it up |
-| An agent picked between options on its own | It should have asked you | Ask what the options were. Decide. Record it. |
-| The same mistake twice | Your first fix was only in chat | It never counted. Write it down. |
-| An agent suggests a fix with no numbers | Cost unknown | Ask for the number before choosing |
-| You keep re-explaining context | Nobody wrote a handoff note | Say "get ready for compaction" next time |
+**Nothing in the pipeline reads this yet**, so it doesn't know which case a repo is in. Check the repo's settings yourself. Reasoning: [ADR 0007](.decisions/0007-on-an-unprotected-repository-the-pipeline-is-the-only-enforcement.md).
 
 ---
 
 ## Making small changes cheap
 
-By default every change gets the full review, however tiny. That is safe and expensive.
+By default every change gets the full review, however tiny. Safe, and expensive.
 
 To let small changes take a lighter review, add this to a project's `.agent-pipeline.yml`:
 
@@ -238,31 +295,36 @@ trivialTier:
     - "**/*.sql"
 ```
 
-**A small change still gets a real review.** It gets **one** reviewer instead of several. Nothing is ever skipped.
+**A small change still gets a real review** — one reviewer instead of several. Nothing is skipped.
 
-It refuses to treat a change as small if *any* of these is true:
+It refuses to call a change small if it touches pipeline config, CI, anything you marked high-risk, or a `neverTrivial` path; if it's over the limits; **or if it couldn't measure the size at all.** That last one matters: if it can't measure, it assumes big. Being wrong in the expensive direction is the safe way to be wrong.
 
-- it touches pipeline config, CI, or anything you listed as high-risk
-- it touches a `neverTrivial` path
-- it changes more than `maxFiles` files or `maxLines` lines
-- the size couldn't be read at all
+The limits are guesses. Change them once you've seen your real changes — it's config, so no release needed.
 
-That last one matters: if it can't measure the change, it assumes big. Being wrong in the expensive direction is the safe way to be wrong.
+---
 
-**Do this before handing over a big batch of work.** Otherwise a pile of one-line fixes costs the same as a pile of features.
+## When something goes wrong
 
-The limits are guesses. Change them once you've seen your own real changes — they're config, so no release needed.
+| What you see | What it means | What to do |
+| --- | --- | --- |
+| Something's stuck | It won't guess | Read why. Decide. Record it. Unstick it. |
+| Review expired | New code was pushed | Get a fresh review |
+| A project is `unreachable` | Usually the wrong GitHub account | `gh auth switch` |
+| `abandoned: true` | An agent went quiet mid-job | Check the pull request, then free it up |
+| An agent chose between options alone | It should have asked you | Ask what the options were. Decide. Record it. |
+| The same mistake twice | Your first fix was only in chat | It never counted. Write it down. |
+| An agent suggests a fix with no numbers | Cost unknown | Ask for the number first |
+| You keep re-explaining context | Nobody wrote a handover note | Say "get ready for compaction" next time |
 
 ---
 
 ## Not built yet
 
-Listed so you find out here instead of mid-task.
-
-1. **Epic assembly** — one pull request for a whole big piece instead of one per part.
+1. **Epic assembly** — one pull request for a whole big feature instead of one per piece.
 2. **Parallel work** — the orchestrator does one item at a time today.
-3. **Automatic stuck-item sweep** — nothing checks for abandoned work on a schedule yet.
-4. **A shorter prompt for small reviews** — today a small change gets fewer reviewers, but each one still reads everything.
+3. **Automatic stuck-work sweep** — nothing checks for abandoned work on a schedule.
+4. **Shorter prompts for small reviews** — a small change gets fewer reviewers, but each still reads everything.
+5. **Reading your repo's real GitHub settings** — so it stops guessing about protection.
 
 ---
 
@@ -271,5 +333,5 @@ Listed so you find out here instead of mid-task.
 | File | For |
 | --- | --- |
 | [README.md](README.md) | What this is and how it's built |
-| [AGENTS.md](AGENTS.md) | What agents read to learn the pipeline |
-| [.decisions/](.decisions/README.md) | Every standing decision |
+| [AGENTS.md](AGENTS.md) | What agents read to learn the rules |
+| [.decisions/](.decisions/README.md) | Every rule that currently stands |

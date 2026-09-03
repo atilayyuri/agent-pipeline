@@ -33,7 +33,9 @@ For each lane, one read decides everything:
 agent-pipeline operate next-state <number>
 ```
 
-Dispatch the role its `data.next` names, and nothing else. You hold no routing table of your own: a state you do not recognise is reported, never guessed at.
+Dispatch the role `data.next` names, and nothing else. When `data.next` is `null`, `data.stop` says why this lane is waiting on nobody you can dispatch: relay that reason and move to the next lane.
+
+**You hold no routing table of your own.** The state-to-actor map is in the CLI, so a state you have never seen still answers. Never infer an actor from a state name.
 
 Dispatch through the `agent-pipeline:` shell for that role, handing it only the lane number and what its own brief requires. Never the transcript of another lane.
 

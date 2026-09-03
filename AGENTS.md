@@ -173,7 +173,7 @@ When reading one: re-derive the proven half rather than trusting it. `stalePolic
 | Verb | Answers |
 | --- | --- |
 | `board` | What is happening across every project |
-| `operate next-state <n>` | What happens next for this item |
+| `operate next-state <n>` | Which actor this item is waiting on (`next`), or why nobody (`stop`) |
 | `status <n>` | Where one item stands |
 | `claim status/acquire/renew/release` | Who owns this lane |
 | `decide list/show` | What rules stand |

@@ -20,7 +20,7 @@ You are not in the middle of that. You show up at the start and at the end.
 | --- | --- |
 | **Turn a vague idea into a real issue** | It asks you hard questions until the idea is clear, then writes the issue itself. |
 | **Build, review and merge without you** | Separate agents write code, review it, and merge it. No human reads every change. |
-| **One board across all your projects** | `agent-pipeline board` shows everything open, everywhere, sorted by what needs you. |
+| **One board across all your projects** | Ask "where do things stand" and get everything open, everywhere, sorted by what needs you. |
 | **Hand over a batch and walk away** | Give it a list of issues. It works through all of them and reports back once. |
 | **Remember your decisions forever** | Tell it a rule once. Every future agent reads it. |
 | **Survive running out of context** | It writes a proper handover note onto the issue, splitting facts from guesses. |
@@ -119,6 +119,10 @@ Approve it **before** the automated check runs. Approving afterwards means redoi
 
 ## What to say
 
+The reference card. Most of this page you read once; this table you come back to.
+
+You never need to type a pipeline command yourself — saying it is the interface.
+
 ### Setting up a project
 
 | Say this | What happens |
@@ -180,11 +184,11 @@ The next session re-checks the facts and treats the beliefs as claims to verify.
 
 ## Tracking the work
 
-```bash
-agent-pipeline board
-```
+Just say it:
 
-One line, ordered by what needs you most:
+> "where do things stand"
+
+You get one line back, ordered by what needs you most:
 
 ```
 1 unreachable, 2 need you, 1 defective, 3 in flight, 5 available
@@ -201,11 +205,7 @@ Every open item sits in exactly one bucket:
 | done | Merged | No |
 | outside | Open on GitHub but not in the pipeline | Only to decide whether it should be |
 
-Just your pile:
-
-```bash
-agent-pipeline board --phase needs-operator
-```
+Want only your pile? Say **"what needs me"**.
 
 **Which projects does it show?** The ones you list in `~/.config/agent-pipeline/config.yml`:
 
@@ -221,6 +221,8 @@ projects:
 Without that file it only looks at the folder you're standing in.
 
 **Check it on your own schedule.** Don't sit and watch it. If you watch individual items move, you've become the agent you were trying to delegate to.
+
+If nothing is registered and you're not inside a project folder, it has nowhere to look and will say so. That's the one case where it can't answer.
 
 ---
 

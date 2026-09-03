@@ -91,6 +91,17 @@ The trivial tier reduces how many reviews run. It does not yet reduce what each 
 
 ---
 
+## What the operator reads
+
+Two files, and neither is the decision corpus.
+
+- **[OPERATOR.md](OPERATOR.md)** — the manual. Everything needed to run this.
+- **This file** — what is coming and in what order.
+
+`.decisions/` is the operator's *write* surface. A record there is opened when they disagree with something or something surprises them, never as required reading. If OPERATOR.md needed the corpus to be legible, the corpus would be doing OPERATOR.md's job.
+
+---
+
 ## What the operator does, once
 
 Not code, so not on the numbered list. Two setup steps, both one-time:

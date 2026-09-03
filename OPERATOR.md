@@ -259,6 +259,12 @@ Each rule has a status: `proposed` (written, you haven't decided), `accepted` (y
 
 **`accepted` does not mean the code enforces it.** That gap is deliberate — a rule can be agreed before the tooling catches up.
 
+### You write these; you don't have to read them
+
+`.decisions/` is your output surface, not reading homework. Anything in there that affects how you work is already on this page in plainer words.
+
+Open an old one only when you disagree with something, or when the pipeline does something that surprises you. That's when the reasoning is worth having.
+
 ---
 
 ## Things that will bite you

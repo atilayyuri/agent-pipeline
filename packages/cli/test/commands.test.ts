@@ -10,6 +10,7 @@ import {
   evidenceDigest,
 } from "../src/artifacts.js";
 import {
+  deviationsFrom,
   executeCommand,
   parseEvidence,
   requiredCommands,
@@ -1117,5 +1118,41 @@ describe("release-blocking command integrity", () => {
     // dominant reduction on this diff, since it only ever touches one namespace
     // either way.
     expect(trivialBytes).toBeLessThan(fullBytes);
+  });
+});
+
+describe("deviations survive a reduced review", () => {
+  it("extracts the section a builder wrote, without its trailing markers", () => {
+    const body = [
+      "Implements the export endpoint.",
+      "",
+      "## Deviations",
+      "",
+      "Used a stream rather than a buffer; the issue assumed a buffer.",
+      "",
+      "Closes #412",
+      "",
+      "<!-- agent-pipeline:build-record:v1",
+      '{"kind":"build-record"}',
+      "-->",
+    ].join("\n");
+    expect(deviationsFrom(body)).toBe(
+      "Used a stream rather than a buffer; the issue assumed a buffer.",
+    );
+  });
+
+  it("stops at the next heading rather than swallowing it", () => {
+    const body = "## Deviations\n\nNone.\n\n## Notes\n\nunrelated\n";
+    expect(deviationsFrom(body)).toBe("None.");
+  });
+
+  it("answers undefined when there is no section and when it is empty", () => {
+    expect(deviationsFrom("just a body\n")).toBeUndefined();
+    expect(deviationsFrom("## Deviations\n\n\nCloses #1\n")).toBeUndefined();
+  });
+
+  it("keeps a multi-line disclosure whole", () => {
+    const body = "## Deviations\n\n- one\n- two\n\nCloses #9\n";
+    expect(deviationsFrom(body)).toBe("- one\n- two");
   });
 });

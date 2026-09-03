@@ -96,3 +96,25 @@ validator enforces.
 The measured numbers are fixture numbers, not a production average. Nobody has yet measured this
 against a real corpus of this repository's own trivial-tier PRs, so the true savings at scale remain
 unverified until that data exists.
+
+## Amendment, 2026-09-03 — the body's `## Deviations` section is never dropped
+
+The first implementation dropped the whole pull request body on the trivial tier, keeping only the
+title. That reads as trimming narrative, and for most of the body it is. But `build open-pr`
+appends the builder's `--deviations` argument into that body as a `## Deviations` section, so
+dropping the body dropped the builder's own disclosure that it departed from the issue contract.
+
+That is the one thing a reviewer must read regardless of diff size. Hiding it would have made a
+trivial review a **weaker** gate rather than a cheaper one, which is the exact failure this
+decision's fourth criterion exists to forbid.
+
+`deviationsFrom` now extracts that section and the trivial payload carries it beside the title. The
+narrative before it is still dropped, so most of the saving stands; a disclosure is never traded for
+bytes.
+
+**CI did not catch this, and could not have.** Every mechanical check passed: format, lint, types,
+the full suite, the build, three validators. Nothing tested that a reviewer can still see a
+disclosure, because the reduction was new and its risk was semantic rather than structural. The
+lesson is not that CI is weak — it is that a green pipeline proves the code does what the tests say,
+never that the tests ask the right question. A change that removes information from a gate needs a
+test that the gate can still see what it must.

@@ -4,6 +4,7 @@ import path from "node:path";
 import YAML from "yaml";
 import { z } from "zod";
 import { OutcomeError } from "./outcome.js";
+import { CLI_VERSION } from "./version.js";
 
 const commandSchema = z
   .object({
@@ -82,7 +83,7 @@ export const PipelineConfigSchema = z
       }),
     pullRequestPolicy: z
       .object({
-        requireIndependentReview: z.boolean().default(true),
+        requireIndependentReview: z.literal(true).default(true),
         requireResolvedConversations: z.boolean().default(true),
       })
       .strict()
@@ -137,12 +138,19 @@ export const PipelineConfigSchema = z
       .object({
         evidenceChecks: z.array(z.string().min(1)).default([]),
         healthChecks: z.array(z.string().min(1)).default([]),
+        environment: z.string().min(1).default("production"),
+        trustedActors: z.array(z.string().min(1)).default([]),
       })
       .strict()
-      .default({ evidenceChecks: [], healthChecks: [] }),
+      .default({
+        evidenceChecks: [],
+        healthChecks: [],
+        environment: "production",
+        trustedActors: [],
+      }),
     release: z
       .object({
-        requireHumanAuthorization: z.boolean().default(true),
+        requireHumanAuthorization: z.literal(true).default(true),
         authorizationLabel: z.string().min(1).default("release:authorized"),
       })
       .strict()
@@ -192,6 +200,22 @@ export const PipelineConfigSchema = z
         code: "custom",
         path: ["roles"],
         message: "An actor may hold only one autonomous role",
+      });
+    }
+    if (
+      config.github.humanApprovers.some((actor) => actorRoles.includes(actor))
+    ) {
+      refinement.addIssue({
+        code: "custom",
+        path: ["github", "humanApprovers"],
+        message: "Human approvers must be distinct from autonomous role actors",
+      });
+    }
+    if (!config.reviews.namespaces.some((namespace) => namespace.required)) {
+      refinement.addIssue({
+        code: "custom",
+        path: ["reviews", "namespaces"],
+        message: "At least one independent review namespace must be required",
       });
     }
   });
@@ -298,7 +322,7 @@ export function createDefaultConfig(
 ): PipelineConfig {
   return PipelineConfigSchema.parse({
     schemaVersion: 1,
-    pipelineVersion: "0.1.0",
+    pipelineVersion: CLI_VERSION,
     project: {
       name: projectName,
       defaultBranch: "main",
@@ -344,7 +368,12 @@ export function createDefaultConfig(
     highRiskPaths: [],
     merge: { strategy: "squash", requireQueue: false },
     ciHealing: { flakyChecks: [], optionalGatingChecks: [], maxReruns: 1 },
-    deployment: { evidenceChecks: [], healthChecks: [] },
+    deployment: {
+      evidenceChecks: [],
+      healthChecks: [],
+      environment: "production",
+      trustedActors: [],
+    },
     release: {
       requireHumanAuthorization: true,
       authorizationLabel: "release:authorized",

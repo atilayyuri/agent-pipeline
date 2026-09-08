@@ -1,6 +1,6 @@
 {
   "name": "@ai-native-pipeline/cli",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Deterministic workflow engine for the AI-native development pipeline",
   "license": "UNLICENSED",
   "type": "module",
@@ -26,9 +26,9 @@
     "build": "tsc -p tsconfig.build.json",
     "lint": "eslint src test scripts",
     "schema:generate": "node scripts/generate-schema.mjs",
-    "prepack": "npm run clean && npm run build && npm run schema:generate",
+    "prepack": "npm run clean && npm run build && npm run schema:generate && node scripts/bundle-assets.mjs",
     "smoke:package": "node scripts/smoke-package.mjs",
-    "test": "vitest run",
+    "test": "vitest run --maxWorkers=2 --testTimeout=15000",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {

@@ -6,11 +6,13 @@ import {
   PipelineConfigSchema,
 } from "../src/config.js";
 import { OutcomeError } from "../src/outcome.js";
+import { CLI_VERSION } from "../src/version.js";
 import { testConfig } from "./helpers.js";
 
 describe("configuration", () => {
   it("accepts a complete strict adapter", () => {
     expect(PipelineConfigSchema.parse(testConfig()).schemaVersion).toBe(1);
+    expect(testConfig().pipelineVersion).toBe(CLI_VERSION);
   });
 
   it("rejects unknown keys and duplicate YAML keys", () => {

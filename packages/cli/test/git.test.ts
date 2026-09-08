@@ -1,0 +1,57 @@
+import { describe, expect, it } from "vitest";
+import { GitAdapter } from "../src/git.js";
+import { FakeProcessRunner } from "../src/process.js";
+import { result } from "./helpers.js";
+
+describe("Git authentication purpose", () => {
+  it("fetches only an exact trusted base with an explicit transport marker", async () => {
+    const sha = "c".repeat(40);
+    const runner = new FakeProcessRunner([result(), result(sha)]);
+    await new GitAdapter(runner, ".").fetchCommit("owner/repo", sha);
+    expect(runner.requests[0]).toMatchObject({
+      command: "git",
+      githubAuth: true,
+      args: [
+        "fetch",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "https://github.com/owner/repo.git",
+        sha,
+      ],
+    });
+    expect(runner.requests[1]?.githubAuth).toBeUndefined();
+  });
+
+  it("marks HTTPS push and its remote read-back as authenticated transport", async () => {
+    const sha = "a".repeat(40);
+    const runner = new FakeProcessRunner([
+      result(),
+      result(`${sha}\trefs/heads/feature\n`),
+    ]);
+    await new GitAdapter(runner, ".").pushBranch("owner/repo", "feature", sha);
+    expect(runner.requests).toHaveLength(2);
+    for (const request of runner.requests) {
+      expect(request.githubAuth).toBe(true);
+      expect(request.args).toContain("https://github.com/owner/repo.git");
+    }
+  });
+
+  it("never marks local staging, committing or cleanliness checks for GitHub authentication", async () => {
+    const sha = "b".repeat(40);
+    const runner = new FakeProcessRunner([
+      result(),
+      result(),
+      result(),
+      result(sha),
+    ]);
+    await new GitAdapter(runner, ".").commitPaths(
+      ["src/file.ts"],
+      "Implement issue",
+      { login: "builder", id: 12345 },
+    );
+    expect(runner.requests).toHaveLength(4);
+    expect(
+      runner.requests.every((request) => request.githubAuth !== true),
+    ).toBe(true);
+  });
+});

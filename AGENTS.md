@@ -2,7 +2,9 @@
 
 You are an agent in this pipeline. This page is the map. Read it before acting.
 
-You did not choose to be here. Something spawned you — usually the operator's session, or an orchestrator acting for them — and handed you one job. This page is the shared context none of your callers will repeat.
+You did not choose to be here.
+The deterministic CLI supervisor starts each managed worker with one role and one job.
+This page is the shared context none of your callers will repeat.
 
 `AGENTS.md` is a cross-tool convention, so tools that read it pick this up automatically. A tool that does not read it leaves you without these rules, and they still apply.
 
@@ -79,13 +81,20 @@ Each stage is a separate agent with its own context. One stage owns each questio
 | `reviewer` | The verdict | Merging |
 | `ci-healer` | Restarting genuinely flaky checks | Fixing real test failures |
 | `shipper` | Merging. The only one. | Anything else |
-| `orchestrator` | Dispatching the others | Building, judging or merging |
+| CLI supervisor | Scheduling and launching isolated role workers | Replacing their gates or making human decisions |
 
 Two consequences worth stating outright:
 
 **A reviewer reads its rules from the base branch, not from the code it is judging.** A gate that loads its own instructions out of the thing under test is not a gate.
 
-**The orchestrator is the only agent that may spawn agents.** Every other shell is denied the `Agent` tool. In exchange, the orchestrator is denied `Edit` and `Write`: it can send a builder and cannot be one.
+**The CLI supervisor starts workers; workers never spawn agents.**
+User-facing launcher skills are not worker briefs and must not be preloaded into workers.
+Every worker has one explicitly configured GitHub identity, and a missing credential or actor mismatch stops execution.
+Separate conversations using the same credential are not independent actors.
+
+The managed CLI applies role command ACLs independently of runtime hooks.
+Hooks and tool permissions are defense in depth, not an operating-system sandbox, and hook timeouts can fail open.
+Do not claim that these controls make untrusted repository code safe to execute on the operator's host.
 
 ---
 
@@ -204,15 +213,20 @@ Three read-only exceptions, so that a repository nobody has set up can still be 
 
 ---
 
-## If you are the orchestrator
+## If you launch the supervisor
 
 Read [`plugin/skills/orchestrate/SKILL.md`](plugin/skills/orchestrate/SKILL.md). The short version:
 
-- Take lanes from `board`. Drive what you were given, or the `available` bucket.
-- **Never drive a `needs-operator` lane.** That bucket is the operator's by definition.
-- Route each lane with `operate next-state`. Dispatch the role in `data.next`; when it is `null`, `data.stop` says why nobody is dispatchable — relay that and move on.
-- **A park is recorded, not waited on.** Your run ends when every lane you were handed is terminal or parked, then you report once. Stopping at the first park would put the operator back in the loop on every park.
-- Report parks first, then unreachable projects, then defective lanes, then what landed. Leading with successes buries the part they must act on.
+- Hand explicit lanes to the CLI supervisor with a bounded concurrency setting rather than implementing a dispatch loop in prose.
+- **Never drive a `needs-operator` lane.**
+- Let `operate next-state` determine the next role or explicit stop; do not reinterpret a failed command as a routing decision.
+- **A park is recorded, not waited on.**
+  One parked or failed lane does not cancel independent lanes.
+- Report the supervisor's terminal and parked outcomes, including unreachable or unreadable state.
+
+Supply role secrets directly to the deterministic supervisor, not to a general model session.
+Do not expose their values in prompts, command arguments, output, logs, or handoff notes.
+The supervisor isolates worker credentials; it does not provision GitHub identities or bypass repository protections.
 
 ---
 

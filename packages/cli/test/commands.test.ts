@@ -22,6 +22,7 @@ import {
   type PipelineConfig,
 } from "../src/config.js";
 import type { ProcessRequest } from "../src/process.js";
+import { reviewRubric } from "../src/review-rubric.js";
 import {
   cleanup,
   result,
@@ -148,6 +149,7 @@ function shipRunner(
     },
   ],
   prBody?: string,
+  issue: { label?: string; state?: string } = {},
 ) {
   const verification = evidence(config);
   const historicalClaim = ClaimRecordSchema.parse({
@@ -214,11 +216,30 @@ function shipRunner(
   ];
   const mutableComments = comments[0]!;
   let prReads = 0;
+  let issueLabels = [issue.label ?? "status:ready-to-ship"];
+  let workflowAttempt = 1;
   const runner = new RoutingRunner((request) => {
     const policy = policyRoute(request, config);
     if (policy !== undefined) return policy;
     const args = request.args ?? [];
     const joined = args.join(" ");
+    if (joined === "api repos/owner/repo/issues/9") {
+      return result(
+        JSON.stringify({
+          number: 9,
+          title: "Original issue",
+          body: "## Acceptance criteria\n\n- All tests pass.\n",
+          state: issue.state ?? "open",
+          user: { login: "operator" },
+          labels: issueLabels,
+        }),
+      );
+    }
+    if (args.includes("PUT") && joined.includes("/issues/9/labels")) {
+      issueLabels = (JSON.parse(request.input ?? "{}") as { labels: string[] })
+        .labels;
+      return result(JSON.stringify(issueLabels));
+    }
     if (joined === "api repos/owner/repo/pulls/7") {
       prReads += 1;
       return result(
@@ -291,12 +312,14 @@ function shipRunner(
     }
     if (
       joined ===
-      `api repos/owner/repo/commits/${headSha}/check-runs?per_page=100`
+      `api --paginate --slurp repos/owner/repo/commits/${headSha}/check-runs?per_page=100`
     ) {
       return result(
-        JSON.stringify({
-          check_runs: checkRuns,
-        }),
+        JSON.stringify([
+          {
+            check_runs: checkRuns,
+          },
+        ]),
       );
     }
     if (
@@ -371,24 +394,76 @@ function shipRunner(
         ),
       );
     }
-    if (args[0] === "run" && args[1] === "rerun") return result("");
+    if (args[0] === "run" && args[1] === "rerun") {
+      workflowAttempt += 1;
+      return result("");
+    }
     if (args[0] === "run" && args[1] === "view") {
       return result(
         JSON.stringify({
           databaseId: 55,
           headSha,
-          status: "queued",
-          conclusion: null,
+          status: workflowAttempt > 1 ? "queued" : "completed",
+          conclusion: workflowAttempt > 1 ? null : "failure",
+          attempt: workflowAttempt,
         }),
       );
     }
     if (args[0] === "pr" && args[1] === "merge") return result("");
     throw new Error(`Unexpected request: ${request.command} ${joined}`);
   });
-  return { runner, verification };
+  return {
+    runner,
+    verification,
+    comments: mutableComments,
+    setWorkflowAttempt: (attempt: number) => {
+      workflowAttempt = attempt;
+    },
+  };
 }
 
 describe("trusted evidence policy", () => {
+  it.each([
+    { label: "status:ready-for-human" },
+    { label: "status:parked" },
+    { state: "closed" },
+  ])(
+    "blocks PR routing and merging for an inactive linked issue: %j",
+    async (issue) => {
+      const cwd = await workspace("paused-pr");
+      directories.push(cwd);
+      const { runner } = shipRunner(
+        policyConfig(),
+        "shipper",
+        [],
+        undefined,
+        undefined,
+        issue,
+      );
+      const route = await executeCommand(
+        ["operate", "next-state", "--pr", "7"],
+        { cwd, runner },
+      );
+      expect(route).toMatchObject({
+        ok: true,
+        data: {
+          next: null,
+          stop:
+            issue.state === "closed" ? "issue is closed" : "waiting on a human",
+        },
+      });
+      await expect(
+        executeCommand(["ship", "enqueue", "--pr", "7"], { cwd, runner }),
+      ).rejects.toMatchObject({ outcome: { code: "BLOCKED" } });
+      expect(
+        runner.requests.some(
+          (request) =>
+            request.args?.[0] === "pr" && request.args[1] === "merge",
+        ),
+      ).toBe(false);
+    },
+  );
+
   it("requires exact required command names, argv, policy digest, and no extras", () => {
     const config = policyConfig();
     const policy = {
@@ -466,6 +541,7 @@ describe("release-blocking command integrity", () => {
     const root = await workspace("front-door");
     directories.push(root);
     const config = policyConfig();
+    const { runner: prRunner } = shipRunner(config);
     const runner = new RoutingRunner((request) => {
       const policy = policyRoute(request, config);
       if (policy !== undefined) return policy;
@@ -498,7 +574,23 @@ describe("release-blocking command integrity", () => {
           ]),
         );
       }
-      throw new Error(`Unexpected request: ${request.command} ${joined}`);
+      if (joined === "api repos/owner/repo/issues/3") {
+        return result(
+          JSON.stringify({
+            number: 3,
+            title: "Issue",
+            body: "",
+            state: "open",
+            user: { login: "operator" },
+            labels: ["status:ready-for-agent"],
+          }),
+        );
+      }
+      if (joined.includes("/pulls?")) return result("[[]]");
+      if (joined === "api repos/owner/repo/issues/7") {
+        return result(JSON.stringify({ ...prJson(""), pull_request: {} }));
+      }
+      return prRunner.run(request);
     });
 
     const status = await executeCommand(["status"], { cwd: root, runner });
@@ -514,8 +606,12 @@ describe("release-blocking command integrity", () => {
     expect(operate).toMatchObject({
       data: {
         lanes: [
-          { kind: "issue", number: 3 },
-          { kind: "pull-request", number: 7, next: "review" },
+          { target: { kind: "issue", number: 3 }, next: "builder", stop: null },
+          {
+            target: { kind: "pull-request", number: 7 },
+            next: null,
+            stop: "merge is queued",
+          },
         ],
       },
     });
@@ -543,6 +639,7 @@ describe("release-blocking command integrity", () => {
       }),
     );
     let currentActor = "planner";
+    let labels = ["status:ready-for-human"];
     const comments: Array<{
       id: number;
       body: string;
@@ -565,9 +662,14 @@ describe("release-blocking command integrity", () => {
             body: "",
             state: "open",
             user: { login: "human" },
-            labels: [{ name: "status:ready-for-human" }],
+            labels,
           }),
         );
+      }
+      if (args.includes("PUT") && joined.includes("/issues/12/labels")) {
+        labels = (JSON.parse(request.input ?? "{}") as { labels: string[] })
+          .labels;
+        return result(JSON.stringify(labels));
       }
       if (
         joined ===
@@ -602,7 +704,27 @@ describe("release-blocking command integrity", () => {
       throw new Error(`Unexpected request: ${request.command} ${joined}`);
     });
     const proposed = await executeCommand(
-      ["plan-epic", "12", "--file", "plan.json"],
+      [
+        "plan-epic",
+        "propose",
+        "--issue",
+        "12",
+        "--plan-json",
+        JSON.stringify({
+          version: 1,
+          epic: 12,
+          tasks: [
+            {
+              id: "implementation",
+              title: "Implement",
+              owner: "builder",
+              dependsOn: [],
+              acceptanceCriteria: ["passes"],
+              commands: ["test"],
+            },
+          ],
+        }),
+      ],
       {
         cwd: root,
         runner,
@@ -612,6 +734,22 @@ describe("release-blocking command integrity", () => {
     const proposedData = proposed.data as {
       artifact: { planDigest: string };
     };
+    const legacyFile = await executeCommand(
+      [
+        "plan-epic",
+        "propose",
+        "--issue",
+        "12",
+        "--file",
+        "plan.json",
+        "--dry-run",
+      ],
+      { cwd: root, runner },
+    );
+    expect(legacyFile).toMatchObject({
+      ok: true,
+      data: { artifact: { planDigest: proposedData.artifact.planDigest } },
+    });
     currentActor = "human";
     await executeCommand(
       [
@@ -629,11 +767,14 @@ describe("release-blocking command integrity", () => {
       },
     );
     currentActor = "plan-checker";
-    const checked = await executeCommand(["check-epic-plan", "12"], {
-      cwd: root,
-      runner,
-      clock: { now: () => new Date("2026-08-19T10:02:00.000Z") },
-    });
+    const checked = await executeCommand(
+      ["plan-epic", "check", "--issue", "12"],
+      {
+        cwd: root,
+        runner,
+        clock: { now: () => new Date("2026-08-19T10:02:00.000Z") },
+      },
+    );
     expect(checked).toMatchObject({
       data: {
         artifact: {
@@ -644,6 +785,27 @@ describe("release-blocking command integrity", () => {
       },
     });
     expect(comments).toHaveLength(3);
+  });
+
+  it("rejects ambiguous or invalid inline plans before any GitHub or Git operation", async () => {
+    const runner = new RoutingRunner(() => {
+      throw new Error("No process should run");
+    });
+    for (const options of [
+      [],
+      ["--file", "plan.json", "--plan-json", "{}"],
+      ["--plan-json", "not json"],
+      ["--plan-json", JSON.stringify({ version: 1, epic: 12, tasks: [] })],
+      ["--plan-json", " ".repeat(49 * 1024)],
+    ]) {
+      await expect(
+        executeCommand(["plan-epic", "propose", "--issue", "12", ...options], {
+          cwd: process.cwd(),
+          runner,
+        }),
+      ).rejects.toBeInstanceOf(Error);
+    }
+    expect(runner.requests).toHaveLength(0);
   });
 
   it("cleans up a losing lane-token race using injected clock time", async () => {
@@ -842,7 +1004,7 @@ describe("release-blocking command integrity", () => {
       runner.requests.filter(
         (request) => request.args?.join(" ") === "api repos/owner/repo/pulls/7",
       ),
-    ).toHaveLength(2);
+    ).toHaveLength(3);
   });
 
   it("classifies only configured gating checks for CI healing", async () => {
@@ -899,6 +1061,7 @@ describe("release-blocking command integrity", () => {
         maxReruns: 1,
       },
     });
+
     const { runner } = shipRunner(
       config,
       "ci-healer",
@@ -942,60 +1105,96 @@ describe("release-blocking command integrity", () => {
     ).toBe(false);
   });
 
-  it("records deployment health and human release authorization as GitHub state", async () => {
+  it("recovers an interrupted CI completion record without spending another execution attempt", async () => {
+    const root = await workspace("ci-resume");
+    directories.push(root);
+    const config = policyConfig({
+      ciHealing: {
+        flakyChecks: ["test"],
+        optionalGatingChecks: [],
+        maxReruns: 1,
+      },
+    });
+    const fixture = shipRunner(
+      config,
+      "ci-healer",
+      [],
+      [
+        {
+          id: 1,
+          name: "test",
+          status: "completed",
+          conclusion: "failure",
+          details_url: "https://github.com/owner/repo/actions/runs/55/job/1",
+        },
+      ],
+    );
+    const args = ["heal-ci", "rerun", "--pr", "7", "--run-id", "55"];
+    await executeCommand(args, { cwd: root, runner: fixture.runner });
+    const completed = fixture.comments.findIndex((comment) =>
+      comment.body.includes('"action":"completed"'),
+    );
+    expect(completed).toBeGreaterThan(-1);
+    fixture.comments.splice(completed, 1);
+    fixture.setWorkflowAttempt(1);
+    await expect(
+      executeCommand(args, { cwd: root, runner: fixture.runner }),
+    ).rejects.toMatchObject({ outcome: { code: "UNKNOWN" } });
+    fixture.setWorkflowAttempt(2);
+    const recovered = await executeCommand(args, {
+      cwd: root,
+      runner: fixture.runner,
+    });
+    expect(recovered).toMatchObject({
+      ok: true,
+      data: {
+        marker: { action: "completed", attempt: 1 },
+        run: { attempt: 2 },
+      },
+    });
+    expect(
+      fixture.runner.requests.filter(
+        (request) => request.args?.[0] === "run" && request.args[1] === "rerun",
+      ),
+    ).toHaveLength(1);
+    await expect(
+      executeCommand(args, { cwd: root, runner: fixture.runner }),
+    ).rejects.toMatchObject({ outcome: { code: "BLOCKED" } });
+  });
+
+  it("rejects deployment and release authorization before merge", async () => {
     const root = await workspace("deploy-release");
     directories.push(root);
     const config = policyConfig({
       deployment: {
         evidenceChecks: [],
         healthChecks: ["smoke"],
+        environment: "production",
+        trustedActors: ["deployment-app"],
       },
     });
     const deploy = shipRunner(config, "deployer");
-    const deployment = await executeCommand(
-      [
-        "deploy",
-        "record",
-        "--pr",
-        "7",
-        "--environment",
-        "staging",
-        "--status",
-        "healthy",
-        "--evidence",
-        "smoke",
-      ],
-      { cwd: root, runner: deploy.runner },
-    );
-    expect(deployment).toMatchObject({
-      data: { artifact: { environment: "staging", status: "healthy" } },
-    });
-    expect(
-      deploy.runner.requests.some((request) =>
-        request.input?.includes("agent-pipeline:deployment"),
-      ),
-    ).toBe(true);
+    await expect(
+      executeCommand(["deploy", "record", "--pr", "7"], {
+        cwd: root,
+        runner: deploy.runner,
+      }),
+    ).rejects.toMatchObject({ outcome: { code: "BLOCKED" } });
 
     const release = shipRunner(config, "human");
-    const authorization = await executeCommand(
-      ["release", "authorize", "--pr", "7"],
-      { cwd: root, runner: release.runner },
-    );
-    expect(authorization).toMatchObject({
-      data: { artifact: { actor: "human", decision: "authorize" } },
-    });
-    expect(
-      release.runner.requests.some((request) =>
-        request.input?.includes("agent-pipeline:release-authorization"),
-      ),
-    ).toBe(true);
+    await expect(
+      executeCommand(["release", "authorize", "--pr", "7"], {
+        cwd: root,
+        runner: release.runner,
+      }),
+    ).rejects.toMatchObject({ outcome: { code: "BLOCKED" } });
   });
 
   const narrativeBody =
     "This changes the retry backoff calculation so a transient GitHub error " +
     "does not exhaust the healer's rerun budget on the first attempt. It also " +
     "documents the new behavior in the operator guide and adds a regression " +
-    "test for the boundary at the configured maximum.";
+    "test for the boundary at the configured maximum.\n\n## Deviations\n\nNone.\n";
 
   it("trims the review scope payload to the required namespace on the trivial tier", async () => {
     const root = await workspace("review-scope-trivial");
@@ -1024,6 +1223,7 @@ describe("release-blocking command integrity", () => {
       ok: true,
       data: {
         tier: "trivial",
+        rubric: await reviewRubric("trivial"),
         namespaces: ["source"],
         requiredNamespaces: ["source"],
         headSha,
@@ -1031,7 +1231,15 @@ describe("release-blocking command integrity", () => {
         policySha: baseSha,
         configDigest: configDigest(config),
         evidenceDigest: verification.digest,
-        untrusted: { title: "PR" },
+        untrusted: {
+          title: "PR",
+          issue: {
+            number: 9,
+            title: "Original issue",
+            body: "## Acceptance criteria\n\n- All tests pass.\n",
+          },
+          deviations: "None.",
+        },
       },
     });
     const data = outcome.data as {
@@ -1063,9 +1271,19 @@ describe("release-blocking command integrity", () => {
       ok: true,
       data: {
         tier: "full",
+        rubric: await reviewRubric("full"),
         namespaces: ["source"],
         requiredNamespaces: ["source"],
-        untrusted: { title: "PR", body: narrativeBody },
+        untrusted: {
+          title: "PR",
+          body: narrativeBody,
+          issue: {
+            number: 9,
+            title: "Original issue",
+            body: "## Acceptance criteria\n\n- All tests pass.\n",
+          },
+          deviations: "None.",
+        },
       },
     });
   });
@@ -1114,9 +1332,6 @@ describe("release-blocking command integrity", () => {
       JSON.stringify(fullOutcome.data),
       "utf8",
     );
-    // Real, measured bytes, not an assumed number: dropping the PR body is the
-    // dominant reduction on this diff, since it only ever touches one namespace
-    // either way.
     expect(trivialBytes).toBeLessThan(fullBytes);
   });
 });

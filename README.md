@@ -18,7 +18,9 @@ The project is inspired by the MIT-licensed [kamp.us fabrika](https://github.com
 ## What it provides
 
 - A deterministic TypeScript CLI with typed JSON outcomes and fail-closed errors.
-- A Claude Code plugin with 16 skills and 8 role-restricted agents: 11 that run the delivery chain, 4 the operator runs, and one orchestrator that dispatches the rest.
+- Claude Code and Copilot integrations with user-facing launchers and separate role-restricted workers.
+- A deterministic supervisor for bounded parallel lanes, fresh worker contexts, claim heartbeats, and explicit terminal or parked outcomes.
+- Explicit per-role GitHub credential references without changing global GitHub authentication.
 - **A cross-project board** that sorts every open lane into one phase and holds unreachable repositories strictly apart from empty ones.
 - Intake, triage, epic planning, build, independent review, CI healing, merge, deployment, and release gates.
 - SHA-bound verification evidence and review verdicts. A new commit invalidates both.
@@ -31,7 +33,9 @@ The project is inspired by the MIT-licensed [kamp.us fabrika](https://github.com
 - A stack-agnostic `.agent-pipeline.yml` repository contract, plus optional user-level configuration for identity and a cross-project registry.
 - A runnable FastAPI and React reference monorepo.
 
-It is not a continuously running hosted service. A Claude Code session drives agent work, while the CLI and GitHub Actions enforce state transitions and repository policy.
+It is not a continuously running hosted service.
+An explicit CLI supervisor invocation drives agent work, while deterministic commands and GitHub Actions enforce their respective state and policy boundaries.
+No scheduler daemon or production deployment starts as a side effect of installation.
 
 ## How it works
 
@@ -39,7 +43,7 @@ The system has two cooperating layers.
 
 ### Agent layer
 
-Claude Code handles work that requires judgment:
+Claude or Copilot workers handle work that requires judgment:
 
 - understanding an issue;
 - inspecting the codebase;
@@ -131,7 +135,11 @@ The shape of a working session is **fog → `grilling` → `graduate` → issue 
 
 Two more pieces sit between "file an issue" and "walk away".
 
-**`orchestrator`** is the one agent shell permitted to spawn other agents. You hand it lanes; it routes each one with `operate next-state`, dispatches the role that state names, acquires and renews the claims those dispatches need, and reports once. It carries no `Edit` or `Write` tool, so it can dispatch a builder and cannot be one. **Its run ends when every lane it was handed is terminal or parked** — a park is recorded and the run continues, because one parked lane holding the rest would put you back in the loop on every park.
+**The CLI supervisor** owns dispatch instead of a model-driven nested-agent loop.
+It re-reads `operate next-state`, starts fresh role-scoped workers, maintains lane claims, and bounds concurrency and execution.
+Workers do not spawn other agents or inherit each other's transcripts or credentials.
+**Each lane ends terminal or parked**, and a parked or failed lane does not cancel independent lanes.
+The approved architecture and its limitations are recorded in [ADR 0010](.decisions/0010-deterministic-supervisors-and-isolated-role-workers.md).
 
 **`agent-pipeline board`** is what both of you read. You read it to observe; the orchestrator reads it to choose work. One derivation with two readers is deliberate: a driver picking lanes from a different derivation than the one its operator is watching gives two answers to one question.
 
@@ -160,13 +168,13 @@ Two properties are worth knowing before you rely on them.
 
 Suppose issue `#123` requests an API endpoint and React screen.
 
-1. A triager claims the issue, inspects the repository, and turns the request into testable acceptance criteria.
+1. A credential-scoped triager inspects the issue and repository and classifies the requested work.
 2. A builder acquires a separate lane claim, creates an isolated worktree, changes FastAPI and React code, and runs the exact argv commands declared in `.agent-pipeline.yml`.
 3. The CLI records successful evidence bound to the resulting commit SHA and opens a pull request with declared deviations.
 4. A separate reviewer reads the issue, trusted base policy, immutable diff, CI state, and evidence.
 5. The reviewer posts SHA-bound verdicts for every namespace derived from the changed paths.
 6. The shipper rechecks the current SHA, required verdicts, CI, human gates, and merge queue immediately before requesting merge.
-7. Deployment may proceed automatically, but production exposure waits for the configured human release gate.
+7. An external deployment system executes deployment, and the CLI reconciles its evidence and production authorization without deploying anything itself.
 
 If another commit is pushed at step 5 or 6, the old evidence and verdicts become stale and cannot authorize the new code.
 
@@ -174,12 +182,17 @@ If another commit is pushed at step 5 or 6, the old evidence and verdicts become
 
 - It does not make an unconfigured repository autonomous.
 - It does not replace branch protection, CODEOWNERS, environment reviewers, or merge queue.
-- It does not trust an agent's statement that tests passed.
+- It requires structured SHA-bound verification evidence rather than a free-text statement that tests passed.
 - It does not let a builder approve its own work.
-- It does not execute shell snippets supplied by an untrusted pull request.
+- It does not accept an untrusted PR's shell snippets as command policy; declared verification commands can still execute repository code and require a suitable execution boundary.
 - It does not bypass missing GitHub features or administrative policy.
 - It does not expose production automatically under the default policy.
-- It does not run agents continuously when no Claude Code session or external scheduler is active.
+- It does not run agents continuously without an explicit supervisor invocation or an external scheduler.
+- It does not provision role identities, silently substitute shared credentials, or act as an operating-system sandbox.
+
+Verification evidence remains an authenticated builder attestation, not independent proof that arbitrary code executed safely or honestly.
+Runtime hooks can time out fail-open, so the CLI also enforces managed-role command ACLs and launchers restrict available tools.
+Those controls do not replace least-privilege credentials, an appropriate host/container boundary, or independent GitHub protections.
 
 ## Requirements
 
@@ -192,6 +205,7 @@ If another commit is pushed at step 5 or 6, the old evidence and verdicts become
 | Node.js | 24 | Build and run the deterministic CLI. |
 | pnpm | 10 | Install and build the workspace. |
 | Claude Code | 2.1.218 | Load plugin agents, skills, and enforcement hooks. |
+| Copilot CLI | Current supported release | Optional alternative runtime with explicit tool permissions and command hooks. |
 | GitHub CLI `gh` | Current stable | All local GitHub reads and writes. |
 | `jq` | Current stable | Bootstrap and installation verification. |
 | Python | 3.11 or newer | Apply and validate target GitHub templates. |
@@ -219,6 +233,9 @@ The accompanying dotfiles repository installs the private release at a pinned ta
 ~/.dotfiles/install-agent-pipeline.sh
 ```
 
+To also install the user-scoped Copilot integration, invoke it with `AGENT_PIPELINE_INSTALL_COPILOT=1`.
+The default installer does not modify Copilot hook configuration.
+
 The installer:
 
 1. clones `atilayyuri/agent-pipeline` into `~/.local/share/agent-pipeline`;
@@ -231,7 +248,7 @@ The installer:
 Override the pinned release or checkout location only when testing a reviewed upgrade:
 
 ```bash
-AGENT_PIPELINE_REF=v0.1.1 \
+AGENT_PIPELINE_REF=v0.2.0 \
 AGENT_PIPELINE_HOME="$HOME/.local/share/agent-pipeline" \
 ~/.dotfiles/install-agent-pipeline.sh
 ```
@@ -244,7 +261,7 @@ Authenticate GitHub and clone the private repository:
 gh auth status
 gh repo clone atilayyuri/agent-pipeline ~/.local/share/agent-pipeline
 cd ~/.local/share/agent-pipeline
-git checkout --detach v0.1.1
+git checkout --detach v0.2.0
 ```
 
 Install and build the pinned source:
@@ -276,7 +293,11 @@ claude plugin list --json \
   | jq '.[] | select(.id == "agent-pipeline@ai-native-pipeline")'
 ```
 
-The expected CLI version for this release is `0.1.1`. The plugin record must report version `0.1.1` and `enabled: true`.
+The expected CLI version for this release is `0.2.0`.
+The plugin record must report version `0.2.0` and `enabled: true`.
+The CLI package includes its own documents, decision corpus, plugin, and integration resources, including when installed from a release tarball.
+For role credential setup, bounded execution, and opt-in Copilot/Claude hooks, see [managed runtime operations](docs/operations/managed-runtime.md).
+Installing without those credentials leaves managed execution blocked.
 
 ## Set up a target repository
 
@@ -493,7 +514,9 @@ agent-pipeline handoff read --issue 123
 
 ### User-level configuration
 
-The pipeline runs per repository without it. Declaring it once removes the need to retype your identity into every project, and registers the projects a future cross-project readout will enumerate.
+Unscoped manual commands can run per repository without this file.
+Managed workers require explicit role credential configuration.
+The project registry supplies the cross-project board.
 
 `~/.config/agent-pipeline/config.yml` (override the directory with `AGENT_PIPELINE_CONFIG_HOME`, or use `XDG_CONFIG_HOME`):
 

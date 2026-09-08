@@ -45,22 +45,38 @@ That's it. You don't review code — an agent does that, and it has to be an age
 
 ## Who is actually doing the work
 
-When you start a session, that session is **yours**. When you hand work over, the helpers run *inside* it, each with its own separate memory:
+When you start a session, that session is **yours**.
+When you hand work over, the deterministic CLI supervisor starts separate worker processes:
 
 ```
-Your session                  you talk to this one
-  └─ orchestrator             own memory, cannot see your conversation
-       ├─ builder             own memory, own private copy of the code
-       ├─ reviewer            own memory, never sees why the builder did what it did
-       └─ shipper             own memory
+Your session                    you talk to this one
+  -> CLI supervisor             bounded scheduling and claim renewal
+       -> builder               fresh context, worktree, builder credential
+       -> reviewer              fresh context, immutable diff, reviewer credential
+       -> shipper               fresh context, shipper credential
 ```
 
-Not separate terminal windows. Nested helpers with clean slates.
+No extra terminal windows are required.
+These are fresh Claude or Copilot processes, not nested helpers sharing your GitHub authentication.
 
 **Why the separation matters.** The reviewer cannot see the builder's reasoning, so it judges the code rather than the argument for the code. And the builder works in its own copy of the files, so it cannot disturb what you have open.
 
 **What stays in your session:** turning an idea into an issue. Grilling, planning, deciding. That part is you.
 **What leaves your session:** driving an existing issue to a merge. That is the orchestrator's.
+
+### Credentials are a setup requirement
+
+Each autonomous role needs an explicitly configured GitHub actor and a secret environment-variable reference.
+The CLI checks the authenticated identity and refuses missing credentials or an actor mismatch.
+It never switches your global `gh` account, reuses one identity across independent roles, or replaces Copilot's model-service authentication with a role token.
+
+Supply those secrets directly to the supervisor through your approved secret provider.
+Do not put all role tokens into a general model session or paste token values into prompts, configuration files, or command arguments.
+Installing the CLI and integrations without credentials is supported, but live managed work remains blocked until this setup is complete.
+
+Runtime permissions and hooks are not an operating-system sandbox.
+In particular, hook timeouts can fail open.
+The CLI has an independent managed-role command ACL, but executing untrusted repository code still requires an appropriate execution environment and independent GitHub protections.
 
 ---
 
@@ -108,7 +124,9 @@ Now there's a real GitHub issue with acceptance criteria someone could actually 
 
 > "orchestrate 412"
 
-An orchestrator agent takes over. It works out what the issue needs next, spawns the right specialist (a builder, then a reviewer, then a shipper), handles the bookkeeping, and reports back once — when it's done, or when it's stuck.
+The launcher delegates to the CLI supervisor.
+It derives the next role from GitHub state, starts the appropriate credential-scoped worker, renews active claims, and reports each lane as completed or parked.
+Independent lanes can run concurrently within an explicit bound; a stalled lane does not cancel the others.
 
 **7. Walk away.** Ask "where do things stand" whenever you feel like it.
 
@@ -284,20 +302,24 @@ Open an old one only when you disagree with something, or when the pipeline does
 
 **"Stuck" isn't "broken."** When it stops and asks you, that's it refusing to guess. The real danger is something stuck with nobody watching.
 
-**Full reviews cost real money.** A one-line change costs nearly what a huge one costs, because the price is mostly the agent's context, not the size of the diff. Turn on the lighter path before handing over a big batch — see below.
+**Review cost needs measurement.**
+The trivial path reduces required namespaces and loads only its selected rubric, but that alone does not establish a per-PR cost reduction.
+Compare actual runtime usage and equivalent review outcomes rather than inferring cost from diff size or a rubric excerpt.
 
 ---
 
-## You have two GitHub logins
+## Operator access and worker access are different
 
-`atilayyuri` and your BASF account. **Every command runs as whichever one `gh` has active right now.**
+Unscoped manual commands may use your active `gh` login.
+Inspect it when a manual board read cannot reach a repository:
 
 ```bash
-gh auth status               # which am I?
-gh auth switch --user <name>
+gh auth status
 ```
 
-Your personal account can't see org repos. So if the board says a project is `unreachable`, the usual cause is the wrong account being active — not an outage.
+A managed worker uses its explicitly configured role credential instead.
+Switching your global login is not a fix for a missing worker credential, and the supervisor never switches it for you.
+An `unreachable` result is an access/read failure to investigate, not evidence that a project has no work.
 
 ---
 
@@ -305,7 +327,9 @@ Your personal account can't see org repos. So if the board says a project is `un
 
 Two separate layers.
 
-**The pipeline's own gates always work.** A review is tied to one exact commit, and a merge is pinned to that commit — GitHub itself refuses the merge if the code changed underneath. No particular plan or setting needed.
+**The pipeline gates its own command paths.**
+A review is tied to one exact commit, and a merge request is pinned to that commit.
+These checks cannot prevent a different client or a privileged token from bypassing the pipeline.
 
 **GitHub's own gates depend on the repo.** Branch protection, required checks, merge queue. In an org these are usually available; on a personal free-plan repo they aren't available at all.
 
@@ -360,7 +384,7 @@ The limits are guesses. Change them once you've seen your real changes — it's 
 | --- | --- | --- |
 | Something's stuck | It won't guess | Read why. Decide. Record it. Unstick it. |
 | Review expired | New code was pushed | Get a fresh review |
-| A project is `unreachable` | Usually the wrong GitHub account | `gh auth switch` |
+| A project is `unreachable` | Its state could not be read | Inspect the reported access failure and the relevant operator or role credential |
 | `abandoned: true` | An agent went quiet mid-job | Check the pull request, then free it up |
 | An agent chose between options alone | It should have asked you | Ask what the options were. Decide. Record it. |
 | The same mistake twice | Your first fix was only in chat | It never counted. Write it down. |

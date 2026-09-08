@@ -3,6 +3,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   discoverBundledRoot,
+  discoverBundledDirectory,
   readBundledDoc,
   bundledDocs,
 } from "../src/bundled.js";
@@ -144,6 +145,50 @@ describe("finding the pipeline's bundled documents", () => {
       const doc = await readBundledDoc("agents", directory);
       expect(doc.text).toContain("the contract");
       expect(doc.path).toBe(path.join(directory, bundledDocs.agents));
+    } finally {
+      await cleanup(directory);
+    }
+  });
+
+  it.each(["node_modules/@scope/cli/dist", "vendor/cli/dist"])(
+    "reads packaged resources at %s without adopting the host's contract",
+    async (relative) => {
+      const host = await workspace("packaged-resources");
+      try {
+        await writeFile(path.join(host, bundledDocs.agents), "# host rules\n");
+        const installed = path.join(host, relative);
+        const bundle = path.join(installed, "bundle");
+        await mkdir(path.join(bundle, ".decisions"), { recursive: true });
+        await writeFile(
+          path.join(bundle, bundledDocs.agents),
+          "# pipeline rules\n",
+        );
+        expect(await discoverBundledRoot(installed)).toBe(bundle);
+        expect(await discoverBundledDirectory(installed, ".decisions")).toBe(
+          path.join(bundle, ".decisions"),
+        );
+        expect((await readBundledDoc("agents", installed)).text).toContain(
+          "pipeline rules",
+        );
+      } finally {
+        await cleanup(host);
+      }
+    },
+  );
+
+  it("prefers a refreshed source corpus over the packaged snapshot", async () => {
+    const directory = await workspace("refreshed-corpus");
+    try {
+      const nested = path.join(directory, "packages", "cli", "dist");
+      const bundle = path.join(nested, "bundle");
+      await mkdir(path.join(bundle, ".decisions"), { recursive: true });
+      await mkdir(path.join(directory, ".decisions"));
+      await writeFile(path.join(bundle, bundledDocs.agents), "# snapshot\n");
+      await writeFile(path.join(directory, bundledDocs.agents), "# source\n");
+      expect(await discoverBundledRoot(nested)).toBe(directory);
+      expect(await discoverBundledDirectory(nested, ".decisions")).toBe(
+        path.join(directory, ".decisions"),
+      );
     } finally {
       await cleanup(directory);
     }

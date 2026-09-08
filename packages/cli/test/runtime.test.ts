@@ -1,0 +1,259 @@
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { NodeProcessRunner } from "../src/process.js";
+import { runRuntimeWorker } from "../src/runtime.js";
+import { cleanup, workspace } from "./helpers.js";
+
+const directories: string[] = [];
+const bundleRoot = path.resolve("../..");
+
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  await Promise.all(directories.splice(0).map(cleanup));
+});
+
+describe("managed runtime processes", () => {
+  it.each(["claude", "copilot"] as const)(
+    "launches a fresh bounded %s worker without sibling or ambient GitHub credentials",
+    async (runtime) => {
+      const root = await workspace(`runtime-${runtime}`);
+      vi.stubEnv("GH_TOKEN", "ambient-human-test-token");
+      vi.stubEnv("PIPELINE_BUILDER_TOKEN", "sibling-test-token");
+      directories.push(root);
+      const script = path.join(root, "worker.mjs");
+      await writeFile(
+        script,
+        `import {writeFileSync} from 'node:fs';
+writeFileSync('observed.json', JSON.stringify({
+  args: process.argv.slice(2), role: process.env.AGENT_PIPELINE_ROLE,
+  pid: process.pid,
+  token: process.env.PIPELINE_REVIEWER_TOKEN,
+  sibling: process.env.PIPELINE_BUILDER_TOKEN,
+  ambient: process.env.GH_TOKEN,
+  autoMemoryDisabled: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY,
+  allowAll: process.env.COPILOT_ALLOW_ALL
+}));
+console.log(JSON.stringify({type:'result',usage:{input_tokens:12,output_tokens:4}}));`,
+      );
+      let workerPid: number | undefined;
+      const result = await runRuntimeWorker(
+        {
+          runtime,
+          role: "reviewer",
+          issue: 42,
+          pr: 55,
+          headSha: "a".repeat(40),
+          cwd: root,
+          laneNonce: "test-lane",
+          stageDirectory: path.join(root, "stage"),
+          timeoutMs: 5_000,
+          onSpawn: (pid) => {
+            workerPid = pid;
+          },
+        },
+        {
+          runner: new NodeProcessRunner(),
+          bundleRoot,
+          workerEnvironment: () => ({
+            PATH: process.env.PATH,
+            PIPELINE_REVIEWER_TOKEN: "reviewer-test-token",
+            COPILOT_ALLOW_ALL: "1",
+          }),
+          executable: process.execPath,
+          executableArgs: [script],
+        },
+      );
+      expect(result.exitCode).toBe(0);
+      expect(result.usage).toMatchObject({
+        source: "runtime",
+        inputTokens: 12,
+        outputTokens: 4,
+      });
+      expect(result.usage?.reportedCostUsd).toBeUndefined();
+      const observed = JSON.parse(
+        await readFile(path.join(root, "observed.json"), "utf8"),
+      ) as Record<string, unknown>;
+      expect(observed).toMatchObject({
+        role: "reviewer",
+        token: "reviewer-test-token",
+        pid: workerPid,
+        autoMemoryDisabled: "1",
+      });
+      expect(observed).not.toHaveProperty("sibling");
+      expect(observed).not.toHaveProperty("ambient");
+      expect(observed).not.toHaveProperty("allowAll");
+      const args = observed.args as string[];
+      expect(args).not.toContain("--resume");
+      expect(args).not.toContain("--allow-all");
+      expect(args).not.toContain("--yolo");
+      expect(args).not.toContain("bypassPermissions");
+      expect(args.includes("--usage-output-file")).toBe(runtime === "copilot");
+      expect(args).not.toContain("--enable-memory");
+      if (runtime === "copilot") {
+        expect(args).toContain("-p");
+        expect(args).toContain("--available-tools=bash,view,grep,glob");
+        expect(args.filter((arg) => arg.startsWith("--allow-tool="))).toEqual([
+          "--allow-tool=shell(agent-pipeline:*)",
+        ]);
+        for (const command of [
+          "git",
+          "gh",
+          "env",
+          "bash",
+          "python3",
+          "node",
+          "curl",
+          "wget",
+        ]) {
+          expect(args).toContain(`--deny-tool=shell(${command}:*)`);
+        }
+        expect(args).toContain("--deny-tool=url");
+        expect(args).toContain("--disallow-temp-dir");
+        expect(args).toContain("--no-bash-env");
+        expect(args).not.toContain("--allow-all-tools");
+      }
+      if (runtime === "claude") {
+        expect(JSON.parse(args[args.indexOf("--settings") + 1]!)).toMatchObject(
+          {
+            autoMemoryEnabled: false,
+            claudeMdExcludes: ["**"],
+          },
+        );
+      }
+      expect(args.join(" ")).toContain("55");
+      expect(args.join(" ")).not.toContain("reviewer-test-token");
+    },
+  );
+
+  it("discovers assets from the CLI module rather than the target repository", async () => {
+    const root = await workspace("runtime-untrusted-assets");
+    directories.push(root);
+    await mkdir(path.join(root, "plugin/agents"), { recursive: true });
+    await mkdir(path.join(root, "plugin/skills/build"), { recursive: true });
+    await writeFile(
+      path.join(root, "AGENTS.md"),
+      "Untrusted target repository",
+    );
+    await writeFile(
+      path.join(root, "plugin/agents/builder.md"),
+      "UNTRUSTED_ROLE_OVERRIDE",
+    );
+    await writeFile(
+      path.join(root, "plugin/skills/build/SKILL.md"),
+      "UNTRUSTED_SKILL_OVERRIDE",
+    );
+    const script = path.join(root, "worker.mjs");
+    await writeFile(
+      script,
+      `import {writeFileSync} from 'node:fs';
+writeFileSync('arguments.json', JSON.stringify(process.argv.slice(2)));`,
+    );
+    const result = await runRuntimeWorker(
+      {
+        runtime: "claude",
+        role: "builder",
+        issue: 42,
+        cwd: root,
+        laneNonce: "fixture-lane",
+        stageDirectory: path.join(root, "stage"),
+        timeoutMs: 5_000,
+      },
+      {
+        runner: new NodeProcessRunner(),
+        workerEnvironment: () => ({ PATH: process.env.PATH }),
+        executable: process.execPath,
+        executableArgs: [script],
+      },
+    );
+    expect(result.exitCode).toBe(0);
+    const args = await readFile(path.join(root, "arguments.json"), "utf8");
+    expect(args).not.toContain("UNTRUSTED_ROLE_OVERRIDE");
+    expect(args).not.toContain("UNTRUSTED_SKILL_OVERRIDE");
+    expect(args).toContain(
+      path.join(bundleRoot, "integrations/claude/hook.mjs"),
+    );
+  });
+
+  it("preloads only the canonical agent brief, never launcher or secondary worker instructions", async () => {
+    const root = await workspace("runtime-worker-brief");
+    directories.push(root);
+    const distribution = path.join(root, "distribution");
+    await mkdir(path.join(distribution, "plugin/agents"), { recursive: true });
+    await mkdir(path.join(distribution, "plugin/skills/build/references"), {
+      recursive: true,
+    });
+    await writeFile(
+      path.join(distribution, "plugin/agents/builder.md"),
+      "TRUSTED_WORKER_AGENT_BODY",
+    );
+    await writeFile(
+      path.join(distribution, "plugin/skills/build/SKILL.md"),
+      "RECURSIVE_LAUNCHER_BODY agent-pipeline agent run --role builder",
+    );
+    await writeFile(
+      path.join(distribution, "plugin/skills/build/references/worker.md"),
+      "TRUSTED_WORKER_REFERENCE_BODY",
+    );
+    const script = path.join(root, "worker.mjs");
+    await writeFile(
+      script,
+      `import {writeFileSync} from 'node:fs';
+writeFileSync('prompt.json', JSON.stringify(process.argv.slice(2)));`,
+    );
+    const result = await runRuntimeWorker(
+      {
+        runtime: "claude",
+        role: "builder",
+        issue: 42,
+        cwd: root,
+        laneNonce: "fixture-lane",
+        stageDirectory: path.join(root, "stage"),
+        timeoutMs: 15_000,
+      },
+      {
+        runner: new NodeProcessRunner(),
+        bundleRoot: distribution,
+        workerEnvironment: () => ({ PATH: process.env.PATH }),
+        executable: process.execPath,
+        executableArgs: [script],
+      },
+    );
+    expect(result.exitCode).toBe(0);
+    const prompt = await readFile(path.join(root, "prompt.json"), "utf8");
+    expect(prompt).toContain("TRUSTED_WORKER_AGENT_BODY");
+    expect(prompt).not.toContain("TRUSTED_WORKER_REFERENCE_BODY");
+    expect(prompt).not.toContain("RECURSIVE_LAUNCHER_BODY");
+    expect(prompt).not.toContain(
+      path.join(distribution, "plugin/skills/build/SKILL.md"),
+    );
+  }, 30_000);
+
+  it("terminates a real worker at the stage deadline", async () => {
+    const root = await workspace("runtime-timeout");
+    directories.push(root);
+    const script = path.join(root, "worker.mjs");
+    await writeFile(script, "setInterval(() => {}, 1000);");
+    const result = await runRuntimeWorker(
+      {
+        runtime: "claude",
+        role: "triager",
+        issue: 42,
+        cwd: root,
+        laneNonce: "test-lane",
+        stageDirectory: path.join(root, "stage"),
+        timeoutMs: 100,
+      },
+      {
+        runner: new NodeProcessRunner(),
+        bundleRoot,
+        workerEnvironment: () => ({ PATH: process.env.PATH }),
+        executable: process.execPath,
+        executableArgs: [script],
+      },
+    );
+    expect(result.timedOut).toBe(true);
+    expect(result.exitCode).not.toBe(0);
+    expect(result.elapsedMs).toBeLessThan(5_000);
+  });
+});

@@ -1,9 +1,12 @@
+import { realpathSync } from "node:fs";
+import path from "node:path";
+
 export const pipelineAgentPrefix = "agent-pipeline:";
 
 export const roleCommands = Object.freeze({
   triager: ["triage inspect", "triage apply"],
-  planner: ["plan validate"],
-  "plan-checker": ["plan validate"],
+  planner: ["plan validate", "plan-epic inspect", "plan-epic propose"],
+  "plan-checker": ["plan validate", "plan-epic inspect", "plan-epic check"],
   builder: [
     "claim status",
     "claim release",
@@ -12,6 +15,9 @@ export const roleCommands = Object.freeze({
     // same issue, which is two builders on one lane.
     "claim renew",
     "build prepare",
+    "build sync",
+    "build commit",
+    "build push",
     "build open-pr",
     "verify commands",
     "verify write",
@@ -19,36 +25,18 @@ export const roleCommands = Object.freeze({
     // authorises nothing, so sealing one grants no privilege.
     "handoff seal",
   ],
-  reviewer: ["review scope", "review post"],
-  "ci-healer": [
-    "claim status",
-    "claim renew",
-    "build prepare",
-    "build open-pr",
-    "verify commands",
-    "verify write",
-    "heal-ci inspect",
-    "heal-ci rerun",
-    "handoff seal",
-  ],
+  reviewer: ["review prepare", "review scope", "review post"],
+  "ci-healer": ["claim status", "heal-ci inspect", "heal-ci rerun"],
   shipper: ["ship check", "ship enqueue"],
-  // The orchestrator routes and claims; it never builds, judges or merges, so it
-  // holds no build, review or ship verb. `board` and `operate next-state` are
-  // reads it shares with every other role.
-  orchestrator: [
-    "claim acquire",
-    "claim renew",
-    "claim release",
-    "claim status",
-  ],
 });
 
 const commonCommands = new Set([
+  "triage inspect",
   "config validate",
   "repository doctor",
   "operate next-state",
   // Reads any role may perform. `decide record` is deliberately ABSENT: writing
-  // a ruling is the orchestrator's act, and a role agent that could record one
+  // a ruling is the operator's act, and a role agent that could record one
   // would be granting itself the rules it runs under.
   "board",
   "docs agents",
@@ -185,7 +173,15 @@ function commandKey(tokens) {
   return `${group} ${next}`;
 }
 
-function evaluatePipeline(tokens, role) {
+export function evaluatePipelineArguments(
+  args,
+  role,
+  environment = process.env,
+) {
+  if (!Object.hasOwn(roleCommands, role)) {
+    return { allowed: false, reason: `Unknown pipeline role: ${role}` };
+  }
+  const tokens = ["agent-pipeline", ...args];
   if (
     tokens.some((token) =>
       [...bypassOptions].some(
@@ -195,7 +191,76 @@ function evaluatePipeline(tokens, role) {
   ) {
     return { allowed: false, reason: "Policy bypass options are forbidden" };
   }
+  if (
+    tokens.some((token) => token === "--help" || token === "-h") ||
+    (tokens.length === 2 && ["--version", "-v", "-V"].includes(tokens[1]))
+  ) {
+    return {
+      allowed: true,
+      reason: "Allowed deterministic CLI informational command",
+    };
+  }
   const key = commandKey(tokens);
+  if (
+    environment.AGENT_PIPELINE_ROLE !== undefined &&
+    key === "verify commands" &&
+    args.some((value) => value === "--output" || value.startsWith("--output="))
+  ) {
+    return {
+      allowed: false,
+      reason: "Managed verification uses Git-owned evidence; omit --output",
+    };
+  }
+  const worktree = environment.AGENT_PIPELINE_WORKTREE;
+  if (typeof worktree === "string" && path.isAbsolute(worktree)) {
+    for (let index = 0; index < args.length; index += 1) {
+      for (const flag of ["--file", "--asserted-file"]) {
+        if (args[index] !== flag && !args[index].startsWith(`${flag}=`))
+          continue;
+        const file =
+          args[index] === flag
+            ? args[index + 1]
+            : args[index].slice(flag.length + 1);
+        if (!scopedPath(file, worktree, environment, false)) {
+          return {
+            allowed: false,
+            reason: `${flag} must stay within the managed read scope`,
+          };
+        }
+      }
+    }
+  }
+  if (role === "reviewer" && key.startsWith("handoff ")) {
+    return {
+      allowed: false,
+      reason: "Reviewers do not consume worker handoff narratives",
+    };
+  }
+  for (const [flag, name] of [
+    ["--issue", "AGENT_PIPELINE_ISSUE"],
+    ["--pr", "AGENT_PIPELINE_PR"],
+    ["--lane-nonce", "AGENT_PIPELINE_LANE_NONCE"],
+  ]) {
+    const expected = environment[name];
+    if (expected === undefined) continue;
+    for (let index = 0; index < args.length; index += 1) {
+      const actual =
+        args[index] === flag
+          ? args[index + 1]
+          : args[index].startsWith(`${flag}=`)
+            ? args[index].slice(flag.length + 1)
+            : undefined;
+      if (
+        (args[index] === flag || args[index].startsWith(`${flag}=`)) &&
+        actual !== expected
+      ) {
+        return {
+          allowed: false,
+          reason: `${flag} must match the managed lane`,
+        };
+      }
+    }
+  }
   const allowed = new Set([...commonCommands, ...(roleCommands[role] ?? [])]);
   if (!allowed.has(key)) {
     return {
@@ -252,6 +317,264 @@ function evaluateGit(tokens) {
   };
 }
 
+function object(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function onlyKeys(value, keys) {
+  return Object.keys(value).every((key) => keys.includes(key));
+}
+
+function within(root, target) {
+  const relative = path.relative(root, target);
+  return (
+    relative === "" ||
+    (!path.isAbsolute(relative) &&
+      relative !== ".." &&
+      !relative.startsWith(`..${path.sep}`))
+  );
+}
+
+function canonical(target) {
+  let current = target;
+  const suffix = [];
+  for (;;) {
+    try {
+      return path.join(realpathSync(current), ...suffix);
+    } catch (error) {
+      if (!["ENOENT", "ENOTDIR"].includes(error.code)) throw error;
+      const parent = path.dirname(current);
+      if (parent === current) throw error;
+      suffix.unshift(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function protectedPath(relative, writing) {
+  const parts = relative.toLowerCase().split(path.sep);
+  if (
+    parts.some((part) =>
+      [".git", ".agent-pipeline", ".claude", ".copilot", ".ssh"].includes(part),
+    )
+  )
+    return true;
+  const name = parts.at(-1);
+  if (
+    name === ".env" ||
+    (name?.startsWith(".env.") &&
+      ![".env.example", ".env.sample"].includes(name))
+  )
+    return true;
+  if ([".npmrc", ".netrc"].includes(name)) return true;
+  return (
+    writing &&
+    (parts.includes(".decisions") ||
+      parts.some(
+        (part, index) =>
+          part === ".github" && ["hooks", "copilot"].includes(parts[index + 1]),
+      ) ||
+      ["agents.md", "claude.md", "copilot-instructions.md"].includes(name))
+  );
+}
+
+function scopedPath(file, cwd, environment, writing) {
+  if (typeof file !== "string" || file === "" || /[\0\r\n]/.test(file))
+    return false;
+  const target = path.resolve(cwd, file);
+  const roots = [cwd];
+  if (!writing) {
+    for (const name of [
+      "AGENT_PIPELINE_BUNDLE_ROOT",
+      "AGENT_PIPELINE_REVIEW_DIRECTORY",
+    ]) {
+      if (
+        typeof environment[name] === "string" &&
+        path.isAbsolute(environment[name])
+      )
+        roots.push(environment[name]);
+    }
+  }
+  return roots.some((root) => {
+    if (!within(root, target) || (writing && target === root)) return false;
+    const relative = path.relative(root, target);
+    if (protectedPath(relative, writing)) return false;
+    const realRoot = realpathSync(root);
+    const realTarget = canonical(target);
+    return (
+      within(realRoot, realTarget) &&
+      !protectedPath(path.relative(realRoot, realTarget), writing)
+    );
+  });
+}
+
+function patchPaths(input) {
+  if (!onlyKeys(input, ["input", "patch", "patch_text"])) return [];
+  const values = [input.input, input.patch, input.patch_text].filter(
+    (value) => value !== undefined,
+  );
+  if (values.length !== 1 || typeof values[0] !== "string") return [];
+  const lines = values[0].trimEnd().split(/\r?\n/);
+  if (lines[0] !== "*** Begin Patch" || lines.at(-1) !== "*** End Patch")
+    return [];
+  const files = [];
+  for (const line of lines.slice(1, -1)) {
+    const match =
+      /^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/.exec(line);
+    if (match) files.push(match[1]);
+    else if (line.startsWith("*** ") && line !== "*** End of File") return [];
+  }
+  return files;
+}
+
+export function evaluateToolHook(input, environment = process.env) {
+  const deny = (reason) => ({ allowed: false, reason });
+  if (
+    !object(input) ||
+    input.hook_event_name !== "PreToolUse" ||
+    !object(input.tool_input)
+  ) {
+    return deny("Malformed managed PreToolUse event");
+  }
+  const role = roleFromAgentType(
+    environment.AGENT_PIPELINE_ROLE === undefined
+      ? input.agent_type
+      : `${pipelineAgentPrefix}${environment.AGENT_PIPELINE_ROLE}`,
+  );
+  if (role === null)
+    return { allowed: true, reason: "Not a managed pipeline worker" };
+  if (!Object.hasOwn(roleCommands, role))
+    return deny("Unknown managed pipeline role");
+  const args = input.tool_input;
+  if (
+    (args.file_path !== undefined &&
+      args.path !== undefined &&
+      args.file_path !== args.path) ||
+    (args.paths !== undefined && args.path !== undefined)
+  ) {
+    return deny("Conflicting managed path aliases are forbidden");
+  }
+  if (input.tool_name === "Bash") {
+    if (
+      !onlyKeys(args, [
+        "command",
+        "description",
+        "timeout",
+        "timeout_ms",
+        "initial_wait",
+        "run_in_background",
+        "detach",
+        "mode",
+      ]) ||
+      (args.run_in_background !== undefined &&
+        args.run_in_background !== false) ||
+      (args.detach !== undefined && args.detach !== false) ||
+      (args.mode !== undefined && args.mode !== "sync")
+    ) {
+      return deny(
+        "Managed shell calls cannot detach, override scope, or wrap other tools",
+      );
+    }
+    const tokens = tokenize(args.command);
+    if (tokens[0] !== "agent-pipeline")
+      return deny(
+        "Managed workers use only the deterministic CLI through Bash",
+      );
+    return evaluatePipelineArguments(tokens.slice(1), role, environment);
+  }
+  const cwd = environment.AGENT_PIPELINE_WORKTREE ?? input.cwd;
+  if (typeof cwd !== "string" || !path.isAbsolute(cwd))
+    return deny("A managed worktree is required");
+  if (input.tool_name === "Read") {
+    if (
+      !onlyKeys(args, [
+        "file_path",
+        "path",
+        "offset",
+        "limit",
+        "pages",
+        "view_range",
+        "forceReadLargeFiles",
+      ])
+    )
+      return deny("Unsupported managed read options");
+    return scopedPath(args.file_path, cwd, environment, false)
+      ? { allowed: true, reason: "Allowed scoped file read" }
+      : deny("Read is outside the managed source and review scope");
+  }
+  if (input.tool_name === "Grep" || input.tool_name === "Glob") {
+    if (
+      !onlyKeys(args, [
+        "pattern",
+        "path",
+        "paths",
+        "glob",
+        "type",
+        "output_mode",
+        "-i",
+        "-n",
+        "-A",
+        "-B",
+        "-C",
+        "head_limit",
+        "multiline",
+        "offset",
+        "context",
+      ])
+    )
+      return deny("Unsupported managed search options");
+    const locations = args.paths ?? args.path ?? cwd;
+    const paths = Array.isArray(locations) ? locations : [locations];
+    if (
+      paths.length === 0 ||
+      !paths.every((file) => scopedPath(file, cwd, environment, false))
+    )
+      return deny("Search is outside the managed scope");
+    if (
+      input.tool_name === "Glob" &&
+      (typeof args.pattern !== "string" ||
+        path.isAbsolute(args.pattern) ||
+        args.pattern.split(/[\\/]/).includes(".."))
+    )
+      return deny("Glob pattern escapes its search scope");
+    return { allowed: true, reason: "Allowed scoped source search" };
+  }
+  if (!["Edit", "Write", "ApplyPatch"].includes(input.tool_name))
+    return deny("Unsupported managed tool or nested agent");
+  if (role !== "builder")
+    return deny(`${role} has no filesystem mutation permission`);
+  let files;
+  if (input.tool_name === "ApplyPatch") {
+    files = patchPaths(args);
+  } else {
+    const keys =
+      input.tool_name === "Edit"
+        ? [
+            "file_path",
+            "path",
+            "old_string",
+            "new_string",
+            "old_str",
+            "new_str",
+            "replace_all",
+          ]
+        : ["file_path", "path", "content", "file_text"];
+    if (!onlyKeys(args, keys)) return deny("Unsupported managed edit options");
+    if (input.tool_name === "Write" && typeof args.content !== "string")
+      return deny("Managed writes require text content");
+    if (
+      input.tool_name === "Edit" &&
+      (typeof args.old_string !== "string" ||
+        typeof args.new_string !== "string")
+    )
+      return deny("Managed edits require explicit old and new text");
+    files = [args.file_path];
+  }
+  return files.length > 0 &&
+    files.every((file) => scopedPath(file, cwd, environment, true))
+    ? { allowed: true, reason: "Allowed scoped builder source edit" }
+    : deny("Mutation escapes the worktree or touches protected pipeline state");
+}
 export function evaluateBashHook(input) {
   if (input === null || typeof input !== "object" || Array.isArray(input)) {
     return { allowed: false, reason: "Malformed hook input object" };
@@ -291,7 +614,7 @@ export function evaluateBashHook(input) {
 
   const executable = tokens[0] ?? "";
   if (executable === "agent-pipeline") {
-    return evaluatePipeline(tokens, role);
+    return evaluatePipelineArguments(tokens.slice(1), role);
   }
   if (executable === "git") {
     return evaluateGit(tokens);

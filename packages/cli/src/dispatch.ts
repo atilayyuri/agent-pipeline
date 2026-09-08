@@ -1,0 +1,677 @@
+import { homedir } from "node:os";
+import { fileURLToPath } from "node:url";
+import {
+  booleanOption,
+  option,
+  parseArguments,
+  rejectUnknownOptions,
+  requiredOption,
+  type ParsedArguments,
+} from "./args.js";
+import { executeCommand } from "./commands.js";
+import {
+  createWorkerEnvironment,
+  redactCredentialError,
+  resolveRoleCredential,
+  validateRoleCredential,
+  withRoleCredentials,
+  type CredentialRole,
+  type RoleCredential,
+} from "./credentials.js";
+import { GitAdapter } from "./git.js";
+import { installIntegration } from "./integrations.js";
+import { enforceManagedPolicy } from "./managed-policy.js";
+import { OutcomeError, success, type Outcome } from "./outcome.js";
+import type { ProcessRequest, ProcessRunner } from "./process.js";
+import { workerRoles, type RuntimeName, type WorkerRole } from "./runtime.js";
+import {
+  inspectManagedLanes,
+  maximumConcurrency,
+  operateRun,
+  recoverManagedLane,
+  runAgentStage,
+  type LaneReport,
+  type SchedulerDependencies,
+} from "./scheduler.js";
+import { loadUserConfig, pipelineRoles } from "./user-config.js";
+
+type Environment = Readonly<Record<string, string | undefined>>;
+
+export interface DispatchEnvironment {
+  cwd: string;
+  runner: ProcessRunner;
+  environment?: Environment;
+  signal?: AbortSignal;
+  cliPath?: string;
+}
+
+function signalFor(
+  outer?: AbortSignal,
+  inner?: AbortSignal,
+): AbortSignal | undefined {
+  return outer === undefined
+    ? inner
+    : inner === undefined || outer === inner
+      ? outer
+      : AbortSignal.any([outer, inner]);
+}
+
+function bindRunner(
+  runner: ProcessRunner,
+  environment: Environment,
+  signal?: AbortSignal,
+  preserveWorkerPath = false,
+): ProcessRunner {
+  return {
+    async run(request) {
+      const combined = signalFor(signal, request.signal);
+      if (combined?.aborted)
+        throw new OutcomeError("COMMAND_FAILED", "Command was cancelled");
+      const env = {
+        ...Object.fromEntries(
+          (request.inheritEnv ?? []).flatMap((name) =>
+            environment[name] === undefined ? [] : [[name, environment[name]]],
+          ),
+        ),
+        ...request.env,
+      };
+      for (const name of [
+        "PATH",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "XDG_CONFIG_HOME",
+        "AGENT_PIPELINE_CONFIG_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "COPILOT_HOME",
+      ]) {
+        if (name === "PATH" && preserveWorkerPath) continue;
+        if (name in env && environment[name] !== undefined)
+          env[name] = environment[name];
+      }
+      return await runner.run({
+        ...request,
+        env,
+        inheritEnv: [],
+        ...(combined === undefined ? {} : { signal: combined }),
+      });
+    },
+  };
+}
+
+interface CommandRole {
+  role?: CredentialRole;
+  protected?: boolean;
+  human?: boolean;
+  required?: boolean;
+}
+
+function roleFor(parsed: ParsedArguments): CommandRole {
+  const [group, action] = parsed.positionals;
+  const numeric = /^[1-9]\d*$/.test(action ?? "");
+  if (group === "triage") {
+    if (action === "approve")
+      return { role: "operator", protected: true, human: true };
+    return {
+      role: "triager",
+      protected: action === "apply" || (numeric && parsed.options.has("state")),
+    };
+  }
+  if (group === "build")
+    return {
+      role: "builder",
+      protected: true,
+      required: action === "push" || action === "sync",
+    };
+  if (group === "verify") return { role: "builder", protected: true };
+  if (group === "claim")
+    return { role: "builder", protected: action !== "status" };
+  if (group === "plan-epic") {
+    if (action === "inspect") return { role: "planner" };
+    if (action === "approve")
+      return { role: "operator", protected: true, human: true };
+    return {
+      role: action === "check" ? "plan-checker" : "planner",
+      protected: true,
+    };
+  }
+  if (group === "check-epic-plan")
+    return { role: "plan-checker", protected: true };
+  if (group === "review")
+    return {
+      role: "reviewer",
+      protected:
+        action === "post" ||
+        action === "prepare" ||
+        parsed.options.has("verdict"),
+    };
+  if (group === "heal-ci")
+    return {
+      role: "ci-healer",
+      protected: action === "rerun" || parsed.options.has("run-id"),
+    };
+  if (group === "ship")
+    return { role: "shipper", protected: action !== "check" };
+  if (group === "deploy")
+    return { role: "deployer", protected: action === "record" };
+  if (group === "release")
+    return action === "authorize"
+      ? { role: "operator", protected: true, human: true }
+      : { role: "releaser" };
+  if (group === "decide" && action === "record")
+    return { role: "operator", protected: true, human: true };
+  if (group === "handoff" && action === "seal") return { role: "builder" };
+  if (group === "report") return { role: "triager" };
+  return {};
+}
+
+function runtimeOption(parsed: ParsedArguments, required = false): RuntimeName {
+  const runtime = required
+    ? requiredOption(parsed, "runtime")
+    : option(parsed, "runtime", "claude");
+  if (runtime !== "claude" && runtime !== "copilot") {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "--runtime must be claude or copilot",
+    );
+  }
+  return runtime;
+}
+
+function boundedInteger(
+  parsed: ParsedArguments,
+  name: string,
+  maximum = Number.MAX_SAFE_INTEGER,
+): number | undefined {
+  const value = option(parsed, name);
+  if (value === undefined) return undefined;
+  const number = Number(value);
+  if (
+    !/^[1-9]\d*$/.test(value) ||
+    !Number.isSafeInteger(number) ||
+    number > maximum
+  ) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      `--${name} must be an integer between 1 and ${maximum}`,
+    );
+  }
+  return number;
+}
+
+function issueList(parsed: ParsedArguments): number[] {
+  const parts = (parsed.options.get("issue") ?? []).flatMap((value) =>
+    value.split(",").map((part) => part.trim()),
+  );
+  if (
+    parts.length === 0 ||
+    parts.some(
+      (part) => !/^[1-9]\d*$/.test(part) || !Number.isSafeInteger(Number(part)),
+    )
+  ) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "--issue requires positive issue numbers, repeated or comma-separated",
+    );
+  }
+  return parts.map(Number);
+}
+
+function creditLimit(
+  parsed: ParsedArguments,
+  runtime: RuntimeName,
+): number | undefined {
+  const value = option(parsed, "max-ai-credits");
+  if (value === undefined) return undefined;
+  const number = Number(value);
+  if (
+    !/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(value) ||
+    !Number.isFinite(number) ||
+    number <= 0 ||
+    number > Number.MAX_SAFE_INTEGER
+  ) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "--max-ai-credits must be a finite positive number",
+    );
+  }
+  if (runtime !== "copilot") {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "--max-ai-credits requires --runtime copilot and limits each worker, not the whole scan",
+    );
+  }
+  return number;
+}
+
+function laneFailed(
+  lane: Pick<LaneReport, "error" | "reason" | "claimRelease" | "workers">,
+): boolean {
+  return (
+    lane.reason === "INTERNAL" ||
+    lane.reason.startsWith("lock-release-") ||
+    [
+      "worker-failed",
+      "worker-timeout",
+      "lane-timeout",
+      "cancelled",
+      "claim-renewal-failed",
+    ].includes(lane.reason) ||
+    lane.error !== undefined ||
+    (lane.claimRelease !== undefined && lane.claimRelease !== "OK") ||
+    lane.workers.some(
+      (worker) => worker.exitCode !== 0 || worker.timedOut || worker.cancelled,
+    )
+  );
+}
+
+export async function dispatchCommand(
+  argv: readonly string[],
+  options: DispatchEnvironment,
+): Promise<Outcome> {
+  const parsed = parseArguments(argv);
+  const [group, action] = parsed.positionals;
+  const environment = options.environment ?? process.env;
+  const managed = environment.AGENT_PIPELINE_ROLE;
+  const supervisor =
+    group === "operate" && ["run", "inspect", "recover"].includes(action ?? "");
+  const stage = group === "agent" && action === "run";
+  const install = group === "integration" && action === "install";
+  const base = bindRunner(options.runner, environment, options.signal);
+  let config: ReturnType<typeof loadUserConfig> | undefined;
+  const credentials = new Map<CredentialRole, RoleCredential>();
+  const validated = new Set<CredentialRole>();
+  const loaded = () => (config ??= loadUserConfig(environment));
+
+  const credential = async (
+    role: CredentialRole | undefined,
+    required: boolean,
+  ): Promise<RoleCredential | undefined> => {
+    const user = (await loaded())?.config;
+    const selected =
+      role ??
+      (user?.credentials?.orchestrator !== undefined
+        ? "orchestrator"
+        : user?.credentials?.operator !== undefined
+          ? "operator"
+          : undefined);
+    if (selected === undefined) return undefined;
+    if (!required && user?.credentials?.[selected] === undefined)
+      return undefined;
+    const existing = credentials.get(selected);
+    if (existing !== undefined) return existing;
+    const resolved = resolveRoleCredential(selected, user, environment);
+    credentials.set(selected, resolved);
+    return resolved;
+  };
+
+  const validate = async (value: RoleCredential, signal?: AbortSignal) => {
+    if (validated.has(value.role)) return;
+    // A cancelled lane must not poison another lane's in-flight identity check.
+    await validateRoleCredential(
+      bindRunner(base, environment, signal),
+      value,
+      options.cwd,
+    );
+    validated.add(value.role);
+  };
+
+  const roleRunner = (
+    role: CredentialRole | undefined,
+    required: boolean,
+    outerSignal?: AbortSignal,
+    worker = false,
+  ): ProcessRunner => ({
+    async run(request: ProcessRequest) {
+      const signal = signalFor(outerSignal, request.signal);
+      if (signal?.aborted)
+        throw new OutcomeError("COMMAND_FAILED", "Command was cancelled");
+      const resolved = await credential(role, required);
+      if (resolved === undefined)
+        return await base.run({
+          ...request,
+          ...(signal === undefined ? {} : { signal }),
+        });
+      if (request.githubAuth === true || worker)
+        await validate(resolved, signal);
+      const processRunner = worker
+        ? bindRunner(options.runner, environment, options.signal, true)
+        : base;
+      return await withRoleCredentials(processRunner, resolved).run({
+        ...request,
+        ...(signal === undefined ? {} : { signal }),
+      });
+    },
+  });
+
+  const execute = async (
+    args: readonly string[],
+    cwd: string,
+    role?: CredentialRole,
+    required = false,
+    signal?: AbortSignal,
+  ): Promise<Outcome> => {
+    const commandEnvironment = {
+      cwd,
+      runner: roleRunner(role, required, signal),
+      environment,
+    };
+    return await executeCommand(args, commandEnvironment);
+  };
+
+  const repository = async (runner: ProcessRunner): Promise<string> => {
+    const repo = await new GitAdapter(runner, options.cwd).remoteRepository();
+    if (repo === undefined)
+      throw new OutcomeError(
+        "BLOCKED",
+        "A GitHub origin is required for managed lanes",
+      );
+    return repo;
+  };
+
+  const schedulerDependencies = async (
+    readRole?: WorkerRole,
+    mode: "managed" | "inspect" | "recover" = "managed",
+  ): Promise<SchedulerDependencies> => {
+    const localOnly = mode !== "managed";
+    if (!localOnly) await credential(readRole ?? "builder", true);
+    const runner = localOnly ? base : roleRunner(readRole ?? "builder", true);
+    const repo = await repository(runner);
+    return {
+      cwd: options.cwd,
+      repo,
+      cliPath:
+        options.cliPath ?? fileURLToPath(new URL("./bin.js", import.meta.url)),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      runner: {
+        async run(request) {
+          const role = request.env?.AGENT_PIPELINE_ROLE;
+          if (
+            role !== undefined &&
+            (workerRoles as readonly string[]).includes(role)
+          ) {
+            if (localOnly)
+              throw new OutcomeError(
+                "UNAUTHORIZED",
+                "Local lane inspection cannot launch workers",
+              );
+            return await roleRunner(
+              role as WorkerRole,
+              true,
+              undefined,
+              true,
+            ).run(request);
+          }
+          return await base.run(request);
+        },
+      },
+      execute: async (args, scope) => {
+        if (mode === "inspect")
+          throw new OutcomeError(
+            "UNAUTHORIZED",
+            "Local lane inspection cannot make GitHub requests",
+          );
+        return await execute(args, scope.cwd, scope.role, true, scope.signal);
+      },
+      workerEnvironment: async (role) => {
+        if (localOnly)
+          throw new OutcomeError(
+            "UNAUTHORIZED",
+            "Local lane inspection cannot launch workers",
+          );
+        const resolved = await credential(role, true);
+        if (resolved === undefined)
+          throw new OutcomeError(
+            "UNAUTHORIZED",
+            "Managed role credentials are missing",
+          );
+        return createWorkerEnvironment(resolved, environment);
+      },
+      ...(localOnly
+        ? {}
+        : { gitRunner: (role: WorkerRole) => roleRunner(role, true) }),
+    };
+  };
+
+  try {
+    if (options.signal?.aborted) {
+      throw new OutcomeError("COMMAND_FAILED", "Command was cancelled");
+    }
+    if (supervisor || stage || install) {
+      if (parsed.positionals.length !== 2) {
+        throw new OutcomeError(
+          "INVALID_INPUT",
+          "This command accepts options, not additional positional arguments",
+        );
+      }
+      if (install) {
+        rejectUnknownOptions(parsed, ["runtime", "scope", "dry-run"]);
+        const runtime = runtimeOption(parsed, true);
+        const scope = requiredOption(parsed, "scope");
+        if (scope !== "user" && scope !== "project")
+          throw new OutcomeError(
+            "INVALID_INPUT",
+            "--scope must be user or project",
+          );
+        const dryRun = booleanOption(parsed, "dry-run");
+        if (managed !== undefined)
+          throw new OutcomeError(
+            "UNAUTHORIZED",
+            "Managed workers cannot install integrations",
+          );
+        const result = await installIntegration(
+          {
+            runtime,
+            scope,
+            dryRun,
+            cwd: options.cwd,
+            home: environment.HOME ?? homedir(),
+            cliPath:
+              options.cliPath ??
+              fileURLToPath(new URL("./bin.js", import.meta.url)),
+          },
+          { runner: base, environment },
+        );
+        return success(
+          dryRun
+            ? "Integration installation planned; no registration changed"
+            : "Integration registration verified",
+          result,
+        );
+      }
+      if (stage) {
+        rejectUnknownOptions(parsed, [
+          "role",
+          "issue",
+          "pr",
+          "namespace",
+          "runtime",
+          "dry-run",
+          "timeout-ms",
+          "max-ai-credits",
+        ]);
+        const role = requiredOption(parsed, "role");
+        if (!(workerRoles as readonly string[]).includes(role))
+          throw new OutcomeError(
+            "INVALID_INPUT",
+            "--role must name one supported worker role",
+          );
+        const issue = boundedInteger(parsed, "issue");
+        const pr = boundedInteger(parsed, "pr");
+        if ((issue === undefined) === (pr === undefined))
+          throw new OutcomeError(
+            "INVALID_INPUT",
+            "Supply exactly one of --issue or --pr",
+          );
+        const namespace = parsed.options.has("namespace")
+          ? requiredOption(parsed, "namespace")
+          : undefined;
+        if (
+          namespace !== undefined &&
+          (role !== "reviewer" || !/^[a-z][a-z0-9-]{0,62}$/.test(namespace))
+        ) {
+          throw new OutcomeError(
+            "INVALID_INPUT",
+            "--namespace is a reviewer-only namespace identifier",
+          );
+        }
+        const runtime = runtimeOption(parsed);
+        const dryRun = booleanOption(parsed, "dry-run");
+        const timeoutMs = boundedInteger(parsed, "timeout-ms", 86_400_000);
+        const maxAiCredits = creditLimit(parsed, runtime);
+        if (managed !== undefined)
+          throw new OutcomeError(
+            "UNAUTHORIZED",
+            "Managed workers cannot launch nested role stages",
+          );
+        const report = await runAgentStage(
+          {
+            role: role as WorkerRole,
+            runtime,
+            dryRun,
+            ...(issue === undefined ? {} : { issue }),
+            ...(pr === undefined ? {} : { pr }),
+            ...(namespace === undefined ? {} : { namespace }),
+            ...(timeoutMs === undefined ? {} : { timeoutMs }),
+            ...(maxAiCredits === undefined ? {} : { maxAiCredits }),
+            ...(options.signal === undefined ? {} : { signal: options.signal }),
+          },
+          await schedulerDependencies(role as WorkerRole),
+        );
+        if (report.execution === "failed" || laneFailed(report.observation)) {
+          return new OutcomeError(
+            "COMMAND_FAILED",
+            "Role stage failed; delivery is not asserted",
+            report,
+          ).outcome;
+        }
+        return success(
+          `Role stage ${report.execution}; delivery is not asserted`,
+          report,
+        );
+      }
+      if (action === "inspect") {
+        rejectUnknownOptions(parsed, []);
+        if (managed !== undefined)
+          throw new OutcomeError(
+            "UNAUTHORIZED",
+            "Managed workers cannot inspect supervisor state",
+          );
+        const lanes = await inspectManagedLanes(
+          await schedulerDependencies(undefined, "inspect"),
+          { localOnly: true },
+        );
+        return success(
+          "Local managed-lane scan completed; GitHub claims were not read",
+          { lanes, claimsRead: false },
+        );
+      }
+      if (action === "recover") {
+        rejectUnknownOptions(parsed, ["issue"]);
+        const issue = boundedInteger(parsed, "issue");
+        if (issue === undefined)
+          throw new OutcomeError("INVALID_INPUT", "--issue is required");
+        if (managed !== undefined)
+          throw new OutcomeError(
+            "UNAUTHORIZED",
+            "Managed workers cannot recover supervisor locks",
+          );
+        await recoverManagedLane(
+          issue,
+          await schedulerDependencies(undefined, "recover"),
+        );
+        return success(
+          "Abandoned local lane lock recovered; no worker was launched",
+          { issue },
+        );
+      }
+      rejectUnknownOptions(parsed, [
+        "issue",
+        "runtime",
+        "concurrency",
+        "max-steps",
+        "timeout-ms",
+        "worker-timeout-ms",
+        "max-ai-credits",
+        "dry-run",
+      ]);
+      const issues = issueList(parsed);
+      const runtime = runtimeOption(parsed);
+      const concurrency =
+        boundedInteger(parsed, "concurrency", maximumConcurrency) ?? 1;
+      const maxSteps = boundedInteger(parsed, "max-steps", 100) ?? 12;
+      const timeoutMs =
+        boundedInteger(parsed, "timeout-ms", 86_400_000) ?? 3_600_000;
+      const workerTimeoutMs =
+        boundedInteger(parsed, "worker-timeout-ms", 86_400_000) ?? 900_000;
+      const maxAiCredits = creditLimit(parsed, runtime);
+      const dryRun = booleanOption(parsed, "dry-run");
+      if (managed !== undefined)
+        throw new OutcomeError(
+          "UNAUTHORIZED",
+          "Managed workers cannot launch a supervisor",
+        );
+      const report = await operateRun(
+        {
+          issues,
+          runtime,
+          concurrency,
+          maxSteps,
+          timeoutMs,
+          workerTimeoutMs,
+          dryRun,
+          ...(maxAiCredits === undefined ? {} : { maxAiCredits }),
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
+        },
+        await schedulerDependencies("builder"),
+      );
+      const failures = report.lanes.filter(laneFailed).length;
+      const parked = report.lanes.filter(
+        (lane) => lane.status === "parked",
+      ).length;
+      return success(
+        `Supervisor scan completed: ${failures} lane failures, ${parked} parked; inspect individual lane outcomes`,
+        {
+          ...report,
+          ...(maxAiCredits === undefined
+            ? {}
+            : {
+                creditBudget: { scope: "per-worker", maxAiCredits },
+              }),
+        },
+      );
+    }
+
+    const selected = roleFor(parsed);
+    if (managed !== undefined) {
+      if (!(pipelineRoles as readonly string[]).includes(managed))
+        throw new OutcomeError("UNAUTHORIZED", "Unknown managed worker role");
+      if (
+        selected.human ||
+        (selected.protected &&
+          selected.role !== undefined &&
+          selected.role !== managed)
+      ) {
+        throw new OutcomeError(
+          "UNAUTHORIZED",
+          "Managed workers cannot assume another role or human authority",
+        );
+      }
+      await enforceManagedPolicy(argv, managed, environment);
+    }
+    const result = await execute(
+      argv,
+      options.cwd,
+      (managed as CredentialRole | undefined) ?? selected.role,
+      managed !== undefined || selected.required === true,
+    );
+    if (managed !== undefined)
+      await credential(managed as CredentialRole, true);
+    return result;
+  } catch (error) {
+    let redacted = error;
+    for (const resolved of credentials.values())
+      redacted = redactCredentialError(redacted, resolved);
+    throw redacted;
+  }
+}

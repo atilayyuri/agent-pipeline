@@ -264,7 +264,8 @@
       "properties": {
         "requireIndependentReview": {
           "default": true,
-          "type": "boolean"
+          "type": "boolean",
+          "const": true
         },
         "requireResolvedConversations": {
           "default": true,
@@ -384,7 +385,9 @@
     "deployment": {
       "default": {
         "evidenceChecks": [],
-        "healthChecks": []
+        "healthChecks": [],
+        "environment": "production",
+        "trustedActors": []
       },
       "type": "object",
       "properties": {
@@ -397,6 +400,19 @@
           }
         },
         "healthChecks": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "environment": {
+          "default": "production",
+          "type": "string",
+          "minLength": 1
+        },
+        "trustedActors": {
           "default": [],
           "type": "array",
           "items": {
@@ -416,7 +432,8 @@
       "properties": {
         "requireHumanAuthorization": {
           "default": true,
-          "type": "boolean"
+          "type": "boolean",
+          "const": true
         },
         "authorizationLabel": {
           "default": "release:authorized",

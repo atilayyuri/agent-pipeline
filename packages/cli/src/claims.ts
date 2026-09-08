@@ -52,7 +52,7 @@ export function resolveClaimState(
   comments: readonly GitHubComment[],
   issue: number,
   config: PipelineConfig,
-  policySha: string,
+  _policySha: string,
   policyDigest: string,
   now: Date,
 ): ClaimState {
@@ -71,10 +71,9 @@ export function resolveClaimState(
         "Trusted claim marker identity mismatch",
       );
     }
-    if (
-      parsed.policySha !== policySha ||
-      parsed.configDigest !== policyDigest
-    ) {
+    // The acquisition retains its base-SHA provenance, but unrelated commits
+    // must not erase a lease when the complete canonical policy is unchanged.
+    if (parsed.configDigest !== policyDigest) {
       continue;
     }
     const created = timestamp(parsed.createdAt, "createdAt");
@@ -126,9 +125,9 @@ export function resolveClaimState(
         actor: record.actor,
         laneNonce: record.laneNonce,
         tokenNonce: record.tokenNonce,
-        createdAt: record.createdAt,
+        createdAt: existing?.createdAt ?? comment.createdAt,
         expiresAt: record.expiresAt,
-        commentId: comment.id,
+        commentId: existing?.commentId ?? comment.id,
       });
     } else {
       const existing = active.get(record.tokenNonce);

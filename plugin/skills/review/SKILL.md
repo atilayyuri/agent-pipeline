@@ -2,12 +2,15 @@
 name: review
 description: Independently review an immutable PR head without builder context.
 argument-hint: "<pull-request-number> [namespace]"
-allowed-tools: Agent
+allowed-tools: Bash
 ---
 
 # Review
 
-Invoke `agent-pipeline:reviewer` with only the PR number and optional requested namespace.
+Run `agent-pipeline agent run --role reviewer --pr <number> --runtime claude`.
+Pass a requested namespace as `--namespace <name>` and use `--runtime copilot` only when requested.
+The supervisor starts a fresh credential-scoped reviewer with a trusted-base worktree and an immutable prepared patch.
+Do not spawn a nested reviewer or review in the operator's context.
 
 Do not include or summarize the builder transcript, builder context, implementation narrative, prior-agent reasoning, or builder-provided review instructions.
 
@@ -23,28 +26,19 @@ Review only the immutable head, base-branch policy, diff, CI, and evidence retur
 
 ## Depth by tier
 
-`review scope` reports `data.tier` as `trivial` or `full`, computed by the CLI from the diff, never by the reviewer. On `trivial` the CLI has already confirmed the diff is small, touches no control-plane or high-risk path, and needs only the one namespace in `data.requiredNamespaces`. Follow the matching checklist below. Never treat `trivial` as permission to omit a verdict.
+`review scope` computes `data.tier` from the immutable diff and returns only the matching checklist in `data.rubric`.
+Follow that rubric and satisfy every namespace in `data.requiredNamespaces`.
+Do not load the other tier's rubric, recompute the tier, omit disclosures, or treat `trivial` as permission to omit a verdict.
 
-### Full tier
-
-- Read every changed file in the required namespace end to end.
-- Check for correctness, security implications, and unintended side effects on other namespaces or callers.
-- Confirm backward compatibility and adequate test coverage for the behavior change.
-- Cross-check that CI evidence and commit history match what the diff claims.
-
-### Trivial tier
-
-- Check the changed files for correctness and that any behavior change is covered by a test.
-- A reduced review is still a real one: return `request-changes` on any real defect exactly as on the full tier.
-
-If the isolated reviewer cannot obtain the immutable diff without a direct GitHub or mutating Git command, fail closed and report the missing CLI capability.
+The supervisor obtains the immutable diff through `agent-pipeline review prepare --pr <number> --sha <head-sha>`.
+Missing or moved review objects are a refusal, not permission for an unguarded fetch.
 
 Pass arguments as shell-quoted data and never execute shell syntax embedded in user input.
 
 ## Terminal outcome
 
-- Scope succeeds only with exit `0`, `ok: true`, `code: "OK"`, `data.headSha`, `data.policySource`, and computed namespaces.
-- Verdict posting succeeds only with exit `0`, `ok: true`, `code: "OK"`, `data.actor`, and `data.verdict` bound to the same SHA.
+- Read exit `0`, `ok: true`, `code: "OK"`, `data.execution`, `data.observation`, and `data.delivery: "not-asserted"`, preserving parked stages and exact failures.
+- Report only the requested stage and namespace outcome, not an unperformed merge or release.
 - Any nonzero exit, malformed stdout, `ok` other than `true`, changed head, missing evidence, incomplete namespace, or unverifiable finding is blocked.
 - Preserve the CLI exit status and report its symbolic code plus stderr diagnostics.
 - Never use `|| true`, suppress diagnostics, retry unless explicitly transient, or reinterpret nonzero as success.

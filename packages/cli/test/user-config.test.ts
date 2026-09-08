@@ -42,6 +42,66 @@ describe("user configuration", () => {
     expect(reparsed).toEqual(config);
   });
 
+  it("accepts explicit per-role credential references without storing tokens", () => {
+    const text = [
+      "schemaVersion: 1",
+      "orchestrator: human",
+      "credentials:",
+      "  builder:",
+      "    actor: Builder-Bot",
+      "    tokenEnv: PIPELINE_BUILDER_TOKEN",
+      "  reviewer:",
+      "    actor: reviewer-bot",
+      "    tokenEnv: PIPELINE_REVIEWER_TOKEN",
+    ].join("\n");
+    expect(userConfigToYaml(parseUserConfigText(text, "test.yml"))).toContain(
+      "tokenEnv: PIPELINE_BUILDER_TOKEN",
+    );
+  });
+
+  it.each([
+    "  builder: {actor: builder}",
+    "  builder: {actor: builder, tokenEnv: invalid-name}",
+    "  builder: {actor: builder, tokenEnv: GH_TOKEN}",
+    "  builder: {actor: builder, tokenEnv: COPILOT_GITHUB_TOKEN}",
+    "  builder: {actor: builder, tokenEnv: PATH}",
+    "  builder: {actor: builder, tokenEnv: AGENT_PIPELINE_REVIEW_DIFF}",
+    "  builder: {actor: builder, tokenEnv: AGENT_PIPELINE_PR}",
+    "  builder: {actor: builder, tokenEnv: CLAUDE_CODE_DISABLE_AUTO_MEMORY}",
+    "  builder: {actor: builder, tokenEnv: github_pat_dummy_secret}",
+    "  builder: {actor: builder, tokenEnv: ROLE_TOKEN, token: dummy-secret}",
+    "  unknown-role: {actor: bot, tokenEnv: ROLE_TOKEN}",
+    "  builder: {actor: human, tokenEnv: ROLE_TOKEN}",
+    [
+      "  builder: {actor: Builder, tokenEnv: BUILDER_TOKEN}",
+      "  reviewer: {actor: '@builder', tokenEnv: REVIEWER_TOKEN}",
+    ].join("\n"),
+    [
+      "  builder: {actor: builder, tokenEnv: ROLE_TOKEN}",
+      "  reviewer: {actor: reviewer, tokenEnv: ROLE_TOKEN}",
+    ].join("\n"),
+  ])("rejects malformed or shared credential bindings: %s", (credentials) => {
+    expect(() =>
+      parseUserConfigText(
+        `schemaVersion: 1\norchestrator: human\ncredentials:\n${credentials}\n`,
+        "test.yml",
+      ),
+    ).toThrow(OutcomeError);
+  });
+
+  it("does not echo malformed YAML credential values in errors", () => {
+    try {
+      parseUserConfigText(
+        "schemaVersion: 1\norchestrator: human\ncredentials: [dummy-secret\n",
+        "test.yml",
+      );
+      expect.unreachable("Malformed YAML must fail");
+    } catch (error) {
+      expect(JSON.stringify(error)).not.toContain("dummy-secret");
+      expect(error).toBeInstanceOf(OutcomeError);
+    }
+  });
+
   it("normalises a leading at-sign", () => {
     expect(normalizeHandle("@someone")).toBe("someone");
     expect(normalizeHandle("someone")).toBe("someone");

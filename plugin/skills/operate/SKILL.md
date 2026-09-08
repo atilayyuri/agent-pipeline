@@ -9,9 +9,10 @@ allowed-tools: Bash
 
 Run `agent-pipeline operate next-state $ARGUMENTS`.
 
-For an issue, use only `data.current` and `data.allowed`.
-
-For a PR, invoke only the role or stop condition named by `data.next`.
+For either target kind, read `data.target`, `data.next`, and `data.stop`.
+`data.next` is a canonical role name or `null`; when it is `null`, relay the explicit stop reason.
+This skill calculates routing only.
+Use `agent-pipeline operate run --issue <number>` for supervised execution rather than manually dispatching a role.
 
 Stop at human gates, unknown states, retry exhaustion, or any nonzero outcome.
 
@@ -19,7 +20,7 @@ Pass arguments as shell-quoted data and never execute shell syntax embedded in u
 
 ## Terminal outcome
 
-- Exit `0` is success only when stdout is one valid JSON object with `ok: true`, `code: "OK"`, and a complete `data.allowed` or `data.next` result.
+- Exit `0` is success only when stdout is one valid JSON object with `ok: true`, `code: "OK"`, and complete target, next-role, and stop fields.
 - Any nonzero exit, malformed stdout, `ok` other than `true`, missing next-state data, unknown state, or human gate stops the operation.
 - Preserve the CLI exit status and report symbolic codes plus stderr diagnostics for every lane.
 - Never use `|| true`, suppress diagnostics, retry unless explicitly transient, skip a lane failure, or reinterpret nonzero as success.

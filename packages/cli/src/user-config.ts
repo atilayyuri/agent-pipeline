@@ -7,6 +7,57 @@ import { OutcomeError } from "./outcome.js";
 
 const handleSchema = z.string().regex(/^@?[A-Za-z0-9][A-Za-z0-9-]{0,38}$/);
 
+export const pipelineRoles = [
+  "triager",
+  "planner",
+  "plan-checker",
+  "builder",
+  "reviewer",
+  "ci-healer",
+  "shipper",
+  "deployer",
+  "releaser",
+] as const;
+
+export type PipelineRole = (typeof pipelineRoles)[number];
+export type CredentialRole = PipelineRole | "operator" | "orchestrator";
+
+const reservedTokenEnvironment =
+  /^(?:GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN|GH_HOST|GH_CONFIG_DIR|GIT_.*|COPILOT_.*|CLAUDE_.*|ANTHROPIC_.*|OPENAI_.*|AWS_.*|AZURE_.*|GOOGLE_.*|VERTEX_.*|NODE_.*|PATH|HOME|SHELL|USER|LOGNAME|TMPDIR|TMP|TEMP|XDG_.*|LANG|LC_.*|TERM|COLORTERM|NO_COLOR|CI|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|SSL_CERT_FILE|SSL_CERT_DIR|AGENT_PIPELINE_(?:ROLE|CONFIG_HOME|DECISIONS|ISSUE|PR|LANE_NONCE|WORKTREE|BUNDLE_ROOT|REVIEW_DIRECTORY|REVIEW_DIFF|MANAGED.*|WORKER.*))$/i;
+
+const credentialReferenceSchema = z
+  .object({
+    actor: handleSchema,
+    tokenEnv: z
+      .string()
+      .regex(/^[A-Za-z_][A-Za-z0-9_]*$/)
+      .refine((name) => !/^(?:gh[pousr]_|github_pat_)/i.test(name), {
+        message:
+          "Reference an environment variable name; do not place a token in user configuration",
+      })
+      .refine((name) => !reservedTokenEnvironment.test(name), {
+        message:
+          "Use a role-specific environment variable, not a runtime or service authentication variable",
+      }),
+  })
+  .strict();
+
+const credentialsSchema = z
+  .object({
+    triager: credentialReferenceSchema.optional(),
+    planner: credentialReferenceSchema.optional(),
+    "plan-checker": credentialReferenceSchema.optional(),
+    builder: credentialReferenceSchema.optional(),
+    reviewer: credentialReferenceSchema.optional(),
+    "ci-healer": credentialReferenceSchema.optional(),
+    shipper: credentialReferenceSchema.optional(),
+    deployer: credentialReferenceSchema.optional(),
+    releaser: credentialReferenceSchema.optional(),
+    operator: credentialReferenceSchema.optional(),
+    orchestrator: credentialReferenceSchema.optional(),
+  })
+  .strict();
+
 const projectSchema = z
   .object({
     repository: z.string().regex(/^[^/\s]+\/[^/\s]+$/),
@@ -21,6 +72,7 @@ export const UserConfigSchema = z
     orchestrator: handleSchema,
     globalDecisions: z.string().min(1).optional(),
     projects: z.array(projectSchema).default([]),
+    credentials: credentialsSchema.optional(),
   })
   .strict()
   .superRefine((value, refinement) => {
@@ -32,10 +84,40 @@ export const UserConfigSchema = z
         message: "A repository may appear only once in the project registry",
       });
     }
+    const actors = new Set<string>();
+    const bindings = new Set<string>();
+    for (const [role, credential] of Object.entries(value.credentials ?? {})) {
+      if (credential === undefined) continue;
+      const actor = normalizeHandle(credential.actor).toLowerCase();
+      if (
+        actors.has(actor) ||
+        (role !== "operator" &&
+          role !== "orchestrator" &&
+          actor === normalizeHandle(value.orchestrator).toLowerCase())
+      ) {
+        refinement.addIssue({
+          code: "custom",
+          path: ["credentials", role, "actor"],
+          message:
+            "Autonomous roles and the human orchestrator must use distinct GitHub actors",
+        });
+      }
+      if (bindings.has(credential.tokenEnv)) {
+        refinement.addIssue({
+          code: "custom",
+          path: ["credentials", role, "tokenEnv"],
+          message:
+            "Each role must use a distinct credential environment binding",
+        });
+      }
+      actors.add(actor);
+      bindings.add(credential.tokenEnv);
+    }
   });
 
 export type UserConfig = z.infer<typeof UserConfigSchema>;
 export type UserProject = z.infer<typeof projectSchema>;
+export type RoleCredentialReference = z.infer<typeof credentialReferenceSchema>;
 
 export const userConfigJsonSchema = z.toJSONSchema(UserConfigSchema, {
   target: "draft-2020-12",
@@ -72,10 +154,14 @@ export function parseUserConfigText(text: string, source: string): UserConfig {
       maxAliasCount: 20,
       strict: true,
       uniqueKeys: true,
+      prettyErrors: false,
     });
   } catch (error) {
     throw new OutcomeError("CONFIG_INVALID", `Invalid YAML in ${source}`, {
-      detail: error instanceof Error ? error.message : String(error),
+      detail:
+        error instanceof YAML.YAMLParseError
+          ? { code: error.code, position: error.pos }
+          : "Could not parse user configuration",
     });
   }
   const result = UserConfigSchema.safeParse(document);
@@ -87,7 +173,10 @@ export function parseUserConfigText(text: string, source: string): UserConfig {
         issues: result.error.issues.map((issue) => ({
           path: issue.path.join("."),
           code: issue.code,
-          message: issue.message,
+          message:
+            issue.code === "unrecognized_keys"
+              ? "Unrecognized configuration field"
+              : issue.message,
         })),
       },
     );

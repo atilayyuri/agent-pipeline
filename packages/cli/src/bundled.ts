@@ -21,17 +21,41 @@ export type BundledDoc = keyof typeof bundledDocs;
 async function isDirectory(target: string): Promise<boolean> {
   try {
     return (await stat(target)).isDirectory();
-  } catch {
-    return false;
+  } catch (error) {
+    if (isMissing(error)) return false;
+    throw error;
   }
 }
 
 async function isFile(target: string): Promise<boolean> {
   try {
     return (await stat(target)).isFile();
-  } catch {
-    return false;
+  } catch (error) {
+    if (isMissing(error)) return false;
+    throw error;
   }
+}
+
+function isMissing(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    "code" in error &&
+    (error.code === "ENOENT" || error.code === "ENOTDIR")
+  );
+}
+
+function isSourceRoot(candidate: string, from: string): boolean {
+  const relative = path.relative(candidate, from);
+  return (
+    relative === "" ||
+    ["src", "dist"].some((directory) => {
+      const modulePath = path.join("packages", "cli", directory);
+      return (
+        relative === modulePath ||
+        relative.startsWith(`${modulePath}${path.sep}`)
+      );
+    })
+  );
 }
 
 /**
@@ -40,24 +64,33 @@ async function isFile(target: string): Promise<boolean> {
  *
  * **The walk stops at a `node_modules` boundary.** When the CLI is installed as
  * a dependency its module path is `<project>/node_modules/@scope/cli/dist`, and
- * escaping that boundary would find the HOST PROJECT's files and serve them as
- * the pipeline's own. Stopping means an installed copy finds nothing and says
- * so, rather than confidently reporting a target repository's own document as
- * the pipeline's contract.
+ * escaping that boundary would serve the HOST PROJECT's files as the pipeline's
+ * own. Unpacked distributions also reject arbitrary parent contracts. Only the
+ * pipeline's packages/cli source/build layout takes precedence over its private
+ * bundle, so source installers can refresh the decision corpus independently.
  */
 export async function discoverBundledRoot(
   from: string,
   marker = bundledDocs.agents,
 ): Promise<string | undefined> {
   let current = from;
+  let bundled: string | undefined;
   for (let depth = 0; depth < 12; depth += 1) {
-    if (path.basename(current) === "node_modules") return undefined;
-    if (await isFile(path.join(current, marker))) return current;
+    if (path.basename(current) === "node_modules") return bundled;
+    if (
+      isSourceRoot(current, from) &&
+      (await isFile(path.join(current, marker)))
+    )
+      return current;
+    const candidate = path.join(current, "bundle");
+    if (bundled === undefined && (await isFile(path.join(candidate, marker)))) {
+      bundled = candidate;
+    }
     const parent = path.dirname(current);
     if (parent === current) break;
     current = parent;
   }
-  return undefined;
+  return bundled;
 }
 
 /** The same walk, for a directory marker such as the decision corpus. */
@@ -66,15 +99,21 @@ export async function discoverBundledDirectory(
   marker: string,
 ): Promise<string | undefined> {
   let current = from;
+  let bundled: string | undefined;
   for (let depth = 0; depth < 12; depth += 1) {
-    if (path.basename(current) === "node_modules") return undefined;
+    if (path.basename(current) === "node_modules") return bundled;
     const candidate = path.join(current, marker);
-    if (await isDirectory(candidate)) return candidate;
+    if (isSourceRoot(current, from) && (await isDirectory(candidate)))
+      return candidate;
+    const packaged = path.join(current, "bundle", marker);
+    if (bundled === undefined && (await isDirectory(packaged))) {
+      bundled = packaged;
+    }
     const parent = path.dirname(current);
     if (parent === current) break;
     current = parent;
   }
-  return undefined;
+  return bundled;
 }
 
 export function moduleDirectory(): string {

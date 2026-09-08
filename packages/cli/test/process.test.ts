@@ -1,7 +1,110 @@
+import { readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
 import { NodeProcessRunner } from "../src/process.js";
+import { cleanup, workspace } from "./helpers.js";
+
+async function isRunning(pid: number): Promise<boolean> {
+  try {
+    process.kill(pid, 0);
+    if (process.platform === "linux") {
+      const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+      return !/\) Z /.test(stat);
+    }
+    return true;
+  } catch (error) {
+    if (
+      ["ESRCH", "ENOENT"].includes((error as NodeJS.ErrnoException).code ?? "")
+    )
+      return false;
+    throw error;
+  }
+}
+
+async function killFixturePids(file: string): Promise<void> {
+  let pids: number[];
+  try {
+    pids = JSON.parse(await readFile(file, "utf8")) as number[];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  for (const pid of pids) {
+    if (await isRunning(pid)) process.kill(pid, "SIGKILL");
+  }
+}
 
 describe("process runner", () => {
+  it.each(["timeout", "exited", "abort", "overflow"] as const)(
+    "kills descendants holding inherited pipes after %s",
+    async (completion) => {
+      const directory = await workspace("process-tree");
+      const pidFile = path.join(directory, "pids.json");
+      const script = path.join(directory, "parent.cjs");
+      await writeFile(
+        script,
+        [
+          "const { spawn } = require('node:child_process');",
+          "const { writeFileSync } = require('node:fs');",
+          `const child = spawn(process.execPath, ['-e', ${JSON.stringify(
+            "process.on('SIGTERM', () => {}); process.send('ready'); setInterval(() => {}, 1000);",
+          )}], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });`,
+          "child.on('message', () => {",
+          `  writeFileSync(process.argv[2], JSON.stringify([process.pid, child.pid]));`,
+          completion === "exited"
+            ? "  process.exit(0);"
+            : completion === "overflow"
+              ? "  setInterval(() => process.stdout.write('x'.repeat(4096)), 1);"
+              : "  setInterval(() => {}, 1000);",
+          "});",
+        ].join("\n"),
+      );
+      let guard: NodeJS.Timeout | undefined;
+      const controller = new AbortController();
+      try {
+        const running = Promise.race([
+          new NodeProcessRunner().run({
+            command: process.execPath,
+            args: [script, pidFile],
+            ...(completion === "timeout" ? { timeoutMs: 500 } : {}),
+            ...(completion === "overflow" ? { maxOutputBytes: 1_024 } : {}),
+            signal: controller.signal,
+          }),
+          new Promise<never>((_, reject) => {
+            guard = setTimeout(
+              () => reject(new Error("Process tree kept inherited pipes open")),
+              4_000,
+            );
+          }),
+        ]);
+        if (completion === "abort") {
+          await expect.poll(async () => readFile(pidFile, "utf8")).toBeTruthy();
+          controller.abort();
+        }
+        if (completion === "abort" || completion === "overflow") {
+          await expect(running).rejects.toThrow(
+            completion === "abort" ? "cancelled" : "output exceeded limit",
+          );
+        } else {
+          const response = await running;
+          expect(response.timedOut).toBe(completion === "timeout");
+          if (completion === "exited") expect(response.exitCode).toBe(0);
+        }
+        const pids = JSON.parse(await readFile(pidFile, "utf8")) as number[];
+        await expect
+          .poll(async () => Promise.all(pids.map(isRunning)))
+          .toEqual([false, false]);
+      } finally {
+        if (guard !== undefined) clearTimeout(guard);
+        controller.abort();
+        await killFixturePids(pidFile);
+        await cleanup(directory);
+      }
+    },
+    10_000,
+  );
+
   it("executes argv without an implicit shell", async () => {
     const runner = new NodeProcessRunner();
     const response = await runner.run({
@@ -26,6 +129,21 @@ describe("process runner", () => {
     expect(response.exitCode).not.toBe(0);
   });
 
+  it("reports the final signal when a timed-out process ignores SIGTERM", async () => {
+    const response = await new NodeProcessRunner().run({
+      command: process.execPath,
+      args: [
+        "-e",
+        "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)",
+      ],
+      timeoutMs: 500,
+    });
+    expect(response).toMatchObject({
+      timedOut: true,
+      signal: "SIGKILL",
+    });
+  });
+
   it("does not inherit secrets outside the explicit environment allowlist", async () => {
     const runner = new NodeProcessRunner();
     const previous = process.env.AGENT_PIPELINE_TEST_SECRET;
@@ -44,5 +162,129 @@ describe("process runner", () => {
       if (previous === undefined) delete process.env.AGENT_PIPELINE_TEST_SECRET;
       else process.env.AGENT_PIPELINE_TEST_SECRET = previous;
     }
+  });
+
+  it("keeps explicit concurrent role environments separate", async () => {
+    const runner = new NodeProcessRunner();
+    const before = process.env.GH_TOKEN;
+    const responses = await Promise.all(
+      ["builder", "reviewer"].map((role) =>
+        runner.run({
+          command: process.execPath,
+          args: [
+            "-e",
+            "setTimeout(() => process.stdout.write(process.env.GH_TOKEN === process.argv[1] ? 'assigned' : 'wrong'), 20)",
+            `dummy-${role}`,
+          ],
+          env: { GH_TOKEN: `dummy-${role}` },
+          inheritEnv: ["GH_TOKEN"],
+        }),
+      ),
+    );
+    expect(responses.map((response) => response.stdout)).toEqual([
+      "assigned",
+      "assigned",
+    ]);
+    expect(process.env.GH_TOKEN === before).toBe(true);
+  });
+
+  it("does not start an already cancelled request", async () => {
+    const controller = new AbortController();
+    controller.abort("do not include arbitrary abort reasons in diagnostics");
+    await expect(
+      new NodeProcessRunner().run({
+        command: "nonexistent-process",
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow("Process was cancelled");
+  });
+
+  it("reports the managed process-group leader synchronously before stdin delivery", async () => {
+    let spawnedPid: number | undefined;
+    const running = new NodeProcessRunner().run({
+      command: process.execPath,
+      args: [
+        "-e",
+        "process.stdin.resume(); process.stdin.on('end', () => process.stdout.write(String(process.pid)));",
+      ],
+      input: "go",
+      onSpawn(pid) {
+        spawnedPid = pid;
+      },
+    });
+    try {
+      expect(spawnedPid).toBeGreaterThan(0);
+      expect((await running).stdout).toBe(String(spawnedPid));
+    } finally {
+      await running;
+    }
+  });
+
+  it("terminates the group if recording the spawned PID fails", async () => {
+    let spawnedPid: number | undefined;
+    await expect(
+      new NodeProcessRunner().run({
+        command: process.execPath,
+        args: ["-e", "setInterval(() => {}, 1000)"],
+        timeoutMs: 1_000,
+        onSpawn(pid) {
+          spawnedPid = pid;
+          throw new Error("Could not persist fixture process identity");
+        },
+      }),
+    ).rejects.toThrow("Could not persist fixture process identity");
+    expect(spawnedPid).toBeGreaterThan(0);
+    await expect.poll(() => isRunning(spawnedPid!)).toBe(false);
+  });
+
+  it("handles a child that exits without reading a large stdin", async () => {
+    const response = await new NodeProcessRunner().run({
+      command: process.execPath,
+      args: ["-e", "process.exit(0)"],
+      input: "x".repeat(8 * 1024 * 1024),
+    });
+    expect(response.exitCode).toBe(0);
+  });
+
+  it("preserves multibyte output across chunks", async () => {
+    const response = await new NodeProcessRunner().run({
+      command: process.execPath,
+      args: [
+        "-e",
+        "process.stdout.write(Buffer.from([0xe2])); setTimeout(() => process.stdout.write(Buffer.from([0x82, 0xac])), 20)",
+      ],
+    });
+    expect(response.stdout).toBe("€");
+  });
+
+  it("cleans timeouts and cancellation listeners after completion", async () => {
+    const controller = new AbortController();
+    const response = await new NodeProcessRunner().run({
+      command: process.execPath,
+      args: ["-e", "process.stdout.write('finished')"],
+      timeoutMs: 100,
+      signal: controller.signal,
+    });
+    controller.abort();
+    await delay(120);
+    expect(response).toMatchObject({
+      exitCode: 0,
+      stdout: "finished",
+      timedOut: false,
+    });
+  });
+
+  it("reports spawn failure without waiting for a timeout", async () => {
+    let reportedPid: number | undefined;
+    await expect(
+      new NodeProcessRunner().run({
+        command: "agent-pipeline-nonexistent-process-fixture",
+        timeoutMs: 10_000,
+        onSpawn(pid) {
+          reportedPid = pid;
+        },
+      }),
+    ).rejects.toThrow("ENOENT");
+    expect(reportedPid).toBeUndefined();
   });
 });

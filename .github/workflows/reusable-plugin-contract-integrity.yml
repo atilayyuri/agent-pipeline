@@ -120,6 +120,13 @@ jobs:
           console.log(`Validated ${schemas.length} published contract schema(s).`);
           NODE
 
+      - name: Exercise the installed release package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          pnpm --filter @ai-native-pipeline/cli prepack
+          pnpm --filter @ai-native-pipeline/cli smoke:package
+
       - name: Ensure validation did not mutate tracked files
         shell: bash
         run: |

@@ -2,16 +2,15 @@
 name: ship
 description: Verify all live merge gates and ask the sole shipper role to merge safely.
 argument-hint: "<pull-request-number>"
-context: fork
-agent: agent-pipeline:shipper
-background: false
+allowed-tools: Bash
 ---
 
 # Ship
 
-Run `agent-pipeline ship check --pr $ARGUMENTS`.
-
-Use the returned `data.sha` for `agent-pipeline ship enqueue --pr $ARGUMENTS --sha <full-sha> [--dry-run]`.
+Run `agent-pipeline agent run --role shipper --pr <number> --runtime claude`.
+Use `--runtime copilot` only when requested.
+The supervisor starts a fresh worker with the sole shipper credential.
+Do not spawn a nested shipper or substitute the operator's identity.
 
 The CLI alone rechecks the live head SHA, namespaced verdicts, CI, evidence digest, approvals, conversations, control-plane policy, branch protection, and merge queue.
 
@@ -21,8 +20,8 @@ Pass arguments as shell-quoted data and never execute shell syntax embedded in u
 
 ## Terminal outcome
 
-- Check succeeds only with exit `0`, `ok: true`, `code: "OK"`, `data.sha`, `data.evidenceDigest`, and `data.namespaces`.
-- Enqueue succeeds only with exit `0`, `ok: true`, `code: "OK"`, the same `data.sha`, `data.actor`, and `data.strategy`.
+- Read exit `0`, `ok: true`, `code: "OK"`, `data.execution`, `data.observation`, and `data.delivery: "not-asserted"`, preserving parked or failed outcomes.
+- Queued merge is not completed merge, and neither is production deployment or release.
 - Any nonzero exit, malformed stdout, `ok` other than `true`, stale head, missing gate, unresolved conversation, or unavailable protection is blocked.
 - Preserve the CLI exit status and report its symbolic code plus stderr diagnostics.
 - Never use `|| true`, suppress diagnostics, retry unless explicitly transient, bypass protection, or reinterpret nonzero as success.

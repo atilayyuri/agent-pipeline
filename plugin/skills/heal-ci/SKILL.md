@@ -1,28 +1,24 @@
 ---
 name: heal-ci
-description: Classify and repair a failed CI lane within bounded policy.
+description: Launch an isolated CI healer for a policy-approved transient retry.
 argument-hint: "<pull-request-number>"
-context: fork
-agent: agent-pipeline:ci-healer
-background: false
+allowed-tools: Bash
 ---
 
 # Heal CI
 
-Run `agent-pipeline heal-ci inspect --pr $ARGUMENTS`.
-
-If and only if `data.classification` is `rerunnable`, rerun an eligible workflow with `agent-pipeline heal-ci rerun --pr $ARGUMENTS --run-id <id> [--dry-run]`.
-
-Return `builder` classifications to the build repair lane and park `human` classifications.
-
-Record new evidence against the new head SHA through the CLI.
+Run `agent-pipeline agent run --role ci-healer --pr <number> --runtime claude`.
+Use `--runtime copilot` only when requested.
+The supervisor starts a fresh credential-scoped healer only when deterministic routing permits it.
+The worker may rerun an eligible transient failure, not edit code or impersonate the builder.
+Deterministic failures return to the builder; human or indeterminate recovery states stay parked.
 
 Pass arguments as shell-quoted data and never execute shell syntax embedded in user input.
 
 ## Terminal outcome
 
-- Inspection succeeds only with exit `0`, `ok: true`, `code: "OK"`, `data.sha`, and `data.classification`.
-- Rerun succeeds only with exit `0`, `ok: true`, `code: "OK"`, `data.runId`, and `data.attempt`.
+- Read exit `0`, `ok: true`, `code: "OK"`, `data.execution`, `data.observation`, and `data.delivery: "not-asserted"`, preserving parked or failed outcomes.
+- A requested rerun is not a successful workflow run.
 - Any nonzero exit, malformed stdout, `ok` other than `true`, unknown failure, exhausted retry budget, stale head, or missing evidence is blocked or parked.
 - Preserve every CLI exit status and report symbolic codes plus stderr diagnostics.
 - Never use `|| true`, suppress diagnostics, retry outside the explicit CLI allowance, or reinterpret nonzero as success.

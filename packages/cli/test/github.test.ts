@@ -26,6 +26,7 @@ describe("GitHub adapter contracts", () => {
       baseSha: "b".repeat(40),
     });
     expect(runner.requests[0]?.command).toBe("gh");
+    expect(runner.requests[0]?.githubAuth).toBe(true);
     expect(runner.requests[0]?.args).toEqual([
       "api",
       "repos/owner/repo/pulls/9",

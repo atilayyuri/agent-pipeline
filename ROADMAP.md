@@ -31,12 +31,14 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | — | Operator skills: `grilling`, `graduate`, `adr`, `handoff` | ADR 0004 |
 | — | Renewable claims; a lapsed claim is a proven negative | ADR 0005 |
 | — | `board`: cross-project readout, unreachable ≠ empty | ADR 0006 amendment |
-| — | `orchestrator` shell: drives what it is handed, reports once | ADR 0006 amendment |
+| - | CLI supervisor replaces the prompt-driven orchestrator shell | ADR 0010 |
 | — | Opt-in trivial tier, default-deny | ADR 0008 |
 | — | Three entry points: README, OPERATOR, AGENTS | — |
 | #3 | This repository verifies its own pull requests, green on PR #2 | roadmap item 1 |
 | #4 | `repository doctor` reads what GitHub actually enforces | roadmap item 2, ADR 0007 amendment |
 | #5 | `onboard` writes an `AGENTS.md` into the target repository | roadmap item 3 |
+| #7 | Bounded parallel independent lanes, fresh Claude/Copilot workers, scoped credentials | ADR 0010 |
+| #9 | Only the selected review rubric is loaded; issue contract and deviations remain visible | ADR 0009 implementation correction |
 
 ---
 
@@ -60,27 +62,18 @@ Today a broken-down epic produces one pull request per child. That means one CI 
 
 Children land as commits on one branch; the repair loop stays local and never leaves the machine.
 
-### 3. Parallel lane dispatch
-
-[#7](https://github.com/atilayyuri/agent-pipeline/issues/7)
-
-The orchestrator drives one lane at a time. Concurrency is what makes handing over a batch fast rather than merely unattended.
-
-**Deliberately after item 2**, because parallel dispatch over one-pull-request-per-child multiplies the cost that item 4 removes.
-
-### 4. Scheduled sweep for abandoned work
+### 3. Scheduled sweep for abandoned work
 
 [#8](https://github.com/atilayyuri/agent-pipeline/issues/8)
 
 `board --claims` can already find a lapsed claim, but only when someone asks. Nothing notices on its own, so an abandoned lane sits until a person happens to look.
 
-**Blocked on a token scope.** It needs a scheduled GitHub Actions workflow, and the token in use lacks `workflow`, so the file cannot be pushed. Same blocker as the CI workflow on [#3](https://github.com/atilayyuri/agent-pipeline/issues/3): `gh auth refresh -h github.com -s workflow` clears both.
+`operate inspect` and explicit `operate recover` cover local managed-lane inspection and guarded recovery.
+They do not complete this issue's scheduled cross-project sweep, aged-park reporting, or durable announcement deduplication.
+No background service or schedule is installed implicitly.
 
-### 5. Shorter prompts for a trivial review
-
-[#9](https://github.com/atilayyuri/agent-pipeline/issues/9)
-
-The trivial tier reduces how many reviews run. It does not yet reduce what each one reads. Explicitly out of scope in [ADR 0008](.decisions/0008-a-small-low-risk-diff-is-reviewed-under-one-namespace-never-none.md) and tracked here.
+Bounded parallel dispatch moved ahead of assembly through the operator ruling in [ADR 0010](.decisions/0010-deterministic-supervisors-and-isolated-role-workers.md).
+Independent lanes still pay one PR and associated CI work each; this does not claim the savings of epic assembly.
 
 ---
 
@@ -111,6 +104,7 @@ Not code, so not on the numbered list. Two setup steps, both one-time:
 
 - [ ] Write `~/.config/agent-pipeline/config.yml` listing your projects, so `board` sees more than the folder you are standing in. Shape is in [OPERATOR.md](OPERATOR.md).
 - [ ] Turn on `trivialTier` in one project and watch what it classifies, before handing over a batch.
+- [ ] Provision distinct role credentials and an appropriate execution boundary before managed work; see [managed runtime operations](docs/operations/managed-runtime.md).
 
 ## A note on pushing workflow files
 
@@ -123,8 +117,8 @@ optional rather than required.
 
 ## Picking this up in a fresh session
 
-Long sessions are the expensive part. Cost is dominated by the context resident in a session, not
-by the size of the task, so a new session per item is cheaper than one session that does several.
+Fresh worker sessions provide context and identity separation.
+Whether they are cheaper depends on measured runtime usage, prompt caching, model pricing, and the workload; session length alone does not establish that result.
 
 To resume cold, in a new session, with no history:
 
@@ -133,9 +127,9 @@ To resume cold, in a new session, with no history:
 3. Pick the top item under **Next**, read its issue, and build only that.
 4. Open one pull request for it. CI verifies it now.
 
-**Nothing here is a blocker.** The pipeline works today: onboard a project, file work, hand it over
-with `orchestrate`, watch the board. Every remaining item is an improvement, and two of them only
-pay off at a volume that is not here yet.
+**Feature gaps do not waive setup or safety gates.**
+The engine can be installed without role credentials, but managed execution then stops rather than reusing the operator's identity.
+Onboard the target adapter, configure the identities and external protections, and distinguish terminal work from parked lanes in the report.
 
 **Push workflow files over SSH.** The OAuth token lacks `workflow` scope; SSH is not OAuth-scoped.
 

@@ -303,6 +303,45 @@ describe("lane claim resolution", () => {
     expect(live[0]!.expiresAt).toBe("2026-08-19T10:29:00.000Z");
   });
 
+  it("preserves an active claim across base advancement only when canonical policy is unchanged", () => {
+    const config = testConfig();
+    const record = claim(
+      "builder",
+      laneOne,
+      tokenOne,
+      "2026-08-19T10:00:00.000Z",
+      "2026-08-19T10:15:00.000Z",
+    );
+    const comments = [
+      {
+        id: 1,
+        author: "builder",
+        createdAt: record.createdAt,
+        body: encodeArtifact("claim", record),
+      },
+    ];
+    expect(
+      resolveLiveClaims(
+        comments,
+        9,
+        config,
+        "c".repeat(40),
+        configDigest(config),
+        new Date("2026-08-19T10:05:00.000Z"),
+      ),
+    ).toHaveLength(1);
+    expect(
+      resolveLiveClaims(
+        comments,
+        9,
+        config,
+        "c".repeat(40),
+        "d".repeat(64),
+        new Date("2026-08-19T10:05:00.000Z"),
+      ),
+    ).toHaveLength(0);
+  });
+
   it("rejects a trusted actor attempting to release another lane", () => {
     const config = testConfig({
       roles: {

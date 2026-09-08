@@ -1,0 +1,958 @@
+import { chmod, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { hostname } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { encodeArtifact } from "../src/artifacts.js";
+import { configToYaml } from "../src/config.js";
+import { dispatchCommand } from "../src/dispatch.js";
+import { OutcomeError } from "../src/outcome.js";
+import type { ProcessRequest } from "../src/process.js";
+import { NodeProcessRunner } from "../src/process.js";
+import type { CredentialRole } from "../src/user-config.js";
+import {
+  cleanup,
+  result,
+  RoutingRunner,
+  testConfig,
+  workspace,
+} from "./helpers.js";
+
+const directories: string[] = [];
+const baseSha = "b".repeat(40);
+const headSha = "a".repeat(40);
+const nonce = "11111111-1111-4111-8111-111111111111";
+const roles: CredentialRole[] = [
+  "triager",
+  "planner",
+  "plan-checker",
+  "builder",
+  "reviewer",
+  "ci-healer",
+  "shipper",
+  "deployer",
+  "releaser",
+  "operator",
+];
+afterEach(async () => {
+  await Promise.all(directories.splice(0).map(cleanup));
+});
+
+async function fixture(bindings: CredentialRole[] = roles) {
+  const root = await workspace("dispatch");
+  directories.push(root);
+  const repo = path.join(root, "repo");
+  const home = path.join(root, "home");
+  const configHome = path.join(home, "pipeline");
+  await Promise.all([
+    mkdir(path.join(repo, ".git"), { recursive: true }),
+    mkdir(configHome, { recursive: true }),
+  ]);
+  const environment: Record<string, string | undefined> = {
+    HOME: home,
+    PATH: process.env.PATH,
+    AGENT_PIPELINE_CONFIG_HOME: configHome,
+    GH_TOKEN: "ambient-human-secret-fixture",
+    GITHUB_TOKEN: "ambient-human-other-secret-fixture",
+    ANTHROPIC_API_KEY: "model-service-secret-fixture",
+  };
+  const credentials = Object.fromEntries(
+    bindings.map((role) => {
+      const tokenEnv = `ROLE_${role.replaceAll("-", "_").toUpperCase()}_TOKEN`;
+      environment[tokenEnv] = `opaque-${role}-credential-fixture`;
+      return [role, { actor: role === "operator" ? "human" : role, tokenEnv }];
+    }),
+  );
+  const configFile = path.join(configHome, "config.yml");
+  await writeFile(
+    configFile,
+    JSON.stringify({ schemaVersion: 1, orchestrator: "human", credentials }),
+  );
+  const cliPath = path.join(root, "agent-pipeline");
+  await writeFile(cliPath, "#!/bin/sh\nexit 0\n");
+  await chmod(cliPath, 0o755);
+  const basicGit = async (request: ProcessRequest) => {
+    const args = request.args ?? [];
+    if (args.includes("remote"))
+      return result("https://github.com/owner/repo.git\n");
+    if (args.includes("--git-common-dir"))
+      return result(path.join(repo, ".git"));
+    if (args.includes("--show-toplevel")) return result(request.cwd ?? repo);
+    if (args.includes("HEAD")) return result(baseSha);
+    if (args.includes("--show-current")) return result("feature");
+    if (args.includes("worktree") && args.includes("add")) {
+      const separator = args.indexOf("--");
+      await mkdir(args[separator + 1]!, { recursive: true });
+      return result();
+    }
+    return result();
+  };
+  const identity = (request: ProcessRequest) => {
+    const role = bindings.find(
+      (role) =>
+        request.env?.GH_TOKEN === environment[credentials[role]!.tokenEnv],
+    );
+    return result(
+      JSON.stringify({
+        login: role === "operator" ? "human" : (role ?? "ambient"),
+        id: 12345,
+      }),
+    );
+  };
+  const build = encodeArtifact("build-record", {
+    version: 1,
+    kind: "build-record",
+    issue: 9,
+    sha: headSha,
+    claimant: "builder",
+    builder: "builder",
+    policySha: baseSha,
+    configDigest: "f".repeat(64),
+    evidenceDigest: "f".repeat(64),
+    laneNonce: nonce,
+    claimTokenNonce: randomUUID(),
+    createdAt: new Date().toISOString(),
+  });
+  const github = (request: ProcessRequest) => {
+    const args = request.args ?? [];
+    if (args.join(" ") === "api user") return identity(request);
+    const endpoint =
+      args.find((argument) => argument.startsWith("repos/")) ?? "";
+    if (endpoint === "repos/owner/repo")
+      return result(JSON.stringify({ default_branch: "main" }));
+    if (endpoint === "repos/owner/repo/commits/main")
+      return result(JSON.stringify({ sha: baseSha }));
+    if (endpoint.includes("/contents/.agent-pipeline.yml"))
+      return result(
+        JSON.stringify({
+          type: "file",
+          encoding: "base64",
+          content: Buffer.from(configToYaml(testConfig())).toString("base64"),
+          sha: "e".repeat(40),
+        }),
+      );
+    if (endpoint.includes("/pulls?") || endpoint.includes("/comments?"))
+      return result("[[]]");
+    if (endpoint === "repos/owner/repo/pulls/7")
+      return result(
+        JSON.stringify({
+          number: 7,
+          title: "Closed PR",
+          body: build,
+          state: "closed",
+          user: { login: "builder" },
+          labels: [],
+          draft: false,
+          auto_merge: null,
+          changed_files: 1,
+          additions: 1,
+          deletions: 0,
+          head: { sha: headSha, ref: "feature" },
+          base: { sha: baseSha, ref: "main" },
+        }),
+      );
+    if (/\/issues\/\d+$/.test(endpoint))
+      return result(
+        JSON.stringify({
+          number: Number(endpoint.split("/").at(-1)),
+          title: "Fixture issue",
+          body: "Acceptance criteria",
+          state: "open",
+          labels: [{ name: "status:needs-triage" }],
+        }),
+      );
+    throw new Error(`Unexpected GitHub fixture request: ${args.join(" ")}`);
+  };
+  const invoke = (
+    args: string[],
+    runner: RoutingRunner,
+    signal?: AbortSignal,
+  ) =>
+    dispatchCommand(args, {
+      cwd: repo,
+      runner,
+      environment,
+      cliPath,
+      ...(signal === undefined ? {} : { signal }),
+    });
+  return {
+    root,
+    repo,
+    home,
+    configFile,
+    environment,
+    basicGit,
+    identity,
+    github,
+    invoke,
+  };
+}
+
+describe("credential-aware command dispatch", () => {
+  it.each([
+    ["operate", "run", "--issue", "9"],
+    ["agent", "run", "--role", "reviewer", "--pr", "7"],
+    ["build", "push", "--issue", "9", "--lane-nonce", nonce],
+    ["build", "sync", "--issue", "9", "--lane-nonce", nonce],
+  ])(
+    "requires scoped credentials before any process for %j",
+    async (...args) => {
+      const f = await fixture([]);
+      const runner = new RoutingRunner(() => {
+        throw new Error("A process must not launch");
+      });
+      await expect(f.invoke(args, runner)).rejects.toMatchObject({
+        outcome: { code: "UNAUTHORIZED" },
+      });
+      expect(runner.requests).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["operate", "run", "--issue", "1,,2"],
+    ["operate", "run", "--issue", "9", "--concurrency", "9"],
+    ["operate", "run", "--issue", "9", "--max-steps", "101"],
+    ["operate", "run", "--issue", "9", "--timeout-ms", "86400001"],
+    ["operate", "run", "--issue", "9", "--worker-timeout-ms", "0"],
+    ["operate", "run", "--issue", "9", "--max-ai-credits", "Infinity"],
+    ["operate", "run", "--issue", "9", "--max-ai-credits", "1"],
+    ["operate", "run", "--issue", "9007199254740992"],
+    ["operate", "run", "--issue", "9", "--runtime", "codex"],
+    [
+      "operate",
+      "run",
+      "--issue",
+      "9",
+      "--runtime",
+      "claude",
+      "--runtime",
+      "copilot",
+    ],
+    ["operate", "run", "--issue", "9", "--unknown"],
+    ["operate", "inspect", "9"],
+    ["operate", "inspect", "--issue", "9"],
+    ["operate", "recover", "--issue", "9", "--issue", "10"],
+    ["agent", "run", "--role", "builder", "--issue", "9", "--pr", "7"],
+    ["agent", "run", "--role", "operator", "--issue", "9"],
+    [
+      "agent",
+      "run",
+      "--role",
+      "builder",
+      "--issue",
+      "9",
+      "--namespace",
+      "source",
+    ],
+    [
+      "agent",
+      "run",
+      "--role",
+      "reviewer",
+      "--pr",
+      "7",
+      "--namespace",
+      "two\nlines",
+    ],
+    ["agent", "run", "--role", "reviewer", "--pr", "7", "--namespace"],
+    ["integration", "install", "--runtime", "copilot", "--scope", "global"],
+    [
+      "integration",
+      "install",
+      "--runtime",
+      "copilot",
+      "--scope",
+      "user",
+      "--dry-run",
+      "maybe",
+    ],
+    [
+      "integration",
+      "install",
+      "--runtime",
+      "copilot",
+      "--scope",
+      "user",
+      "--typo",
+    ],
+    ["build", "push", "--issue", "9", "--lane-nonce", nonce, "--typo"],
+    ["build", "sync", "--issue", "9", "--lane-nonce", nonce, "--typo"],
+    ["build", "sync", "--issue", "9", "--lane-nonce", "invalid"],
+    ["build", "sync", "--issue", "9007199254740992", "--lane-nonce", nonce],
+  ])("rejects malformed arguments without effects: %j", async (...args) => {
+    const f = await fixture();
+    await writeFile(f.configFile, "schemaVersion: broken");
+    const runner = new RoutingRunner(() => {
+      throw new Error("A process must not launch");
+    });
+    await expect(f.invoke(args, runner)).rejects.toMatchObject({
+      outcome: { code: "INVALID_INPUT" },
+    });
+    expect(runner.requests).toEqual([]);
+  });
+
+  const plan = JSON.stringify({
+    version: 1,
+    epic: 9,
+    tasks: [
+      {
+        id: "implementation",
+        title: "Implement",
+        owner: "builder",
+        acceptanceCriteria: ["passes"],
+        commands: ["test"],
+      },
+    ],
+  });
+  it.each([
+    ["triager", ["triage", "inspect", "--issue", "9"]],
+    ["planner", ["plan-epic", "propose", "--issue", "9", "--plan-json", plan]],
+    ["planner", ["plan-epic", "inspect", "--issue", "9"]],
+    ["plan-checker", ["plan-epic", "check", "--issue", "9"]],
+    ["builder", ["build", "push", "--issue", "9", "--lane-nonce", nonce]],
+    ["reviewer", ["review", "scope", "--pr", "7"]],
+    ["ci-healer", ["heal-ci", "inspect", "--pr", "7"]],
+    ["shipper", ["ship", "check", "--pr", "7"]],
+    ["deployer", ["deploy", "check", "--pr", "7"]],
+    ["releaser", ["release", "check", "--pr", "7"]],
+    [
+      "operator",
+      ["triage", "approve", "--issue", "9", "--state", "ready-for-agent"],
+    ],
+    [
+      "operator",
+      ["plan-epic", "approve", "--issue", "9", "--digest", "f".repeat(64)],
+    ],
+    ["operator", ["release", "authorize", "--pr", "7"]],
+  ] as const)("selects only the explicit %s credential", async (role, args) => {
+    const f = await fixture();
+    const runner = new RoutingRunner(async (request) => {
+      if (request.command === "git") return await f.basicGit(request);
+      if (request.args?.join(" ") === "api user") return f.identity(request);
+      throw new OutcomeError("BLOCKED", "Transport boundary reached");
+    });
+    await expect(f.invoke([...args], runner)).rejects.toMatchObject({
+      outcome: { code: "BLOCKED" },
+    });
+    const network = runner.requests.filter(
+      (request) => request.command === "gh",
+    );
+    expect(network.length).toBeGreaterThanOrEqual(2);
+    for (const request of network) {
+      expect(request.githubAuth).toBe(true);
+      expect(request.env?.GH_TOKEN).toBe(`opaque-${role}-credential-fixture`);
+      expect(request.env?.GITHUB_TOKEN).toBeUndefined();
+      expect(request.env?.ANTHROPIC_API_KEY).toBeUndefined();
+      expect(
+        Object.keys(request.env ?? {}).filter((name) =>
+          name.startsWith("ROLE_"),
+        ),
+      ).toEqual([]);
+    }
+    expect(
+      runner.requests
+        .filter((request) => request.command === "git")
+        .every((request) => request.env?.GH_TOKEN === undefined),
+    ).toBe(true);
+    expect(
+      runner.requests.some((request) => request.args?.includes("switch")),
+    ).toBe(false);
+  });
+
+  it("refuses actor mismatch before repository API access", async () => {
+    const f = await fixture(["reviewer"]);
+    const runner = new RoutingRunner(async (request) =>
+      request.command === "git"
+        ? await f.basicGit(request)
+        : result('{"login":"builder"}'),
+    );
+    await expect(
+      f.invoke(["review", "scope", "--pr", "7"], runner),
+    ).rejects.toMatchObject({
+      outcome: {
+        code: "UNAUTHORIZED",
+        message: expect.stringContaining(
+          "not configured actor reviewer",
+        ) as unknown,
+      },
+    });
+    expect(
+      runner.requests.filter((request) => request.command === "gh"),
+    ).toHaveLength(1);
+  });
+
+  it("retains ambient manual reads when no matching binding exists", async () => {
+    const f = await fixture([]);
+    const runner = new RoutingRunner(async (request) => {
+      if (request.command === "git") return await f.basicGit(request);
+      throw new OutcomeError("BLOCKED", "Ambient read reached");
+    });
+    await expect(
+      f.invoke(["review", "scope", "--pr", "7"], runner),
+    ).rejects.toMatchObject({ outcome: { code: "BLOCKED" } });
+    const calls = runner.requests.filter((request) => request.command === "gh");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.args).not.toEqual(["api", "user"]);
+    expect(calls[0]!.env?.GH_TOKEN).toBe(f.environment.GH_TOKEN);
+  });
+
+  it("enforces policy and missing managed credentials at programmatic ingress", async () => {
+    const f = await fixture([]);
+    f.environment.AGENT_PIPELINE_ROLE = "reviewer";
+    const runner = new RoutingRunner(() => {
+      throw new Error("A process must not launch");
+    });
+    await expect(
+      f.invoke(["review", "scope", "--pr", "7"], runner),
+    ).rejects.toMatchObject({
+      outcome: {
+        code: "UNAUTHORIZED",
+        message: expect.stringContaining("reviewer") as unknown,
+      },
+    });
+    await expect(f.invoke(["init"], runner)).rejects.toMatchObject({
+      outcome: { code: "UNAUTHORIZED" },
+    });
+    expect(runner.requests).toEqual([]);
+  });
+
+  it("uses matching credentials for a policy-allowed managed read", async () => {
+    const f = await fixture(["reviewer", "builder", "operator"]);
+    Object.assign(f.environment, {
+      AGENT_PIPELINE_ROLE: "reviewer",
+      AGENT_PIPELINE_ISSUE: "9",
+      AGENT_PIPELINE_PR: "7",
+      AGENT_PIPELINE_WORKTREE: f.repo,
+    });
+
+    const runner = new RoutingRunner(async (request) => {
+      if (request.command === "git") return await f.basicGit(request);
+      if (request.args?.join(" ") === "api user") return f.identity(request);
+      throw new OutcomeError("BLOCKED", "Managed read boundary reached");
+    });
+    await expect(
+      f.invoke(["review", "scope", "--pr", "7"], runner),
+    ).rejects.toMatchObject({ outcome: { code: "BLOCKED" } });
+    expect(
+      runner.requests
+        .filter((request) => request.command === "gh")
+        .every(
+          (request) =>
+            request.env?.GH_TOKEN === f.environment.ROLE_REVIEWER_TOKEN,
+        ),
+    ).toBe(true);
+  });
+
+  it("keeps persisted plan inspection in the managed checker's credential scope", async () => {
+    const f = await fixture(["planner", "plan-checker"]);
+    f.environment.AGENT_PIPELINE_ROLE = "plan-checker";
+    f.environment.AGENT_PIPELINE_ISSUE = "9";
+    const runner = new RoutingRunner(async (request) => {
+      if (request.command === "git") return await f.basicGit(request);
+      if (request.args?.join(" ") === "api user") return f.identity(request);
+      throw new OutcomeError("BLOCKED", "Managed plan inspection reached");
+    });
+    await expect(
+      f.invoke(["plan-epic", "inspect", "--issue", "9"], runner),
+    ).rejects.toMatchObject({ outcome: { code: "BLOCKED" } });
+    expect(
+      runner.requests
+        .filter((request) => request.command === "gh")
+        .every(
+          (request) =>
+            request.env?.GH_TOKEN === f.environment.ROLE_PLAN_CHECKER_TOKEN,
+        ),
+    ).toBe(true);
+  });
+
+  it.each([
+    ["operate", "run", "--issue", "9"],
+    ["operate", "recover", "--issue", "9"],
+    ["agent", "run", "--role", "builder", "--issue", "9"],
+    [
+      "integration",
+      "install",
+      "--runtime",
+      "copilot",
+      "--scope",
+      "project",
+      "--dry-run",
+    ],
+    ["triage", "approve", "--issue", "9", "--state", "ready-for-agent"],
+    ["plan-epic", "approve", "--issue", "9", "--digest", "f".repeat(64)],
+    ["release", "authorize", "--pr", "7"],
+    ["review", "post", "--pr", "7"],
+  ])("denies worker elevation: %j", async (...args) => {
+    const f = await fixture();
+    f.environment.AGENT_PIPELINE_ROLE = "builder";
+    const runner = new RoutingRunner(() => {
+      throw new Error("A process must not launch");
+    });
+    await expect(f.invoke(args, runner)).rejects.toMatchObject({
+      outcome: { code: "UNAUTHORIZED" },
+    });
+    expect(runner.requests).toEqual([]);
+  });
+
+  it("honors the supplied user configuration environment for local core commands", async () => {
+    const f = await fixture(["builder"]);
+    const runner = new RoutingRunner(() => {
+      throw new Error("No process expected");
+    });
+    const outcome = await f.invoke(["config", "user"], runner);
+    expect(JSON.stringify(outcome)).toContain(f.configFile);
+    expect(runner.requests).toEqual([]);
+  });
+});
+
+describe("registered supervisor and installation commands", () => {
+  it("deduplicates repeated/comma-separated issue input through the supervisor dry-run", async () => {
+    const f = await fixture(["builder"]);
+    const runner = new RoutingRunner(async (request) =>
+      request.command === "git" ? await f.basicGit(request) : f.github(request),
+    );
+    const outcome = await f.invoke(
+      [
+        "operate",
+        "run",
+        "--issue",
+        "9,10",
+        "--issue",
+        "9",
+        "--dry-run",
+        "--concurrency",
+        "2",
+      ],
+      runner,
+    );
+    expect(outcome).toMatchObject({
+      ok: true,
+      data: {
+        runtime: "claude",
+        concurrency: 2,
+        requested: 3,
+        uniqueIssues: 2,
+        workerCount: 0,
+        lanes: [
+          { issue: 9, status: "dry-run" },
+          { issue: 10, status: "dry-run" },
+        ],
+      },
+    });
+    expect(await readdir(path.join(f.repo, ".git"))).toEqual([]);
+    expect(
+      runner.requests.every((request) =>
+        ["gh", "git"].includes(request.command),
+      ),
+    ).toBe(true);
+  });
+
+  it("keeps individual lane failures visible in a completed scan", async () => {
+    const f = await fixture(["builder"]);
+    const runner = new RoutingRunner(async (request) => {
+      if (request.command === "git") return await f.basicGit(request);
+      if (request.args?.[1] === "repos/owner/repo/issues/10")
+        throw new OutcomeError("NOT_FOUND", "Issue is absent");
+      return f.github(request);
+    });
+    const outcome = await f.invoke(
+      ["operate", "run", "--issue", "9,10", "--dry-run"],
+      runner,
+    );
+    expect(outcome).toMatchObject({
+      ok: true,
+      message: expect.stringContaining("1 lane failures") as unknown,
+      data: {
+        lanes: [
+          { status: "dry-run" },
+          { issue: 10, status: "parked", error: { code: "NOT_FOUND" } },
+        ],
+      },
+    });
+  });
+
+  it("reports unclassified dependency errors as failed lanes, not ordinary parking", async () => {
+    const f = await fixture(["builder"]);
+    const runner = new RoutingRunner(async (request) => {
+      if (request.command === "git") return await f.basicGit(request);
+      if (request.args?.[1] === "repos/owner/repo/issues/10")
+        throw new Error("Fixture dependency failure");
+      return f.github(request);
+    });
+    const outcome = await f.invoke(
+      ["operate", "run", "--issue", "9,10", "--dry-run"],
+      runner,
+    );
+    expect(outcome.message).toContain("1 lane failures");
+    expect(outcome).toMatchObject({
+      data: {
+        lanes: [
+          { status: "dry-run" },
+          { issue: 10, status: "parked", reason: "INTERNAL" },
+        ],
+      },
+    });
+  });
+
+  it("reports Copilot credit limits explicitly as per-worker rather than aggregate", async () => {
+    const f = await fixture(["builder"]);
+    const runner = new RoutingRunner(async (request) =>
+      request.command === "git" ? await f.basicGit(request) : f.github(request),
+    );
+    expect(
+      await f.invoke(
+        [
+          "operate",
+          "run",
+          "--issue",
+          "9",
+          "--runtime",
+          "copilot",
+          "--max-ai-credits",
+          "1.5",
+          "--dry-run",
+        ],
+        runner,
+      ),
+    ).toMatchObject({
+      ok: true,
+      data: {
+        creditBudget: { scope: "per-worker", maxAiCredits: 1.5 },
+        workerCount: 0,
+      },
+    });
+  });
+  it("routes a PR stage using only reviewer credentials, without builder or model access", async () => {
+    const f = await fixture(["reviewer"]);
+    const runner = new RoutingRunner(async (request) =>
+      request.command === "git" ? await f.basicGit(request) : f.github(request),
+    );
+    const outcome = await f.invoke(
+      [
+        "agent",
+        "run",
+        "--role",
+        "reviewer",
+        "--pr",
+        "7",
+        "--namespace",
+        "source",
+        "--runtime",
+        "copilot",
+        "--dry-run",
+      ],
+      runner,
+    );
+    expect(outcome).toMatchObject({
+      ok: true,
+      data: {
+        role: "reviewer",
+        runtime: "copilot",
+        issue: 9,
+        pr: 7,
+        namespace: "source",
+        execution: "dry-run",
+        delivery: "not-asserted",
+        workerCount: 0,
+      },
+    });
+    expect(
+      runner.requests
+        .filter((request) => request.command === "gh")
+        .every(
+          (request) =>
+            request.env?.GH_TOKEN === f.environment.ROLE_REVIEWER_TOKEN,
+        ),
+    ).toBe(true);
+  });
+
+  it.each([false, true])(
+    "isolates worker credentials, redacts errors and forwards spawn/cancellation (abort=%s)",
+    async (cancel) => {
+      const f = await fixture(["triager", "builder", "reviewer"]);
+      const controller = new AbortController();
+      let worker: ProcessRequest | undefined;
+      const runner = new RoutingRunner(async (request) => {
+        if (request.command === "git") return await f.basicGit(request);
+        if (request.command === "gh") return f.github(request);
+        expect(request.command).toBe("claude");
+        worker = request;
+        request.onSpawn?.(process.pid);
+        if (cancel) controller.abort();
+        return result(
+          "",
+          1,
+          [
+            f.environment.ROLE_TRIAGER_TOKEN,
+            f.environment.ROLE_BUILDER_TOKEN,
+            f.environment.GH_TOKEN,
+            f.environment.ANTHROPIC_API_KEY,
+          ].join(" "),
+        );
+      });
+      const outcome = await f.invoke(
+        ["agent", "run", "--role", "triager", "--issue", "9"],
+        runner,
+        controller.signal,
+      );
+      expect(outcome).toMatchObject({
+        ok: false,
+        data: { workerCount: 1, delivery: "not-asserted" },
+      });
+      expect(worker?.env?.ROLE_TRIAGER_TOKEN).toBe(
+        f.environment.ROLE_TRIAGER_TOKEN,
+      );
+      expect(worker?.env?.ROLE_BUILDER_TOKEN).toBeUndefined();
+      expect(worker?.env?.ROLE_REVIEWER_TOKEN).toBeUndefined();
+      expect(worker?.env?.GH_TOKEN).toBeUndefined();
+      expect(worker?.env?.GITHUB_TOKEN).toBeUndefined();
+      expect(worker?.githubAuth).toBeUndefined();
+      expect(worker?.env?.AGENT_PIPELINE_ROLE).toBe("triager");
+      expect(worker?.env?.AGENT_PIPELINE_ISSUE).toBe("9");
+      expect(worker?.env?.HOME).toBe(f.home);
+      expect(worker?.onSpawn).toBeTypeOf("function");
+      expect(worker?.signal?.aborted).toBe(cancel);
+      for (const name of [
+        "ROLE_TRIAGER_TOKEN",
+        "ROLE_BUILDER_TOKEN",
+        "GH_TOKEN",
+        "ANTHROPIC_API_KEY",
+      ]) {
+        expect(JSON.stringify(outcome)).not.toContain(f.environment[name]);
+      }
+    },
+  );
+
+  it("pins real worker CLI calls to the supervisor despite an older global binary", async () => {
+    const f = await fixture(["triager"]);
+    const oldBin = path.join(f.root, "old-bin");
+    await mkdir(oldBin);
+    await writeFile(
+      path.join(oldBin, "agent-pipeline"),
+      "#!/bin/sh\necho old-version\n",
+      { mode: 0o755 },
+    );
+    await writeFile(
+      path.join(f.root, "agent-pipeline"),
+      "console.log('exact-supervisor-version');\n",
+    );
+    f.environment.PATH = `${oldBin}${path.delimiter}${f.environment.PATH ?? ""}`;
+    let observed: string | undefined;
+    const runner = new RoutingRunner(async (request) => {
+      if (request.command === "git") return await f.basicGit(request);
+      if (request.command === "gh") return f.github(request);
+      expect(request.command).toBe("claude");
+      const invoked = await new NodeProcessRunner().run({
+        ...request,
+        command: "agent-pipeline",
+        args: ["--version"],
+      });
+      observed = invoked.stdout.trim();
+      return invoked;
+    });
+    const outcome = await f.invoke(
+      ["agent", "run", "--role", "triager", "--issue", "9"],
+      runner,
+    );
+    expect(outcome).toMatchObject({ ok: true, data: { workerCount: 1 } });
+    expect(observed).toBe("exact-supervisor-version");
+  });
+
+  it("forwards cancellation to lazy identity verification and blocks the subsequent API request", async () => {
+    const f = await fixture(["reviewer"]);
+    const controller = new AbortController();
+    const runner = new RoutingRunner(async (request) => {
+      if (request.command === "git") return await f.basicGit(request);
+      expect(request.args).toEqual(["api", "user"]);
+      expect(request.signal).toBe(controller.signal);
+      controller.abort();
+      return f.identity(request);
+    });
+    await expect(
+      f.invoke(["review", "scope", "--pr", "7"], runner, controller.signal),
+    ).rejects.toMatchObject({ outcome: { code: "COMMAND_FAILED" } });
+    expect(
+      runner.requests.filter((request) => request.command === "gh"),
+    ).toHaveLength(1);
+  });
+
+  it("scopes immutable-base fetch to the requested stage actor", async () => {
+    const f = await fixture(["triager"]);
+    let absent = true;
+    const runner = new RoutingRunner(async (request) => {
+      if (request.command === "git") {
+        if (request.args?.includes("cat-file") && absent) {
+          absent = false;
+          return result("", 1);
+        }
+        return await f.basicGit(request);
+      }
+      if (request.command === "gh") return f.github(request);
+      request.onSpawn?.(process.pid);
+      return result();
+    });
+    const outcome = await f.invoke(
+      ["agent", "run", "--role", "triager", "--issue", "9"],
+      runner,
+    );
+    expect(outcome, JSON.stringify(outcome)).toMatchObject({
+      ok: true,
+      data: { execution: "completed", workerCount: 1 },
+    });
+    const transport = runner.requests.find(
+      (request) => request.command === "git" && request.args?.includes("fetch"),
+    );
+    expect(transport?.githubAuth).toBe(true);
+    expect(transport?.env?.GH_TOKEN).toBe(f.environment.ROLE_TRIAGER_TOKEN);
+    expect(transport?.args).toContain("https://github.com/owner/repo.git");
+    expect(transport?.args).toContain(baseSha);
+  });
+
+  it("inspects active local locks without reading GitHub or launching agents", async () => {
+    const f = await fixture([]);
+    const lock = path.join(f.repo, ".git/agent-pipeline/locks/9");
+    await mkdir(lock, { recursive: true });
+    await writeFile(
+      path.join(lock, "owner.json"),
+      JSON.stringify({
+        version: 1,
+        id: randomUUID(),
+        pid: process.pid,
+        hostname: hostname(),
+        issue: 9,
+        workerState: "idle",
+        startedAt: new Date().toISOString(),
+      }),
+    );
+    const runner = new RoutingRunner(async (request) => {
+      expect(request.command).toBe("git");
+      return await f.basicGit(request);
+    });
+    expect(await f.invoke(["operate", "inspect"], runner)).toMatchObject({
+      ok: true,
+      data: {
+        claimsRead: false,
+        lanes: [{ issue: 9, locked: true, recovery: "manager-active" }],
+      },
+    });
+    await expect(
+      f.invoke(["operate", "recover", "--issue", "9"], runner),
+    ).rejects.toMatchObject({
+      outcome: { code: "CONFLICT" },
+    });
+    expect(await readdir(lock)).toEqual(["owner.json"]);
+  });
+
+  it("recovers only an explicitly selected stopped local lock", async () => {
+    const f = await fixture(["builder"]);
+    const lock = path.join(f.repo, ".git/agent-pipeline/locks/9");
+    await mkdir(lock, { recursive: true });
+    await writeFile(
+      path.join(lock, "owner.json"),
+      JSON.stringify({
+        version: 1,
+        id: randomUUID(),
+        pid: 2_147_483_647,
+        hostname: hostname(),
+        issue: 9,
+        workerState: "idle",
+        startedAt: new Date().toISOString(),
+      }),
+    );
+    const runner = new RoutingRunner(async (request) => {
+      return request.command === "git"
+        ? await f.basicGit(request)
+        : f.github(request);
+    });
+    expect(
+      await f.invoke(["operate", "recover", "--issue", "9"], runner),
+    ).toMatchObject({ ok: true, data: { issue: 9 } });
+    expect(await readdir(path.dirname(lock))).toEqual([]);
+  });
+
+  it("preserves an abandoned lock when the authenticated claim check cannot run", async () => {
+    const f = await fixture([]);
+    const lock = path.join(f.repo, ".git/agent-pipeline/locks/9");
+    await mkdir(lock, { recursive: true });
+    await writeFile(
+      path.join(lock, "owner.json"),
+      JSON.stringify({
+        version: 1,
+        id: randomUUID(),
+        pid: 2_147_483_647,
+        hostname: hostname(),
+        issue: 9,
+        workerState: "idle",
+        startedAt: new Date().toISOString(),
+      }),
+    );
+    const runner = new RoutingRunner(async (request) => {
+      expect(request.command).toBe("git");
+      return await f.basicGit(request);
+    });
+    await expect(
+      f.invoke(["operate", "recover", "--issue", "9"], runner),
+    ).rejects.toMatchObject({ outcome: { code: "UNAUTHORIZED" } });
+    expect(await readdir(lock)).toEqual(["owner.json"]);
+  });
+
+  it("plans opt-in installation without registration, processes or filesystem changes", async () => {
+    const f = await fixture([]);
+    const runner = new RoutingRunner(() => {
+      throw new Error("Dry-run must not spawn native installers");
+    });
+    const before = await readdir(f.repo);
+    const outcome = await f.invoke(
+      [
+        "integration",
+        "install",
+        "--runtime",
+        "copilot",
+        "--scope",
+        "project",
+        "--dry-run",
+      ],
+      runner,
+    );
+    expect(outcome).toMatchObject({
+      ok: true,
+      data: {
+        runtime: "copilot",
+        scope: "project",
+        dryRun: true,
+        changed: true,
+      },
+    });
+    expect(await readdir(f.repo)).toEqual(before);
+    expect(await readFile(f.configFile, "utf8")).toContain('"credentials":{}');
+    expect(runner.requests).toEqual([]);
+  });
+
+  it("rejects pre-cancelled local installation before writing configuration", async () => {
+    const f = await fixture([]);
+    const controller = new AbortController();
+    controller.abort();
+    const runner = new RoutingRunner(() => {
+      throw new Error("No installer may launch");
+    });
+    const before = await readdir(f.repo);
+    await expect(
+      f.invoke(
+        [
+          "integration",
+          "install",
+          "--runtime",
+          "copilot",
+          "--scope",
+          "project",
+        ],
+        runner,
+        controller.signal,
+      ),
+    ).rejects.toMatchObject({
+      outcome: { code: "COMMAND_FAILED" },
+    });
+    expect(await readdir(f.repo)).toEqual(before);
+    expect(runner.requests).toEqual([]);
+  });
+});

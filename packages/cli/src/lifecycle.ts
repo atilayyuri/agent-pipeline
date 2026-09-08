@@ -59,13 +59,13 @@ export function assertTransition(
 }
 
 export function stateFromLabels(labels: readonly string[]): LifecycleState {
-  const states = labels
+  const raw = labels
     .filter((label) => label.startsWith("status:"))
-    .map((label) => label.slice("status:".length))
-    .filter((state): state is LifecycleState =>
-      (lifecycleStates as readonly string[]).includes(state),
-    );
-  if (states.length !== 1) {
+    .map((label) => label.slice("status:".length));
+  const states = raw.filter((state): state is LifecycleState =>
+    (lifecycleStates as readonly string[]).includes(state),
+  );
+  if (states.length !== 1 || raw.length !== 1) {
     throw new OutcomeError(
       "MALFORMED",
       "Expected exactly one valid status label",
@@ -83,7 +83,29 @@ export function stateFromLabels(labels: readonly string[]): LifecycleState {
  * relays this; nothing else derives it.
  */
 export type LaneRoute =
-  { kind: "role"; role: string } | { kind: "stop"; reason: string };
+  { kind: "role"; role: LifecycleRole } | { kind: "stop"; reason: string };
+
+export type LifecycleRole =
+  | "triager"
+  | "planner"
+  | "plan-checker"
+  | "builder"
+  | "reviewer"
+  | "ci-healer"
+  | "shipper";
+
+export interface OperationTarget {
+  kind: "issue" | "pull-request";
+  number: number;
+  issue?: number;
+  sha?: string;
+}
+
+export interface NextOperation {
+  target: OperationTarget;
+  next: LifecycleRole | null;
+  stop: string | null;
+}
 
 const routes: Readonly<Record<LifecycleState, LaneRoute>> = {
   "needs-triage": { kind: "role", role: "triager" },

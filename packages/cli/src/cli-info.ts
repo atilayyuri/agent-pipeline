@@ -1,4 +1,4 @@
-export const CLI_VERSION = "0.1.1";
+export { CLI_VERSION } from "./version.js";
 
 const commandHelp: Readonly<Record<string, string>> = {
   status: "status [issue-or-pr-number]",
@@ -13,25 +13,33 @@ const commandHelp: Readonly<Record<string, string>> = {
     "handoff capture --issue NUMBER | handoff seal --issue NUMBER --asserted-file PATH | handoff read --issue NUMBER",
   repository: "repository doctor [--config PATH] [--allow-dirty]",
   report: "report --title TITLE (--body TEXT | --body-file PATH) [--dry-run]",
-  triage: "triage <issue-number> [--state STATE] [--dry-run]",
+  triage:
+    "triage inspect --issue NUMBER | triage apply|approve --issue NUMBER --state STATE [--dry-run] (approve is human-only)",
   "plan-epic":
-    "plan-epic <epic-issue-number> --file PATH | plan-epic approve --issue NUMBER --digest DIGEST",
+    "plan-epic inspect|check --issue NUMBER | plan-epic propose --issue NUMBER (--plan-json JSON | --file PATH) [--dry-run] | plan-epic approve --issue NUMBER --digest DIGEST [--decision approve|reject] [--dry-run] (human-only)",
   "check-epic-plan": "check-epic-plan <epic-issue-number> [--dry-run]",
   plan: "plan validate --file PATH",
   claim:
     "claim acquire|release|status|renew --issue NUMBER [--pr NUMBER] [--lane-nonce UUID]",
   build:
-    "build <issue-number> | build prepare|open-pr --issue NUMBER [options]",
+    "build prepare|sync|push --issue NUMBER --lane-nonce UUID [--pr NUMBER]\n       agent-pipeline build commit --issue NUMBER --lane-nonce UUID --paths FILE1,FILE2 --message TEXT [--pr NUMBER]\n       agent-pipeline build open-pr --issue NUMBER --lane-nonce UUID --evidence PATH --title TEXT --body TEXT --deviations TEXT [--draft] [--dry-run]",
   verify:
-    "verify commands --issue NUMBER --lane-nonce UUID | verify write --pr NUMBER --evidence PATH --lane-nonce UUID",
+    "verify commands --issue NUMBER --lane-nonce UUID [--pr NUMBER] [--name NAME] (returns Git-owned data.output)\n       agent-pipeline verify write --pr NUMBER --evidence PATH --lane-nonce UUID [--dry-run]",
   review:
-    "review <pr-number> [namespace] | review scope|post --pr NUMBER [options]",
+    "review scope --pr NUMBER [--namespace NAME] | review prepare --pr NUMBER --sha SHA\n       agent-pipeline review post --pr NUMBER --sha SHA --namespace NAME --verdict approve|request-changes --summary TEXT [--dry-run]",
   "heal-ci":
     "heal-ci <pr-number> | heal-ci inspect|rerun --pr NUMBER [options]",
-  ship: "ship <pr-number> | ship check|enqueue --pr NUMBER [--dry-run]",
-  deploy: "deploy check|record --pr NUMBER [options]",
-  release: "release check|authorize --pr NUMBER [options]",
-  operate: "operate [issue-or-pr-number] | operate next-state [number]",
+  ship: "ship check|enqueue --pr NUMBER [--sha SHA] [--dry-run on enqueue]",
+  deploy:
+    "deploy check|record --pr NUMBER [--deployment-id ID] [--dry-run] (verifies external deployment; never deploys)",
+  release:
+    "release check|authorize --pr NUMBER [--deployment-id ID] [--decision authorize|revoke] [--dry-run] (authorization is human-only)",
+  operate:
+    "operate next-state [number | --issue NUMBER | --pr NUMBER]\n       agent-pipeline operate run --issue NUMBER [--issue NUMBER ...] [--runtime claude|copilot] [--concurrency 1..8] [--max-steps 1..100] [--timeout-ms MS] [--worker-timeout-ms MS] [--max-ai-credits NUMBER] [--dry-run]\n       agent-pipeline operate inspect | operate recover --issue NUMBER\nDefaults: runtime claude, concurrency 1, max steps 12, lane timeout 3600000 ms (maximum 86400000), worker timeout 900000 ms.",
+  agent:
+    "agent run --role triager|planner|plan-checker|builder|reviewer|ci-healer|shipper (--issue NUMBER | --pr NUMBER) [--namespace NAME] [--runtime claude|copilot] [--timeout-ms MS] [--max-ai-credits NUMBER] [--dry-run]\nRuns one routed stage using the supervisor's worktree and claim machinery. Default timeout: 900000 ms; maximum: 86400000 ms. Namespace is reviewer-only. Credits are Copilot-only and bounded per worker. Missing role credentials are refused.",
+  integration:
+    "integration install --runtime claude|copilot [--scope user|project] [--dry-run]\nDefault scope: user. Installs only on explicit invocation and preserves unrelated configuration.",
 };
 
 export function renderHelp(command?: string): string {

@@ -147,6 +147,22 @@ export interface GitHubWorkflowRun {
   headSha: string;
   status: string;
   conclusion: string | null;
+  attempt?: number;
+}
+
+export interface GitHubDeployment {
+  id: number;
+  sha: string;
+  environment: string;
+  actor: string;
+  artifactId: string;
+}
+
+export interface GitHubDeploymentStatus {
+  id: number;
+  state: string;
+  environment: string;
+  actor: string;
 }
 
 interface GitTreeEntry {
@@ -196,6 +212,7 @@ export class GitHubAdapter {
   private async gh(args: readonly string[], input?: unknown): Promise<string> {
     const result = await this.runner.run({
       command: "gh",
+      githubAuth: true,
       args,
       cwd: this.cwd,
       inheritEnv: [
@@ -291,6 +308,20 @@ export class GitHubAdapter {
   async currentActor(): Promise<string> {
     const text = await this.gh(["api", "user"]);
     return this.parse(actorSchema, text, "current actor").login;
+  }
+
+  async currentActorIdentity(): Promise<{ login: string; id: number }> {
+    const text = await this.gh(["api", "user"]);
+    return this.parse(
+      z
+        .object({
+          login: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/),
+          id: z.number().int().positive(),
+        })
+        .passthrough(),
+      text,
+      "commit actor identity",
+    );
   }
 
   async authStatus(): Promise<void> {
@@ -433,6 +464,40 @@ export class GitHubAdapter {
       baseSha ?? pr!.baseSha,
       headSha ?? pr!.headSha,
     );
+  }
+
+  async listPullRequests(
+    state: "open" | "all" = "open",
+  ): Promise<GitHubPullRequest[]> {
+    const text = await this.gh([
+      "api",
+      "--paginate",
+      "--slurp",
+      `repos/${this.repository}/pulls?state=${state}&per_page=100`,
+    ]);
+    const pages = this.parse(
+      z.array(z.array(pullRequestSchema)),
+      text,
+      "pull request list",
+    );
+    return pages.flat().map((pr) => ({
+      number: pr.number,
+      title: pr.title,
+      body: pr.body ?? "",
+      state: pr.state,
+      author: (pr.user ?? pr.author)?.login ?? "unknown",
+      labels: labelsFrom(pr.labels),
+      isDraft: pr.draft ?? pr.isDraft ?? false,
+      headSha: requireSha(pr.head?.sha ?? pr.headRefOid, "head SHA"),
+      baseSha: requireSha(pr.base?.sha ?? pr.baseRefOid, "base SHA"),
+      headRef: pr.head?.ref ?? pr.headRefName ?? "",
+      baseRef: pr.base?.ref ?? pr.baseRefName ?? "",
+      autoMergeEnabled: pr.auto_merge !== undefined && pr.auto_merge !== null,
+      ...(pr.merged_at === undefined ? {} : { mergedAt: pr.merged_at }),
+      ...(pr.merge_commit_sha === undefined
+        ? {}
+        : { mergeCommitSha: pr.merge_commit_sha }),
+    }));
   }
 
   /**
@@ -652,25 +717,29 @@ export class GitHubAdapter {
     requireSha(sha, "check SHA");
     const text = await this.gh([
       "api",
+      "--paginate",
+      "--slurp",
       `repos/${this.repository}/commits/${sha}/check-runs?per_page=100`,
     ]);
     const response = this.parse(
-      z.object({ check_runs: z.array(checkRunSchema) }).passthrough(),
+      z.array(z.object({ check_runs: z.array(checkRunSchema) }).passthrough()),
       text,
       "check runs",
     );
-    return response.check_runs.map((check) => ({
-      id: check.id,
-      name: check.name,
-      status: check.status,
-      conclusion: check.conclusion,
-      ...(check.completed_at === undefined || check.completed_at === null
-        ? {}
-        : { completedAt: check.completed_at }),
-      ...(runIdFromUrl(check.details_url) === undefined
-        ? {}
-        : { runId: runIdFromUrl(check.details_url)! }),
-    }));
+    return response
+      .flatMap((page) => page.check_runs)
+      .map((check) => ({
+        id: check.id,
+        name: check.name,
+        status: check.status,
+        conclusion: check.conclusion,
+        ...(check.completed_at === undefined || check.completed_at === null
+          ? {}
+          : { completedAt: check.completed_at }),
+        ...(runIdFromUrl(check.details_url) === undefined
+          ? {}
+          : { runId: runIdFromUrl(check.details_url)! }),
+      }));
   }
 
   async listPullRequestReviews(number: number): Promise<GitHubReview[]> {
@@ -701,6 +770,64 @@ export class GitHubAdapter {
       commitSha: requireSha(review.commit_id, "review commit SHA"),
       submittedAt: review.submitted_at ?? "",
     }));
+  }
+
+  async listDeployments(
+    sha: string,
+    environment: string,
+  ): Promise<GitHubDeployment[]> {
+    const text = await this.gh([
+      "api",
+      "--paginate",
+      "--slurp",
+      `repos/${this.repository}/deployments?sha=${requireSha(sha, "deployment SHA")}&environment=${encodeURIComponent(environment)}&per_page=100`,
+    ]);
+    const schema = z
+      .object({
+        id: z.number().int().positive(),
+        sha: z.string(),
+        environment: z.string().min(1),
+        creator: actorSchema,
+        payload: z
+          .object({
+            artifactId: z.string().regex(/^(?:[^\s]+@)?sha256:[0-9a-f]{64}$/),
+          })
+          .passthrough(),
+      })
+      .passthrough();
+    const pages = this.parse(z.array(z.array(schema)), text, "deployments");
+    return pages.flat().map((entry) => ({
+      id: entry.id,
+      sha: requireSha(entry.sha, "deployment SHA"),
+      environment: entry.environment,
+      actor: entry.creator.login,
+      artifactId: entry.payload.artifactId,
+    }));
+  }
+
+  async deploymentStatuses(id: number): Promise<GitHubDeploymentStatus[]> {
+    const text = await this.gh([
+      "api",
+      "--paginate",
+      "--slurp",
+      `repos/${this.repository}/deployments/${id}/statuses?per_page=100`,
+    ]);
+    const schema = z
+      .object({
+        id: z.number().int().positive(),
+        state: z.string(),
+        environment: z.string().min(1),
+        creator: actorSchema,
+      })
+      .passthrough();
+    return this.parse(z.array(z.array(schema)), text, "deployment statuses")
+      .flat()
+      .map((entry) => ({
+        id: entry.id,
+        state: entry.state,
+        environment: entry.environment,
+        actor: entry.creator.login,
+      }));
   }
 
   async listPullRequestCommitActors(number: number): Promise<string[]> {
@@ -906,10 +1033,23 @@ export class GitHubAdapter {
         },
       );
     }
-    for (const label of currentStatuses) {
-      if (label !== next) await this.removeIssueLabel(number, label);
-    }
-    await this.addIssueLabels(number, [next]);
+    if (currentStatuses.length === 1 && currentStatuses[0] === next)
+      return before;
+    const labels = [
+      ...before.labels.filter((label) => !label.startsWith("status:")),
+      next,
+    ];
+    await this.ghWrite(
+      [
+        "api",
+        "--method",
+        "PUT",
+        `repos/${this.repository}/issues/${number}/labels`,
+        "--input",
+        "-",
+      ],
+      { labels },
+    );
     const after = await this.getIssue(number);
     const afterStatuses = after.labels.filter((label) =>
       label.startsWith("status:"),
@@ -1021,18 +1161,7 @@ export class GitHubAdapter {
     return pr;
   }
 
-  async rerunWorkflow(
-    runId: number,
-    expectedSha: string,
-  ): Promise<GitHubWorkflowRun> {
-    await this.ghWrite([
-      "run",
-      "rerun",
-      String(runId),
-      "--failed",
-      "--repo",
-      this.repository,
-    ]);
+  async getWorkflowRun(runId: number): Promise<GitHubWorkflowRun> {
     const text = await this.gh([
       "run",
       "view",
@@ -1040,7 +1169,7 @@ export class GitHubAdapter {
       "--repo",
       this.repository,
       "--json",
-      "databaseId,headSha,status,conclusion",
+      "databaseId,headSha,status,conclusion,attempt",
     ]);
     const run = this.parse(
       z.object({
@@ -1048,34 +1177,65 @@ export class GitHubAdapter {
         headSha: z.string(),
         status: z.string(),
         conclusion: z.string().nullable(),
+        attempt: z.number().int().positive(),
       }),
       text,
-      "workflow rerun read-back",
+      "workflow execution",
     );
-    const headSha = requireSha(run.headSha, "workflow head SHA");
-    if (headSha !== expectedSha) {
-      throw new OutcomeError(
-        "STALE",
-        "Workflow rerun targets a different head",
-        {
-          expected: expectedSha,
-          actual: headSha,
-        },
-      );
-    }
-    if (run.status === "completed" && run.conclusion !== null) {
-      throw new OutcomeError(
-        "UNKNOWN",
-        "Workflow rerun did not enter a new observable execution state",
-        { status: run.status, conclusion: run.conclusion },
-      );
-    }
+    if (run.databaseId !== runId)
+      throw new OutcomeError("MALFORMED", "Workflow run identity mismatch");
     return {
       id: run.databaseId,
-      headSha,
+      headSha: requireSha(run.headSha, "workflow head SHA"),
       status: run.status,
       conclusion: run.conclusion,
+      attempt: run.attempt,
     };
+  }
+
+  async rerunWorkflow(
+    runId: number,
+    expectedSha: string,
+    expectedAttempt: number,
+  ): Promise<GitHubWorkflowRun> {
+    const before = await this.getWorkflowRun(runId);
+    if (before.headSha !== expectedSha)
+      throw new OutcomeError("STALE", "Workflow head moved");
+    if (before.attempt! > expectedAttempt) return before;
+    if (before.attempt !== expectedAttempt || before.status !== "completed") {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Workflow execution is not eligible for this reserved retry",
+      );
+    }
+    try {
+      await this.ghWrite([
+        "run",
+        "rerun",
+        String(runId),
+        "--failed",
+        "--repo",
+        this.repository,
+      ]);
+    } catch (error) {
+      if (!(error instanceof OutcomeError) || error.outcome.code !== "UNKNOWN")
+        throw error;
+      const recovered = await this.getWorkflowRun(runId);
+      if (
+        recovered.headSha === expectedSha &&
+        recovered.attempt! > expectedAttempt
+      )
+        return recovered;
+      throw error;
+    }
+    const after = await this.getWorkflowRun(runId);
+    if (after.headSha !== expectedSha || after.attempt! <= expectedAttempt) {
+      throw new OutcomeError(
+        "UNKNOWN",
+        "Workflow rerun has no confirmed new execution attempt",
+      );
+    }
+    return after;
   }
 
   async mergeWithExpectedHead(

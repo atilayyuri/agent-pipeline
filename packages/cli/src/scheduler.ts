@@ -1,0 +1,1534 @@
+import {
+  lstat,
+  mkdir,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  rmdir,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
+import { writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { hostname } from "node:os";
+import path from "node:path";
+import { OutcomeError, type Outcome } from "./outcome.js";
+import type { ProcessRunner } from "./process.js";
+import {
+  workerRoles,
+  runRuntimeWorker,
+  type WorkerRole,
+  type RuntimeDependencies,
+  type RuntimeName,
+  type RuntimeWorkerResult,
+} from "./runtime.js";
+
+export const maximumConcurrency = 8;
+
+export interface SchedulerOptions {
+  issues: readonly number[];
+  runtime: RuntimeName;
+  concurrency?: number;
+  dryRun?: boolean;
+  maxSteps?: number;
+  timeoutMs?: number;
+  workerTimeoutMs?: number;
+  maxAiCredits?: number;
+  signal?: AbortSignal;
+}
+
+export interface AgentStageOptions {
+  role: WorkerRole;
+  issue?: number;
+  pr?: number;
+  namespace?: string;
+  runtime: RuntimeName;
+  dryRun?: boolean;
+  timeoutMs?: number;
+  maxAiCredits?: number;
+  signal?: AbortSignal;
+}
+
+interface LaneRunOptions extends SchedulerOptions {
+  requestedRole?: WorkerRole;
+  routePr?: number;
+  namespace?: string;
+  singleStage?: boolean;
+}
+
+export interface SchedulerScope {
+  cwd: string;
+  role: WorkerRole;
+  signal?: AbortSignal;
+}
+
+export interface SchedulerDependencies extends RuntimeDependencies {
+  cwd: string;
+  repo: string;
+  execute: (argv: readonly string[], scope: SchedulerScope) => Promise<Outcome>;
+  claimRenewalMs?: number;
+  gitRunner?: (role: WorkerRole) => ProcessRunner;
+  signal?: AbortSignal;
+}
+
+export interface LaneReport {
+  issue: number;
+  status: "completed" | "parked" | "dry-run";
+  reason: string;
+  next: WorkerRole | null;
+  steps: number;
+  elapsedMs: number;
+  workers: RuntimeWorkerResult[];
+  worktrees: string[];
+  claimRelease?: string;
+  error?: { code: string; message: string };
+  observed?: {
+    next: WorkerRole | null;
+    stop: string | null;
+    pr?: number;
+    headSha?: string;
+  };
+}
+
+export interface AgentStageReport {
+  role: WorkerRole;
+  runtime: RuntimeName;
+  issue: number;
+  pr?: number;
+  namespace?: string;
+  execution: "completed" | "failed" | "parked" | "dry-run";
+  delivery: "not-asserted";
+  elapsedMs: number;
+  workerCount: number;
+  observation: Omit<LaneReport, "status">;
+}
+
+export interface SchedulerReport {
+  runtime: RuntimeName;
+  concurrency: number;
+  requested: number;
+  uniqueIssues: number;
+  elapsedMs: number;
+  workerCount: number;
+  lanes: LaneReport[];
+}
+
+interface Route {
+  issue: number;
+  next: WorkerRole | null;
+  stop: string | null;
+  pr?: number;
+  headSha?: string;
+  baseSha?: string;
+  policySha?: string;
+  fingerprint: string;
+}
+
+interface LaneMetadata {
+  version: 1;
+  repository: string;
+  issue: number;
+  nonce: string;
+  branch: string;
+  worktree: string;
+  baseSha: string;
+  mode?: "build" | "read-only";
+}
+
+function matchesLaneMetadata(
+  value: unknown,
+  repository: string,
+  issue: number,
+  worktree: string,
+): value is LaneMetadata {
+  return (
+    object(value) &&
+    value.version === 1 &&
+    value.repository === repository &&
+    value.issue === issue &&
+    value.worktree === worktree &&
+    typeof value.nonce === "string" &&
+    /^[0-9a-f-]{36}$/i.test(value.nonce) &&
+    value.branch ===
+      `agent-pipeline/issue-${issue}-${value.nonce.slice(0, 8)}` &&
+    (value.mode === undefined ||
+      value.mode === "build" ||
+      value.mode === "read-only") &&
+    sha(value.baseSha)
+  );
+}
+
+interface LaneLock {
+  version: 1;
+  id: string;
+  pid: number;
+  hostname: string;
+  issue: number;
+  startedAt: string;
+  workerState: "idle" | "active";
+}
+
+function processAlive(pid: number, group = false): boolean {
+  try {
+    process.kill(group ? -pid : pid, 0);
+    return true;
+  } catch (error) {
+    return !(
+      error instanceof Error &&
+      "code" in error &&
+      error.code === "ESRCH"
+    );
+  }
+}
+
+interface RepositoryContext {
+  cwd: string;
+  directory: string;
+}
+
+function object(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function missing(error: unknown): boolean {
+  return error instanceof Error && "code" in error && error.code === "ENOENT";
+}
+
+function positive(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function sha(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{40}$/i.test(value);
+}
+
+function reason(error: unknown): string {
+  return error instanceof OutcomeError ? error.outcome.code : "INTERNAL";
+}
+
+function checked(outcome: Outcome): unknown {
+  if (!outcome.ok) {
+    throw new OutcomeError(
+      outcome.code,
+      outcome.message,
+      outcome.data,
+      outcome.retryable,
+    );
+  }
+  return outcome.data;
+}
+
+function decodeRoute(value: unknown, issue: number): Route {
+  if (!object(value)) {
+    throw new OutcomeError("MALFORMED", "Routing returned no state");
+  }
+  if (
+    value.next !== null &&
+    !(workerRoles as readonly unknown[]).includes(value.next)
+  ) {
+    throw new OutcomeError("MALFORMED", "Routing returned an unknown role");
+  }
+  const target = object(value.target) ? value.target : value;
+  const issueNumber = positive(target.issue)
+    ? target.issue
+    : positive(value.issue)
+      ? value.issue
+      : target.kind === "issue"
+        ? target.number
+        : value.issueNumber;
+  if (issueNumber !== issue) {
+    throw new OutcomeError(
+      "MALFORMED",
+      "Routing issue identity does not match the lane",
+    );
+  }
+  const pr = positive(value.pr)
+    ? value.pr
+    : target.kind === "pull-request" && positive(target.number)
+      ? target.number
+      : undefined;
+  const headSha = sha(target.sha)
+    ? target.sha
+    : sha(value.headSha)
+      ? value.headSha
+      : undefined;
+  const baseSha = sha(value.baseSha) ? value.baseSha : undefined;
+  const policySha = sha(value.policySha) ? value.policySha : undefined;
+  if (
+    (["reviewer", "ci-healer", "shipper"].includes(String(value.next)) &&
+      (pr === undefined || headSha === undefined)) ||
+    (value.next === null && typeof value.stop !== "string")
+  ) {
+    throw new OutcomeError(
+      "MALFORMED",
+      "Routing omitted a required target or stop reason",
+    );
+  }
+
+  return {
+    issue,
+    next: value.next as WorkerRole | null,
+    stop: typeof value.stop === "string" ? value.stop : null,
+    ...(pr === undefined ? {} : { pr }),
+    ...(headSha === undefined ? {} : { headSha }),
+    ...(baseSha === undefined ? {} : { baseSha }),
+    ...(policySha === undefined ? {} : { policySha }),
+    fingerprint: JSON.stringify([
+      target.kind,
+      target.number,
+      issue,
+      pr,
+      value.next,
+      value.stop,
+      value.current ?? value.state,
+      headSha,
+      baseSha,
+      policySha,
+      value.configDigest,
+    ]),
+  };
+}
+
+function terminal(stop: string | null): boolean {
+  return (
+    stop !== null &&
+    [
+      "done",
+      "closed",
+      "merged",
+      "complete",
+      "terminal",
+      "issue is closed",
+      "pull request is merged",
+      "pull request is closed",
+    ].includes(stop)
+  );
+}
+
+async function git(
+  dependencies: SchedulerDependencies,
+  cwd: string,
+  args: readonly string[],
+  role: WorkerRole = "builder",
+  githubAuth = false,
+): Promise<string> {
+  const result = await (
+    dependencies.gitRunner?.(role) ?? dependencies.runner
+  ).run({
+    command: "git",
+    args: [
+      ...(githubAuth ? [] : ["-c", "core.hooksPath=/dev/null"]),
+      "-c",
+      "core.fsmonitor=false",
+      ...args,
+    ],
+    ...(githubAuth ? { githubAuth: true } : {}),
+    cwd,
+    env: {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      GIT_TERMINAL_PROMPT: "0",
+      ...(githubAuth ? {} : { GIT_CONFIG_NOSYSTEM: "1" }),
+    },
+    inheritEnv: [],
+    timeoutMs: 30_000,
+    ...(dependencies.signal === undefined
+      ? {}
+      : { signal: dependencies.signal }),
+  });
+  if (result.exitCode !== 0) {
+    throw new OutcomeError("GIT_FAILURE", "Managed worktree operation failed", {
+      operation: args[0],
+    });
+  }
+
+  return result.stdout.trim();
+}
+
+async function ensureCommit(
+  dependencies: SchedulerDependencies,
+  cwd: string,
+  commit: string,
+  role: WorkerRole,
+): Promise<void> {
+  try {
+    await git(
+      dependencies,
+      cwd,
+      ["cat-file", "-e", `${commit}^{commit}`],
+      role,
+    );
+  } catch (error) {
+    if (
+      !(error instanceof OutcomeError) ||
+      error.outcome.code !== "GIT_FAILURE"
+    )
+      throw error;
+    if (dependencies.gitRunner === undefined) {
+      throw new OutcomeError(
+        "NOT_FOUND",
+        "Immutable worktree base is absent; configure scoped Git transport before fetching it",
+      );
+    }
+    await git(
+      dependencies,
+      cwd,
+      [
+        "fetch",
+        "--no-tags",
+        "--no-write-fetch-head",
+        `https://github.com/${dependencies.repo}.git`,
+        commit,
+      ],
+      role,
+      true,
+    );
+    await git(
+      dependencies,
+      cwd,
+      ["cat-file", "-e", `${commit}^{commit}`],
+      role,
+    );
+  }
+}
+
+function repositoryFromRemote(value: string): string | undefined {
+  const match =
+    /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/.exec(
+      value,
+    );
+  return match?.[1];
+}
+
+async function repositoryContext(
+  dependencies: SchedulerDependencies,
+  role: WorkerRole = "builder",
+): Promise<RepositoryContext> {
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(dependencies.repo)) {
+    throw new OutcomeError(
+      "CONFIG_INVALID",
+      "Scheduler requires an exact owner/repository identity",
+    );
+  }
+  const cwd = await realpath(dependencies.cwd);
+  const root = await realpath(
+    await git(dependencies, cwd, ["rev-parse", "--show-toplevel"], role),
+  );
+  if (root !== cwd) {
+    throw new OutcomeError(
+      "CONFLICT",
+      "Registered project path must be the exact repository root",
+    );
+  }
+  const remote = await git(
+    dependencies,
+    cwd,
+    ["remote", "get-url", "origin"],
+    role,
+  );
+  if (repositoryFromRemote(remote) !== dependencies.repo) {
+    throw new OutcomeError(
+      "CONFLICT",
+      "Registered repository does not match the checkout origin",
+    );
+  }
+  const common = await realpath(
+    await git(
+      dependencies,
+      cwd,
+      ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+      role,
+    ),
+  );
+  return { cwd, directory: path.join(common, "agent-pipeline") };
+}
+
+async function readJson(file: string): Promise<unknown> {
+  const info = await lstat(file);
+  if (!info.isFile() || info.isSymbolicLink()) {
+    throw new OutcomeError(
+      "CONFLICT",
+      "Managed metadata must be a regular file",
+    );
+  }
+  try {
+    return JSON.parse(await readFile(file, "utf8")) as unknown;
+  } catch {
+    throw new OutcomeError(
+      "MALFORMED",
+      "Managed metadata is unreadable; inspect it before recovery",
+    );
+  }
+}
+
+async function ensureDirectory(directory: string): Promise<void> {
+  try {
+    await mkdir(directory, { mode: 0o700 });
+  } catch (error) {
+    if (!(
+      error instanceof Error &&
+      "code" in error &&
+      error.code === "EEXIST"
+    )) {
+      throw error;
+    }
+    const info = await lstat(directory);
+    if (!info.isDirectory() || info.isSymbolicLink()) {
+      throw new OutcomeError(
+        "CONFLICT",
+        "Managed state directory is not a real directory",
+      );
+    }
+  }
+}
+
+async function acquireLock(
+  context: RepositoryContext,
+  issue: number,
+): Promise<{ directory: string; lock: LaneLock }> {
+  await ensureDirectory(context.directory);
+  await ensureDirectory(path.join(context.directory, "locks"));
+  const directory = path.join(context.directory, "locks", String(issue));
+  try {
+    await mkdir(directory, { mode: 0o700 });
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "EEXIST") {
+      throw new OutcomeError(
+        "CONFLICT",
+        "A managed lane lock already exists; inspect or explicitly recover it before resuming",
+      );
+    }
+    throw error;
+  }
+  const lock: LaneLock = {
+    version: 1,
+    id: randomUUID(),
+    pid: process.pid,
+    hostname: hostname(),
+    issue,
+    startedAt: new Date().toISOString(),
+    workerState: "idle",
+  };
+  await writeFile(path.join(directory, "owner.json"), JSON.stringify(lock), {
+    flag: "wx",
+    mode: 0o600,
+  });
+  return { directory, lock };
+}
+
+async function releaseLock(directory: string, lock: LaneLock): Promise<void> {
+  const current = await readJson(path.join(directory, "owner.json"));
+  if (!object(current) || current.id !== lock.id) {
+    throw new OutcomeError("CONFLICT", "Managed lane lock ownership changed");
+  }
+  try {
+    await unlink(path.join(directory, "worker.json"));
+  } catch (error) {
+    if (!missing(error)) throw error;
+  }
+  await unlink(path.join(directory, "owner.json"));
+  await rmdir(directory);
+}
+
+async function laneWorktree(
+  dependencies: SchedulerDependencies,
+  context: RepositoryContext,
+  route: Route,
+): Promise<LaneMetadata> {
+  const role = route.next ?? "builder";
+  const readOnly =
+    role === "reviewer" || role === "shipper" || role === "ci-healer";
+  await ensureDirectory(path.join(context.directory, "lanes"));
+  await ensureDirectory(path.join(context.directory, "worktrees"));
+  const file = path.join(context.directory, "lanes", `${route.issue}.json`);
+  const worktree = path.join(
+    context.directory,
+    "worktrees",
+    `issue-${route.issue}`,
+  );
+  let existing: unknown;
+  try {
+    existing = await readJson(file);
+  } catch (error) {
+    if (!missing(error)) throw error;
+  }
+  if (existing !== undefined) {
+    if (
+      !matchesLaneMetadata(existing, dependencies.repo, route.issue, worktree)
+    ) {
+      throw new OutcomeError(
+        "CONFLICT",
+        "Existing lane metadata does not match this managed issue",
+      );
+    }
+    const metadata = existing;
+    if (readOnly) return metadata;
+    if (metadata.mode === "read-only") {
+      throw new OutcomeError(
+        "CONFLICT",
+        "This lane has only review metadata, not an owned builder checkout",
+      );
+    }
+    if ((await realpath(worktree)) !== worktree) {
+      throw new OutcomeError(
+        "CONFLICT",
+        "Existing managed worktree is linked elsewhere",
+      );
+    }
+    const branch = await git(
+      dependencies,
+      worktree,
+      ["branch", "--show-current"],
+      role,
+    );
+    const status = await git(
+      dependencies,
+      worktree,
+      ["status", "--porcelain"],
+      role,
+    );
+    const root = await git(
+      dependencies,
+      worktree,
+      ["rev-parse", "--show-toplevel"],
+      role,
+    );
+    if (branch !== metadata.branch || root !== worktree) {
+      throw new OutcomeError(
+        "CONFLICT",
+        "Existing managed worktree identity changed",
+      );
+    }
+    if (status !== "") {
+      throw new OutcomeError(
+        "DIRTY",
+        "Existing managed worktree is dirty; preserved for explicit recovery",
+      );
+    }
+    return metadata;
+  }
+  try {
+    await lstat(worktree);
+    throw new OutcomeError(
+      "CONFLICT",
+      "Refusing to adopt an existing unowned worktree",
+    );
+  } catch (error) {
+    if (!missing(error)) throw error;
+  }
+  const baseSha = route.baseSha ?? route.policySha;
+  if (baseSha === undefined) {
+    throw new OutcomeError(
+      "MALFORMED",
+      "Routing omitted the immutable base for a new managed worktree",
+    );
+  }
+  const nonce = randomUUID();
+  if (!readOnly && route.pr !== undefined) {
+    throw new OutcomeError(
+      "CONFLICT",
+      "An existing PR requires its matching managed builder worktree; refusing to guess a new checkout",
+    );
+  }
+  const metadata: LaneMetadata = {
+    version: 1,
+    repository: dependencies.repo,
+    issue: route.issue,
+    nonce,
+    branch: `agent-pipeline/issue-${route.issue}-${nonce.slice(0, 8)}`,
+    worktree,
+    baseSha,
+    mode: readOnly ? "read-only" : "build",
+  };
+  if (!readOnly) await ensureCommit(dependencies, context.cwd, baseSha, role);
+  await writeFile(file, JSON.stringify(metadata), { flag: "wx", mode: 0o600 });
+  if (readOnly) return metadata;
+  await git(
+    dependencies,
+    context.cwd,
+    ["worktree", "add", "-b", metadata.branch, "--", worktree, baseSha],
+    role,
+  );
+  return metadata;
+}
+
+function claimArgs(action: string, route: Route, nonce: string): string[] {
+  return [
+    "claim",
+    action,
+    "--issue",
+    String(route.issue),
+    "--lane-nonce",
+    nonce,
+    ...(route.pr === undefined ? [] : ["--pr", String(route.pr)]),
+  ];
+}
+
+function claimExpiry(value: unknown, nonce: string): number {
+  const claim = object(value) && object(value.claim) ? value.claim : undefined;
+  const expiresAt =
+    claim !== undefined && typeof claim.expiresAt === "string"
+      ? Date.parse(claim.expiresAt)
+      : NaN;
+  if (
+    claim?.laneNonce !== nonce ||
+    !Number.isFinite(expiresAt) ||
+    expiresAt <= Date.now()
+  ) {
+    throw new OutcomeError(
+      "MALFORMED",
+      "Claim read-back omitted a live matching nonce and expiration",
+    );
+  }
+  return expiresAt;
+}
+
+async function readRoute(
+  dependencies: SchedulerDependencies,
+  issue: number,
+  role: WorkerRole = "builder",
+  pr?: number,
+): Promise<Route> {
+  return decodeRoute(
+    checked(
+      await dependencies.execute(
+        [
+          "operate",
+          "next-state",
+          pr === undefined ? "--issue" : "--pr",
+          String(pr ?? issue),
+        ],
+        { cwd: dependencies.cwd, role },
+      ),
+    ),
+    issue,
+  );
+}
+
+async function runLane(
+  issue: number,
+  options: LaneRunOptions,
+  dependencies: SchedulerDependencies,
+  context: RepositoryContext,
+  initialRoute?: Route,
+): Promise<LaneReport> {
+  const started = performance.now();
+  const deadline = new AbortController();
+  const deadlineTimer = setTimeout(
+    () => deadline.abort(),
+    options.timeoutMs ?? 60 * 60_000,
+  );
+  const originalExecute = dependencies.execute;
+  const laneSignal =
+    options.signal === undefined
+      ? deadline.signal
+      : AbortSignal.any([deadline.signal, options.signal]);
+  dependencies = {
+    ...dependencies,
+    signal: laneSignal,
+    execute: (argv, scope) =>
+      originalExecute(argv, {
+        ...scope,
+        signal:
+          scope.signal === undefined
+            ? laneSignal
+            : AbortSignal.any([laneSignal, scope.signal]),
+      }),
+  };
+  const report: LaneReport = {
+    issue,
+    status: "parked",
+    reason: "not-started",
+    next: null,
+    steps: 0,
+    elapsedMs: 0,
+    workers: [],
+    worktrees: [],
+  };
+  let owned: Awaited<ReturnType<typeof acquireLock>> | undefined;
+  let metadata: LaneMetadata | undefined;
+  let lease: Route | undefined;
+  let leaseExpiresAt: number | undefined;
+  const readRole = options.requestedRole ?? "builder";
+  const observe = (route: Route) => {
+    report.next = route.next;
+    report.observed = {
+      next: route.next,
+      stop: route.stop,
+      ...(route.pr === undefined ? {} : { pr: route.pr }),
+      ...(route.headSha === undefined ? {} : { headSha: route.headSha }),
+    };
+  };
+  try {
+    let route =
+      initialRoute ??
+      (await readRoute(dependencies, issue, readRole, options.routePr));
+    observe(route);
+    if (options.dryRun) {
+      report.status = "dry-run";
+      report.reason =
+        route.stop ??
+        (options.requestedRole !== undefined &&
+        route.next !== options.requestedRole
+          ? "role-not-routable"
+          : "ready");
+      return report;
+    }
+    owned = await acquireLock(context, issue);
+    // Another manager may have completed a stage while this manager waited for GitHub.
+    route = await readRoute(dependencies, issue, readRole, options.routePr);
+    for (let step = 0; step < (options.maxSteps ?? 12); step += 1) {
+      observe(route);
+      if (route.next === null) {
+        report.reason = route.stop ?? "routing-stopped";
+        if (terminal(route.stop)) {
+          report.status = "completed";
+        }
+        return report;
+      }
+      if (
+        options.requestedRole !== undefined &&
+        route.next !== options.requestedRole
+      ) {
+        report.reason = "role-not-routable";
+        return report;
+      }
+      if (laneSignal.aborted) {
+        report.reason = deadline.signal.aborted ? "lane-timeout" : "cancelled";
+        return report;
+      }
+      const remaining =
+        (options.timeoutMs ?? 60 * 60_000) - (performance.now() - started);
+      if (remaining <= 0) {
+        report.reason = "lane-timeout";
+        return report;
+      }
+      metadata ??= await laneWorktree(dependencies, context, route);
+      const readOnly =
+        route.next === "reviewer" ||
+        route.next === "shipper" ||
+        route.next === "ci-healer";
+      if (!readOnly && metadata.mode === "read-only") {
+        throw new OutcomeError(
+          "CONFLICT",
+          "This lane has no owned builder checkout to resume",
+        );
+      }
+      if (!readOnly && !report.worktrees.includes(metadata.worktree))
+        report.worktrees.push(metadata.worktree);
+      const stageDirectory = path.join(
+        context.directory,
+        "stages",
+        `${issue}-${randomUUID()}`,
+      );
+      await ensureDirectory(path.join(context.directory, "stages"));
+      await mkdir(stageDirectory, { mode: 0o700 });
+      let cwd = metadata.worktree;
+      let review: { directory: string; diffFile: string } | undefined;
+      if (readOnly) {
+        cwd = path.join(
+          context.directory,
+          "worktrees",
+          `${route.next}-${issue}-${randomUUID()}`,
+        );
+        await ensureCommit(
+          dependencies,
+          context.cwd,
+          route.baseSha ?? metadata.baseSha,
+          route.next,
+        );
+        await git(
+          dependencies,
+          context.cwd,
+          [
+            "worktree",
+            "add",
+            "--detach",
+            "--",
+            cwd,
+            route.baseSha ?? metadata.baseSha,
+          ],
+          route.next,
+        );
+        report.worktrees.push(cwd);
+      }
+      if (route.next === "reviewer") {
+        const prepared = checked(
+          await dependencies.execute(
+            [
+              "review",
+              "prepare",
+              "--pr",
+              String(route.pr),
+              "--sha",
+              route.headSha!,
+            ],
+            { cwd, role: "reviewer" },
+          ),
+        );
+        if (
+          !object(prepared) ||
+          prepared.pr !== route.pr ||
+          prepared.headSha !== route.headSha ||
+          typeof prepared.directory !== "string" ||
+          typeof prepared.diffFile !== "string" ||
+          !path.isAbsolute(prepared.directory) ||
+          path
+            .relative(path.dirname(context.directory), prepared.directory)
+            .startsWith("..") ||
+          prepared.diffFile !== path.join(prepared.directory, "review.patch")
+        ) {
+          throw new OutcomeError(
+            "MALFORMED",
+            "Review preparation returned no matching immutable patch",
+          );
+        }
+        review = { directory: prepared.directory, diffFile: prepared.diffFile };
+      }
+      if (route.next === "builder") {
+        const acquired = checked(
+          await dependencies.execute(
+            claimArgs("acquire", route, metadata.nonce),
+            {
+              cwd,
+              role: "builder",
+            },
+          ),
+        );
+        lease = route;
+        leaseExpiresAt = claimExpiry(acquired, metadata.nonce);
+      }
+      const workerRole = route.next;
+      const beforeWorker = await readRoute(
+        dependencies,
+        issue,
+        readRole,
+        options.routePr,
+      );
+      if (
+        beforeWorker.next !== workerRole ||
+        beforeWorker.pr !== route.pr ||
+        beforeWorker.headSha !== route.headSha
+      ) {
+        route = beforeWorker;
+        observe(route);
+        if (lease !== undefined) lease = beforeWorker;
+        continue;
+      }
+      route = beforeWorker;
+      if (lease !== undefined) lease = beforeWorker;
+      const controller = new AbortController();
+      const signal = AbortSignal.any([controller.signal, laneSignal]);
+      let renewalFailed = false;
+      let renewal: Promise<void> | undefined;
+      const timer =
+        lease === undefined
+          ? undefined
+          : setInterval(
+              () => {
+                if (renewal !== undefined) return;
+                renewal = dependencies
+                  .execute(claimArgs("renew", lease!, metadata!.nonce), {
+                    cwd: metadata!.worktree,
+                    role: "builder",
+                    signal,
+                  })
+                  .then((outcome) => {
+                    leaseExpiresAt = claimExpiry(
+                      checked(outcome),
+                      metadata!.nonce,
+                    );
+                  })
+                  .catch(() => {
+                    renewalFailed = true;
+                    controller.abort();
+                  })
+                  .finally(() => {
+                    renewal = undefined;
+                  });
+              },
+              Math.max(
+                1,
+                Math.min(
+                  dependencies.claimRenewalMs ?? 30_000,
+                  Math.floor(
+                    ((leaseExpiresAt ?? Date.now() + 90_000) - Date.now()) / 3,
+                  ),
+                ),
+              ),
+            );
+      const workerRecord = path.join(owned.directory, "worker.json");
+      await writeFile(
+        path.join(owned.directory, "owner.json"),
+        JSON.stringify({
+          ...owned.lock,
+          workerState: "active",
+        }),
+        { mode: 0o600 },
+      );
+      await writeFile(
+        workerRecord,
+        JSON.stringify({ status: "launching", stageDirectory, cwd }),
+        {
+          mode: 0o600,
+        },
+      );
+      try {
+        const worker = await runRuntimeWorker(
+          {
+            runtime: options.runtime,
+            role: workerRole,
+            issue,
+            ...(route.pr === undefined ? {} : { pr: route.pr }),
+            ...(route.headSha === undefined ? {} : { headSha: route.headSha }),
+            cwd,
+            laneNonce: metadata.nonce,
+            stageDirectory,
+            timeoutMs: Math.max(
+              1,
+              Math.floor(
+                Math.min(
+                  (options.timeoutMs ?? 60 * 60_000) -
+                    (performance.now() - started),
+                  options.workerTimeoutMs ?? 15 * 60_000,
+                ),
+              ),
+            ),
+            signal,
+            onSpawn: (pid) => {
+              writeFileSync(
+                workerRecord,
+                JSON.stringify({
+                  status: "running",
+                  pid,
+                  processGroup: pid,
+                  stageDirectory,
+                  cwd,
+                }),
+                { mode: 0o600 },
+              );
+            },
+            ...(review === undefined ? {} : { review }),
+            ...(options.namespace === undefined
+              ? {}
+              : { namespace: options.namespace }),
+            ...(options.maxAiCredits === undefined
+              ? {}
+              : { maxAiCredits: options.maxAiCredits }),
+          },
+          dependencies,
+        );
+        if (timer !== undefined) clearInterval(timer);
+        if (renewal !== undefined) await renewal;
+        report.workers.push(worker);
+        report.steps += 1;
+        const after = await readRoute(
+          { ...dependencies, execute: originalExecute },
+          issue,
+          readRole,
+          options.routePr,
+        );
+        observe(after);
+        if (lease !== undefined) lease = after;
+        if (renewalFailed) {
+          report.reason = "claim-renewal-failed";
+          return report;
+        }
+        if (worker.cancelled || worker.timedOut || worker.exitCode !== 0) {
+          report.reason = deadline.signal.aborted
+            ? "lane-timeout"
+            : worker.timedOut
+              ? "worker-timeout"
+              : worker.cancelled
+                ? "cancelled"
+                : "worker-failed";
+          return report;
+        }
+        if (options.singleStage) {
+          report.reason = "stage-executed";
+          return report;
+        }
+        if (after.fingerprint === route.fingerprint) {
+          report.reason = "no-progress";
+          return report;
+        }
+        route = after;
+      } finally {
+        if (timer !== undefined) clearInterval(timer);
+        if (renewal !== undefined) await renewal;
+        await writeFile(
+          workerRecord,
+          JSON.stringify({ status: "stopped", stageDirectory, cwd }),
+          {
+            mode: 0o600,
+          },
+        );
+      }
+    }
+    observe(route);
+    report.reason =
+      route.next === null ? (route.stop ?? "routing-stopped") : "step-limit";
+    if (route.next === null && terminal(route.stop))
+      report.status = "completed";
+  } catch (error) {
+    report.reason = deadline.signal.aborted
+      ? "lane-timeout"
+      : options.signal?.aborted
+        ? "cancelled"
+        : reason(error);
+    if (error instanceof OutcomeError) {
+      report.error = {
+        code: error.outcome.code,
+        message: error.outcome.message,
+      };
+    }
+  } finally {
+    clearTimeout(deadlineTimer);
+    if (lease !== undefined && metadata !== undefined) {
+      try {
+        const outcome = await originalExecute(
+          claimArgs("release", lease, metadata.nonce),
+          {
+            cwd: metadata.worktree,
+            role: "builder",
+          },
+        );
+        report.claimRelease = outcome.code;
+      } catch (error) {
+        report.claimRelease = reason(error);
+      }
+    }
+    if (owned !== undefined) {
+      try {
+        await releaseLock(owned.directory, owned.lock);
+      } catch (error) {
+        report.status = "parked";
+        report.reason = `lock-release-${reason(error)}`;
+      }
+    }
+    report.elapsedMs = Math.round(performance.now() - started);
+  }
+  return report;
+}
+
+export async function runAgentStage(
+  options: AgentStageOptions,
+  dependencies: SchedulerDependencies,
+): Promise<AgentStageReport> {
+  const started = performance.now();
+  if (
+    !workerRoles.includes(options.role) ||
+    !["claude", "copilot"].includes(options.runtime) ||
+    (options.issue === undefined) === (options.pr === undefined) ||
+    (options.issue !== undefined && !positive(options.issue)) ||
+    (options.pr !== undefined && !positive(options.pr)) ||
+    (options.timeoutMs !== undefined &&
+      (!positive(options.timeoutMs) || options.timeoutMs > 24 * 60 * 60_000)) ||
+    (options.maxAiCredits !== undefined &&
+      (!Number.isFinite(options.maxAiCredits) || options.maxAiCredits <= 0)) ||
+    (dependencies.claimRenewalMs !== undefined &&
+      !positive(dependencies.claimRenewalMs)) ||
+    (options.namespace !== undefined &&
+      (options.role !== "reviewer" ||
+        options.namespace.trim() === "" ||
+        options.namespace.length > 200 ||
+        /[\r\n\0]/.test(options.namespace)))
+  ) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "A role stage requires one issue or PR, a supported role/runtime and valid limits",
+    );
+  }
+  const context = await repositoryContext(dependencies, options.role);
+  const value = checked(
+    await dependencies.execute(
+      [
+        "operate",
+        "next-state",
+        options.pr === undefined ? "--issue" : "--pr",
+        String(options.pr ?? options.issue),
+      ],
+      {
+        cwd: context.cwd,
+        role: options.role,
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      },
+    ),
+  );
+  const target = object(value) && object(value.target) ? value.target : value;
+  const issue =
+    options.issue ??
+    (object(target) && positive(target.issue)
+      ? target.issue
+      : object(value) && positive(value.issue)
+        ? value.issue
+        : undefined);
+  if (issue === undefined) {
+    throw new OutcomeError(
+      "MALFORMED",
+      "The PR has no verified issue identity for an isolated role stage",
+    );
+  }
+  const initialRoute = decodeRoute(value, issue);
+  if (options.pr !== undefined && initialRoute.pr !== options.pr) {
+    throw new OutcomeError(
+      "MALFORMED",
+      "Routing returned a different PR than requested",
+    );
+  }
+  const lane = await runLane(
+    issue,
+    {
+      issues: [issue],
+      runtime: options.runtime,
+      requestedRole: options.role,
+      singleStage: true,
+      maxSteps: 1,
+      timeoutMs: options.timeoutMs ?? 15 * 60_000,
+      workerTimeoutMs: options.timeoutMs ?? 15 * 60_000,
+      ...(options.pr === undefined ? {} : { routePr: options.pr }),
+      ...(options.namespace === undefined
+        ? {}
+        : { namespace: options.namespace }),
+      ...(options.dryRun === undefined ? {} : { dryRun: options.dryRun }),
+      ...(options.maxAiCredits === undefined
+        ? {}
+        : { maxAiCredits: options.maxAiCredits }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    },
+    dependencies,
+    context,
+    initialRoute,
+  );
+  const { status, ...observation } = lane;
+  return {
+    role: options.role,
+    runtime: options.runtime,
+    issue,
+    ...(initialRoute.pr === undefined ? {} : { pr: initialRoute.pr }),
+    ...(options.namespace === undefined
+      ? {}
+      : { namespace: options.namespace }),
+    execution:
+      status === "dry-run"
+        ? "dry-run"
+        : lane.reason === "stage-executed" &&
+            (lane.claimRelease === undefined || lane.claimRelease === "OK")
+          ? "completed"
+          : lane.workers.length > 0
+            ? "failed"
+            : "parked",
+    delivery: "not-asserted",
+    elapsedMs: Math.round(performance.now() - started),
+    workerCount: lane.workers.filter((worker) => worker.started).length,
+    observation,
+  };
+}
+
+export async function operateRun(
+  options: SchedulerOptions,
+  dependencies: SchedulerDependencies,
+): Promise<SchedulerReport> {
+  const concurrency = options.concurrency ?? 1;
+  if (
+    !positive(concurrency) ||
+    concurrency > maximumConcurrency ||
+    options.issues.length === 0 ||
+    options.issues.some((issue) => !positive(issue)) ||
+    !["claude", "copilot"].includes(options.runtime) ||
+    (options.maxSteps !== undefined &&
+      (!positive(options.maxSteps) || options.maxSteps > 100)) ||
+    (options.timeoutMs !== undefined &&
+      (!positive(options.timeoutMs) || options.timeoutMs > 24 * 60 * 60_000)) ||
+    (options.workerTimeoutMs !== undefined &&
+      !positive(options.workerTimeoutMs)) ||
+    (options.maxAiCredits !== undefined &&
+      (!Number.isFinite(options.maxAiCredits) || options.maxAiCredits <= 0)) ||
+    (dependencies.claimRenewalMs !== undefined &&
+      !positive(dependencies.claimRenewalMs))
+  ) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "Invalid scheduler limits or issue selection",
+    );
+  }
+  const started = performance.now();
+  const context = await repositoryContext(dependencies);
+  const issues = [...new Set(options.issues)];
+  const lanes = new Array<LaneReport>(issues.length);
+  let cursor = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, issues.length) }, async () => {
+      while (cursor < issues.length) {
+        const index = cursor++;
+        lanes[index] = await runLane(
+          issues[index]!,
+          options,
+          dependencies,
+          context,
+        );
+      }
+    }),
+  );
+  return {
+    runtime: options.runtime,
+    concurrency,
+    requested: options.issues.length,
+    uniqueIssues: issues.length,
+    elapsedMs: Math.round(performance.now() - started),
+    workerCount: lanes.reduce(
+      (sum, lane) =>
+        sum + lane.workers.filter((worker) => worker.started).length,
+      0,
+    ),
+    lanes,
+  };
+}
+
+export interface ManagedLaneInspection {
+  issue: number;
+  locked: boolean;
+  recovery:
+    | "not-needed"
+    | "manager-active"
+    | "worker-active"
+    | "lapsed-claim"
+    | "manual-inspection-required"
+    | "unreadable";
+  claim?: unknown;
+}
+
+export async function inspectManagedLanes(
+  dependencies: SchedulerDependencies,
+  options: { localOnly?: boolean } = {},
+): Promise<ManagedLaneInspection[]> {
+  if (
+    options.localOnly !== undefined &&
+    typeof options.localOnly !== "boolean"
+  ) {
+    throw new OutcomeError("INVALID_INPUT", "Invalid managed inspection mode");
+  }
+  const context = await repositoryContext(dependencies);
+  const entries = async (name: string) => {
+    try {
+      for (const directory of [
+        context.directory,
+        path.join(context.directory, name),
+      ]) {
+        const info = await lstat(directory);
+        if (!info.isDirectory() || info.isSymbolicLink()) {
+          throw new OutcomeError(
+            "CONFLICT",
+            "Managed inspection refuses linked state directories",
+          );
+        }
+      }
+      return await readdir(path.join(context.directory, name));
+    } catch (error) {
+      if (missing(error)) return [];
+      throw error;
+    }
+  };
+  const locks = await entries("locks");
+  const lanes = (await entries("lanes")).map((file) =>
+    file.replace(/\.json$/, ""),
+  );
+  const files = [...new Set([...locks, ...lanes])];
+  const reports: ManagedLaneInspection[] = [];
+  for (const file of files.sort()) {
+    if (!/^[1-9]\d*$/.test(file)) {
+      throw new OutcomeError(
+        "MALFORMED",
+        "Unknown managed lock entry requires manual inspection",
+      );
+    }
+    const issue = Number(file);
+    const inspection: ManagedLaneInspection = {
+      issue,
+      locked: locks.includes(file),
+      recovery: "unreadable",
+    };
+    try {
+      if (lanes.includes(file)) {
+        const metadata = await readJson(
+          path.join(context.directory, "lanes", `${file}.json`),
+        );
+        if (
+          !matchesLaneMetadata(
+            metadata,
+            dependencies.repo,
+            issue,
+            path.join(context.directory, "worktrees", `issue-${issue}`),
+          )
+        ) {
+          throw new OutcomeError(
+            "MALFORMED",
+            "Managed lane identity is unreadable",
+          );
+        }
+      }
+      if (inspection.locked) {
+        const lockInfo = await lstat(
+          path.join(context.directory, "locks", file),
+        );
+        if (!lockInfo.isDirectory() || lockInfo.isSymbolicLink()) {
+          throw new OutcomeError(
+            "CONFLICT",
+            "Managed lock directory is linked",
+          );
+        }
+        const owner = await readJson(
+          path.join(context.directory, "locks", file, "owner.json"),
+        );
+        if (
+          object(owner) &&
+          owner.hostname === hostname() &&
+          positive(owner.pid)
+        ) {
+          inspection.recovery = processAlive(owner.pid)
+            ? "manager-active"
+            : "manual-inspection-required";
+          const worker = await inspectWorker(
+            path.join(context.directory, "locks", file),
+          );
+          if (worker === "active") inspection.recovery = "worker-active";
+          if (worker === "unknown") inspection.recovery = "unreadable";
+        }
+      } else {
+        inspection.recovery = "not-needed";
+      }
+      if (!options.localOnly) {
+        inspection.claim = checked(
+          await dependencies.execute(["claim", "status", "--issue", file], {
+            cwd: context.cwd,
+            role: "builder",
+          }),
+        );
+        if (
+          !inspection.locked &&
+          object(inspection.claim) &&
+          inspection.claim.abandoned === true
+        ) {
+          inspection.recovery = "lapsed-claim";
+        }
+      }
+    } catch {
+      inspection.recovery = "unreadable";
+    }
+
+    reports.push(inspection);
+  }
+  return reports;
+}
+
+async function inspectWorker(
+  directory: string,
+): Promise<"active" | "stopped" | "unknown"> {
+  let worker: unknown;
+  try {
+    worker = await readJson(path.join(directory, "worker.json"));
+  } catch (error) {
+    if (!missing(error)) return "unknown";
+    try {
+      const owner = await readJson(path.join(directory, "owner.json"));
+      return object(owner) && owner.workerState === "idle"
+        ? "stopped"
+        : "unknown";
+    } catch {
+      return "unknown";
+    }
+  }
+  if (!object(worker)) return "unknown";
+  if (worker.status === "stopped") return "stopped";
+  if (
+    worker.status !== "running" ||
+    !positive(worker.pid) ||
+    worker.processGroup !== worker.pid
+  ) {
+    return "unknown";
+  }
+  return processAlive(worker.pid) || processAlive(worker.pid, true)
+    ? "active"
+    : "stopped";
+}
+
+export async function recoverManagedLane(
+  issue: number,
+  dependencies: SchedulerDependencies,
+): Promise<void> {
+  if (!positive(issue))
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "Recovery requires one exact issue",
+    );
+  const context = await repositoryContext(dependencies);
+  const directory = path.join(context.directory, "locks", String(issue));
+  for (const component of [
+    context.directory,
+    path.join(context.directory, "locks"),
+    directory,
+  ]) {
+    const info = await lstat(component);
+    if (!info.isDirectory() || info.isSymbolicLink()) {
+      throw new OutcomeError(
+        "CONFLICT",
+        "Recovery refuses linked state directories",
+      );
+    }
+  }
+  const owner = await readJson(path.join(directory, "owner.json"));
+  if (
+    !object(owner) ||
+    owner.version !== 1 ||
+    owner.issue !== issue ||
+    owner.hostname !== hostname() ||
+    !positive(owner.pid) ||
+    typeof owner.id !== "string" ||
+    !/^[0-9a-f-]{36}$/i.test(owner.id)
+  ) {
+    throw new OutcomeError(
+      "CONFLICT",
+      "Unreadable or remote lane lock cannot be recovered automatically",
+    );
+  }
+  if (processAlive(owner.pid)) {
+    throw new OutcomeError("CONFLICT", "The lane manager is still running");
+  }
+  if ((await inspectWorker(directory)) !== "stopped") {
+    throw new OutcomeError(
+      "BLOCKED",
+      "An active or unreadable worker process prevents lane recovery",
+    );
+  }
+  const claim = checked(
+    await dependencies.execute(["claim", "status", "--issue", String(issue)], {
+      cwd: context.cwd,
+      role: "builder",
+    }),
+  );
+  if (
+    !object(claim) ||
+    (claim.winner !== undefined && claim.winner !== null) ||
+    !Array.isArray(claim.contenders) ||
+    claim.contenders.length > 0 ||
+    !Array.isArray(claim.lapsed)
+  ) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "A live or unreadable GitHub claim prevents lane recovery",
+    );
+  }
+  const current = await readJson(path.join(directory, "owner.json"));
+  if (!object(current) || current.id !== owner.id) {
+    throw new OutcomeError(
+      "CONFLICT",
+      "Lane ownership changed during recovery",
+    );
+  }
+  await ensureDirectory(path.join(context.directory, "recovered"));
+  await rename(
+    directory,
+    path.join(context.directory, "recovered", `${issue}-${owner.id}`),
+  );
+}

@@ -189,6 +189,24 @@ test("hook exits 0 for allowed commands", () => {
   assert.equal(result.status, 0);
 });
 
+for (const command of [
+  "agent-pipeline --help",
+  "agent-pipeline -h",
+  "agent-pipeline --version",
+  "agent-pipeline -v",
+  "agent-pipeline -V",
+  "agent-pipeline verify --help",
+  "agent-pipeline verify commands --help",
+]) {
+  test(`builder can discover command contracts: ${command}`, () => {
+    const result = spawnSync(process.execPath, [hook], {
+      input: JSON.stringify(event("agent-pipeline:builder", command)),
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+  });
+}
+
 test("policy case inventory remains complete", () => {
   assert.equal(policyCases.length, 19);
 });

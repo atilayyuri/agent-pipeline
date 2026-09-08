@@ -14,4 +14,6 @@ packages/cli/config.schema.json
 OPERATOR.md
 AGENTS.md
 ROADMAP.md
-
+README.md
+docs/operations/managed-runtime.md
+plugin/skills/

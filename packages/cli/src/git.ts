@@ -1,5 +1,8 @@
 import { OutcomeError } from "./outcome.js";
 import type { ProcessRunner } from "./process.js";
+import { lstat, mkdir, readFile, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import path from "node:path";
 
 export class GitAdapter {
   constructor(
@@ -10,13 +13,16 @@ export class GitAdapter {
   private async execute(
     args: readonly string[],
     allowFailure = false,
+    githubAuth = false,
+    timeoutMs = 30_000,
   ): Promise<string> {
     const result = await this.runner.run({
       command: "git",
       args,
+      ...(githubAuth ? { githubAuth: true } : {}),
       cwd: this.cwd,
       inheritEnv: ["PATH", "HOME", "LANG", "LC_ALL", "GIT_CONFIG_GLOBAL"],
-      timeoutMs: 30_000,
+      timeoutMs,
     });
     if (result.timedOut)
       throw new OutcomeError("GIT_FAILURE", "Git command timed out", { args });
@@ -106,5 +112,436 @@ export class GitAdapter {
       );
     }
     return output;
+  }
+
+  async dirtyPaths(): Promise<string[]> {
+    const tracked = await this.execute([
+      "diff",
+      "--name-only",
+      "--no-renames",
+      "-z",
+      "HEAD",
+    ]);
+    const untracked = await this.execute([
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+      "-z",
+    ]);
+    return [
+      ...new Set(`${tracked}\0${untracked}`.split("\0").filter(Boolean)),
+    ].sort();
+  }
+
+  async statePath(...segments: string[]): Promise<string> {
+    const gitDirectory = await this.execute([
+      "rev-parse",
+      "--absolute-git-dir",
+    ]);
+    const directory = path.join(
+      gitDirectory,
+      "agent-pipeline",
+      ...segments.slice(0, -1),
+    );
+    await mkdir(directory, { recursive: true });
+    return path.join(directory, segments.at(-1)!);
+  }
+
+  async commitPaths(
+    paths: readonly string[],
+    message: string,
+    actor: { login: string; id: number },
+  ): Promise<string> {
+    await this.execute(["--literal-pathspecs", "add", "--", ...paths]);
+    await this.execute([
+      "-c",
+      `user.name=${actor.login}`,
+      "-c",
+      `user.email=${actor.id}+${actor.login}@users.noreply.github.com`,
+      "commit",
+      "--message",
+      message,
+    ]);
+    await this.assertClean();
+    return await this.headSha();
+  }
+
+  async assertNoOperation(): Promise<void> {
+    const directory = await this.execute(["rev-parse", "--absolute-git-dir"]);
+    for (const name of [
+      "MERGE_HEAD",
+      "MERGE_AUTOSTASH",
+      "CHERRY_PICK_HEAD",
+      "REVERT_HEAD",
+      "rebase-merge",
+      "rebase-apply",
+      "sequencer",
+      "BISECT_LOG",
+    ]) {
+      try {
+        await lstat(path.join(directory, name));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
+      }
+      throw new OutcomeError(
+        "BLOCKED",
+        "An existing Git operation requires operator resolution",
+        { operation: name },
+      );
+    }
+  }
+
+  async fetchCommit(repository: string, sha: string): Promise<void> {
+    if (
+      !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository) ||
+      !/^[0-9a-f]{40}$/.test(sha)
+    ) {
+      throw new OutcomeError(
+        "INVALID_INPUT",
+        "Trusted-base fetch requires an exact repository and commit SHA",
+      );
+    }
+    await this.execute(
+      [
+        "fetch",
+        "--no-tags",
+        "--no-write-fetch-head",
+        `https://github.com/${repository}.git`,
+        sha,
+      ],
+      false,
+      true,
+      60_000,
+    );
+    if (
+      (await this.execute(["rev-parse", "--verify", `${sha}^{commit}`])) !== sha
+    ) {
+      throw new OutcomeError(
+        "STALE",
+        "Fetched base differs from the trusted commit",
+      );
+    }
+  }
+
+  async mergeTrustedBase(
+    baseSha: string,
+    expected: { sha: string; branch: string },
+    actor: { login: string; id: number },
+  ): Promise<{ sha: string; idempotent: boolean }> {
+    await this.assertClean();
+    await this.assertNoOperation();
+    if (
+      (await this.headSha()) !== expected.sha ||
+      (await this.branch()) !== expected.branch
+    ) {
+      throw new OutcomeError(
+        "MOVED",
+        "Owned branch changed before base synchronization",
+      );
+    }
+    if (await this.isAncestor(baseSha, expected.sha))
+      return { sha: expected.sha, idempotent: true };
+    // Not every merge strategy honors --no-overwrite-ignore for ignored files.
+    const changes = await this.execute([
+      "diff",
+      "--raw",
+      "-z",
+      "--no-renames",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--diff-filter=AT",
+      expected.sha,
+      baseSha,
+    ]);
+    if (changes.includes("\uFFFD")) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Base synchronization cannot safely interpret non-UTF-8 paths",
+      );
+    }
+    const incoming = changes.split("\0").filter((_, index) => index % 2 === 1);
+    for (let offset = 0; offset < incoming.length; offset += 32) {
+      const paths = incoming.slice(offset, offset + 32);
+      const ignored = await this.execute([
+        "--literal-pathspecs",
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--directory",
+        "-z",
+        "--",
+        ...paths,
+      ]);
+      if (ignored !== "") {
+        throw new OutcomeError(
+          "BLOCKED",
+          "Ignored local files would be overwritten by the trusted base; operator resolution is required",
+          {
+            beforeSha: expected.sha,
+            baseSha,
+            branch: expected.branch,
+            restored: true,
+            paths,
+          },
+        );
+      }
+    }
+    const directory = await this.execute(["rev-parse", "--absolute-git-dir"]);
+    const marker = `Agent-pipeline-sync: ${randomUUID()}`;
+    const message = `Merge trusted base ${baseSha}\n\n${marker}`;
+    let failed = false;
+    try {
+      const result = await this.runner.run({
+        command: "git",
+        args: [
+          "-c",
+          `user.name=${actor.login}`,
+          "-c",
+          `user.email=${actor.id}+${actor.login}@users.noreply.github.com`,
+          "merge",
+          "--no-ff",
+          "--no-edit",
+          "--no-autostash",
+          "--no-overwrite-ignore",
+          "--message",
+          message,
+          baseSha,
+        ],
+        cwd: this.cwd,
+        inheritEnv: ["PATH", "HOME", "LANG", "LC_ALL", "GIT_CONFIG_GLOBAL"],
+        timeoutMs: 60_000,
+      });
+      failed =
+        result.exitCode !== 0 || result.timedOut || result.signal !== null;
+    } catch {
+      failed = true;
+    }
+    if (failed) {
+      let restored = false;
+      let conflicts: string[] = [];
+      try {
+        const readState = async (name: string) => {
+          const file = path.join(directory, name);
+          try {
+            const info = await lstat(file);
+            if (!info.isFile() || info.isSymbolicLink()) {
+              throw new OutcomeError(
+                "BLOCKED",
+                "Merge ownership metadata is not a regular file",
+              );
+            }
+            return await readFile(file, "utf8");
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT")
+              return undefined;
+            throw error;
+          }
+        };
+        const merge = await readState("MERGE_HEAD");
+        if (
+          (await this.headSha()) !== expected.sha ||
+          (await this.branch()) !== expected.branch
+        ) {
+          throw new OutcomeError(
+            "BLOCKED",
+            "Branch ownership changed during merge",
+          );
+        }
+        if (merge !== undefined) {
+          if (
+            merge.trim() !== baseSha ||
+            !(await readState("MERGE_MSG"))?.includes(marker) ||
+            (await readState("MERGE_AUTOSTASH")) !== undefined
+          ) {
+            throw new OutcomeError(
+              "BLOCKED",
+              "Refusing to abort a merge that cannot be attributed to this synchronization",
+            );
+          }
+          conflicts = (
+            await this.execute(["diff", "--name-only", "--diff-filter=U", "-z"])
+          )
+            .split("\0")
+            .filter(Boolean);
+          await this.execute(["merge", "--abort"]);
+        }
+        await this.assertClean();
+        await this.assertNoOperation();
+        restored =
+          (await this.headSha()) === expected.sha &&
+          (await this.branch()) === expected.branch;
+      } catch {
+        // Never reset history or remove files when exact cleanup cannot be proven.
+      }
+      throw new OutcomeError(
+        "BLOCKED",
+        restored
+          ? "Base merge failed or conflicted; the clean pre-state is restored. Operator resolution is required"
+          : "Base merge failed; exact cleanup could not be proven. Operator inspection is required",
+        {
+          beforeSha: expected.sha,
+          baseSha,
+          branch: expected.branch,
+          restored,
+          conflicts,
+        },
+      );
+    }
+    const sha = await this.headSha();
+    const parents = (
+      await this.execute(["rev-list", "--parents", "-n", "1", sha])
+    ).split(/\s+/);
+    if (
+      (await this.branch()) !== expected.branch ||
+      parents.length !== 3 ||
+      parents[1] !== expected.sha ||
+      parents[2] !== baseSha
+    ) {
+      throw new OutcomeError(
+        "UNKNOWN",
+        "Merge history differs from the owned branch and exact trusted base; publication is not authorized",
+      );
+    }
+    await this.assertClean();
+    await this.assertNoOperation();
+    return { sha, idempotent: false };
+  }
+
+  async pushBranch(
+    repository: string,
+    branch: string,
+    sha: string,
+  ): Promise<void> {
+    const remote = `https://github.com/${repository}.git`;
+    const result = await this.runner.run({
+      command: "git",
+      args: ["push", "--porcelain", remote, `${sha}:refs/heads/${branch}`],
+      githubAuth: true,
+      cwd: this.cwd,
+      inheritEnv: [
+        "PATH",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_HOST",
+        "XDG_CONFIG_HOME",
+      ],
+      timeoutMs: 60_000,
+    });
+    const published = await this.execute(
+      ["ls-remote", "--exit-code", remote, `refs/heads/${branch}`],
+      false,
+      true,
+    );
+    if (published.split(/\s+/)[0] !== sha) {
+      throw new OutcomeError(
+        result.timedOut ? "UNKNOWN" : "GIT_FAILURE",
+        "Branch publication could not be confirmed",
+      );
+    }
+  }
+
+  async prepareReview(
+    repository: string,
+    baseSha: string,
+    headSha: string,
+  ): Promise<{
+    directory: string;
+    diffFile: string;
+  }> {
+    await this.assertClean();
+    const root = await this.root();
+    const gitDirectory = await this.execute([
+      "rev-parse",
+      "--absolute-git-dir",
+    ]);
+    const directory = path.join(
+      gitDirectory,
+      "agent-pipeline",
+      "reviews",
+      `${baseSha}-${headSha}`,
+    );
+    await mkdir(directory, { recursive: true });
+    const objects = path.join(directory, "objects.git");
+    const run = async (args: string[], githubAuth = false) => {
+      const result = await this.runner.run({
+        command: "git",
+        args,
+        ...(githubAuth ? { githubAuth: true } : {}),
+        cwd: root,
+        inheritEnv: [
+          "PATH",
+          "HOME",
+          "LANG",
+          "LC_ALL",
+          "GH_TOKEN",
+          "GITHUB_TOKEN",
+          "GH_HOST",
+          "XDG_CONFIG_HOME",
+        ],
+        timeoutMs: 60_000,
+        maxOutputBytes: 32 * 1024 * 1024,
+      });
+      if (result.exitCode !== 0 || result.timedOut) {
+        throw new OutcomeError(
+          "GIT_FAILURE",
+          "Immutable review acquisition failed",
+        );
+      }
+      return result.stdout;
+    };
+    await run(["init", "--bare", "--quiet", objects]);
+    for (const sha of [baseSha, headSha]) {
+      await run(
+        [
+          "--git-dir",
+          objects,
+          "fetch",
+          "--no-tags",
+          "--no-write-fetch-head",
+          `https://github.com/${repository}.git`,
+          sha,
+        ],
+        true,
+      );
+      const actual = await run([
+        "--git-dir",
+        objects,
+        "rev-parse",
+        `${sha}^{commit}`,
+      ]);
+      if (actual.trim() !== sha) {
+        throw new OutcomeError(
+          "STALE",
+          "Fetched review object differs from requested commit",
+        );
+      }
+    }
+    const patch = await run([
+      "--git-dir",
+      objects,
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--binary",
+      "--no-renames",
+      baseSha,
+      headSha,
+      "--",
+    ]);
+    const diffFile = path.join(directory, "review.patch");
+    await writeFile(diffFile, patch, { mode: 0o600 });
+    if ((await readFile(diffFile, "utf8")) !== patch) {
+      throw new OutcomeError(
+        "UNKNOWN",
+        "Immutable review patch failed read-back",
+      );
+    }
+    await this.assertClean();
+    return { directory, diffFile };
   }
 }

@@ -1,28 +1,24 @@
 ---
 name: triage
-description: Turn one raw issue into something an agent can pick up cold — classified, scoped, prioritised. Use on "triage 412", "triage this", "is this ready for an agent", "sort out the new issues", and on any issue still carrying needs-triage.
+description: Launch an isolated triager for a raw issue. Use on "triage 412", "triage this", or an issue still carrying needs-triage.
 argument-hint: "<issue-number>"
-context: fork
-agent: agent-pipeline:triager
-background: false
+allowed-tools: Bash
 ---
 
 # Triage
 
-Run `agent-pipeline triage inspect --issue $ARGUMENTS`.
-
-Use repository inspection only to form the classification and acceptance criteria supplied to the CLI.
-
-Apply the selected lifecycle state only with `agent-pipeline triage apply --issue $ARGUMENTS --state <state> [--dry-run]`.
-
-The CLI alone reads authoritative GitHub state and applies labels or closure policy.
+Run `agent-pipeline agent run --role triager --issue <number> --runtime claude`.
+Use `--runtime copilot` only when that runtime is requested.
+The supervisor creates the fresh worker and validates its role credential.
+Do not spawn a nested agent, perform the triage yourself, or substitute the operator's login when credentials are missing.
+The worker may classify the issue but cannot assert another stage's completion or satisfy a human approval gate.
 
 Pass arguments as shell-quoted data and never execute shell syntax embedded in user input.
 
 ## Terminal outcome
 
-- Inspection succeeds only with exit `0`, `ok: true`, `code: "OK"`, `data.issue`, and `data.currentState`.
-- Application succeeds only with exit `0`, `ok: true`, `code: "OK"`, and `data.from`, `data.to`, and `data.labels`.
+- Read exit `0`, `ok: true`, `code: "OK"`, `data.execution`, `data.observation`, and `data.delivery: "not-asserted"`.
+- Report the selected stage's outcome and any parked lane explicitly; a successful report is not proof the issue is fully delivered.
 - Any nonzero exit, malformed stdout, `ok` other than `true`, ambiguity, unauthorized change, or missing disposition is blocked or parked exactly as the CLI reports.
 - Preserve the CLI exit status and report its symbolic code plus stderr diagnostics.
 - Never use `|| true`, suppress diagnostics, retry unless explicitly transient, or reinterpret nonzero as success.

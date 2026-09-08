@@ -6,8 +6,6 @@ disallowedTools: Edit, Write, NotebookEdit, Grep, Glob, Agent
 model: sonnet
 effort: high
 maxTurns: 10
-skills:
-  - agent-pipeline:ship
 ---
 
 - Check gates only with `agent-pipeline ship check --pr <number> [--sha <full-sha>]`.

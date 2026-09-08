@@ -118,3 +118,17 @@ disclosure, because the reduction was new and its risk was semantic rather than 
 lesson is not that CI is weak — it is that a green pipeline proves the code does what the tests say,
 never that the tests ask the right question. A change that removes information from a gate needs a
 test that the gate can still see what it must.
+
+## Implementation correction, 2026-09-08
+
+The rubric figures above compared two subsections of one preloaded skill, not the total instructions loaded by a reviewer.
+Because both subsections were preloaded, their size difference did not demonstrate reduced loaded context or per-PR cost.
+The historical payload measurements also describe their original fixture and must not be treated as current output-size guarantees.
+
+The corrected implementation stores the two rubrics separately and returns only the selected one as `review scope`'s `data.rubric`.
+Worker briefs no longer preload the user-facing review launcher.
+Both tiers retain the originating issue contract and the builder's disclosed deviations; reducing required namespaces does not remove those review obligations.
+
+This implements the existing decision to load less, rather than approving weaker evidence or a new review bypass.
+Measured runtime cost and equivalent review outcomes are still needed before claiming savings per PR.
+The surrounding worker and supervisor boundaries are recorded in [ADR 0010](0010-deterministic-supervisors-and-isolated-role-workers.md).

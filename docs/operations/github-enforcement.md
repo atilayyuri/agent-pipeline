@@ -16,7 +16,10 @@ Workflows that execute repository code use `pull_request` or `merge_group`, read
 
 ### Local `gh`
 
-Local operators and deterministic CLI commands use the credentials reported by `gh auth status`.
+Unscoped manual commands can use the credentials reported by `gh auth status`.
+Managed workers require explicit role credential references, validate the authenticated actor, and isolate Git/GitHub transport without switching the global login.
+Guarded branch publication requires scoped credentials so the Git transport cannot silently use a different saved identity.
+See [managed runtime operations](managed-runtime.md) for setup and runtime limits.
 The authenticated human or service account supplies the authority for each operation.
 Repository bootstrap requires repository administration access for rulesets and environments, repository write access for labels and files, and `read:org` when team membership must be resolved.
 
@@ -130,6 +133,31 @@ Merge authority and production release authority are separate.
 The shipper may enable auto-merge or enqueue an eligible pull request, but it never bypasses branch protection.
 Production exposure remains a human decision through a separately protected environment such as `production-release`.
 Do not reuse the control-plane approval environment for production credentials.
+
+The CLI does not perform a deployment or expose production traffic.
+An external deployment producer must publish a GitHub deployment for the PR's actual `mergeCommitSha`, not its pre-merge head SHA.
+This distinction is required for squash and rebase merges.
+Configure `deployment.environment`, a nonempty `deployment.trustedActors` list, and nonempty `deployment.healthChecks` in the trusted adapter.
+The deployment payload must contain `artifactId` as an immutable `sha256:<64 lowercase hex digits>` digest or `<image>@sha256:<digest>`.
+
+The gate selects the latest deployment of that merged SHA and environment.
+Its creator and latest status creator must be configured trusted external actors, the latest status must be `success` for that environment, and every configured health check must have completed successfully on the merged SHA.
+A supplied `--deployment-id` must match that latest deployment.
+The external producer remains responsible for actually deploying the declared artifact and running meaningful health checks against it; the CLI verifies published GitHub evidence, not the contents of a running server.
+
+```bash
+agent-pipeline deploy check --pr 123 --deployment-id 456
+agent-pipeline deploy record --pr 123 --deployment-id 456 --dry-run
+agent-pipeline release authorize --pr 123 --deployment-id 456 --dry-run
+agent-pipeline release check --pr 123 --deployment-id 456
+```
+
+Deployment recording requires the configured deployer actor.
+Release authorization requires a configured human approver and binds PR, merged SHA, deployment ID, latest status ID, environment, artifact digest, policy SHA, and configuration digest.
+`release check` independently re-reads the live deployment and health evidence and requires an exact matching authorization.
+New status/deployment identities, changed policy, failed health checks, revocation, and incomplete legacy records cannot silently reuse an older authorization.
+Caller-supplied `healthy` strings and free-form evidence lists no longer satisfy this contract.
+The protected external production system must consult the authorization gate; a local CLI refusal cannot constrain a different privileged client.
 
 ## Failure recovery
 

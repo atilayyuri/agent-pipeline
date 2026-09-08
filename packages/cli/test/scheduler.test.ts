@@ -1,0 +1,782 @@
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { hostname } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { NodeProcessRunner } from "../src/process.js";
+import {
+  operateRun,
+  inspectManagedLanes,
+  recoverManagedLane,
+  runAgentStage,
+  type SchedulerDependencies,
+} from "../src/scheduler.js";
+import { OutcomeError, success } from "../src/outcome.js";
+import { cleanup, workspace } from "./helpers.js";
+
+const directories: string[] = [];
+const runner = new NodeProcessRunner();
+const bundleRoot = path.resolve("../..");
+
+afterEach(async () => {
+  await Promise.all(directories.splice(0).map(cleanup));
+});
+
+async function fixture(
+  options: {
+    delay?: number;
+    fail?: number;
+    noProgress?: number;
+    review?: boolean;
+    barrier?: number;
+  } = {},
+) {
+  const root = await workspace("scheduler");
+  directories.push(root);
+  const command = async (args: string[]) => {
+    const result = await runner.run({ command: "git", args, cwd: root });
+    if (result.exitCode !== 0) throw new Error(result.stderr);
+    return result.stdout.trim();
+  };
+  await command(["init", "--quiet", "--initial-branch=main"]);
+  await command(["config", "user.name", "Fixture"]);
+  await command(["config", "user.email", "fixture@example.invalid"]);
+  await command([
+    "remote",
+    "add",
+    "origin",
+    "https://github.com/owner/repo.git",
+  ]);
+  await writeFile(path.join(root, "tracked.txt"), "base\n");
+  await command(["add", "tracked.txt"]);
+  await command(["commit", "--quiet", "-m", "base"]);
+  const baseSha = await command(["rev-parse", "HEAD"]);
+  const log = path.join(root, ".git", "workers.jsonl");
+  const script = path.join(root, ".git", "worker.mjs");
+  await writeFile(
+    script,
+    `
+import {appendFileSync,readFileSync,writeFileSync} from 'node:fs';
+const issue = Number(process.env.AGENT_PIPELINE_ISSUE);
+const role = process.env.AGENT_PIPELINE_ROLE;
+const record = (event) => appendFileSync(${JSON.stringify(log)}, JSON.stringify({
+  event, issue, role, cwd:process.cwd(), at:Date.now(), token: process.env.TEST_ROLE_TOKEN,
+  scopedNamespace: process.argv.some(value => value.includes('Review only namespace "source"'))
+})+'\\n');
+record('start');
+const begin = () => setTimeout(() => {
+  if(issue!==${options.noProgress ?? -1}) writeFileSync(${JSON.stringify(path.join(root, ".git"))}+'/'+issue+'-'+role, 'done');
+  record('end');
+  process.exit(issue===${options.fail ?? -1}?1:0);
+},${options.delay ?? 120});
+if (${options.barrier ?? 0} > 1) {
+  const started = Date.now();
+  const wait = setInterval(() => {
+    const count = (readFileSync(${JSON.stringify(log)},'utf8').match(/"event":"start"/g) ?? []).length;
+    if (count >= ${options.barrier ?? 0} || Date.now() - started > 3000) {
+      clearInterval(wait);
+      begin();
+    }
+  }, 10);
+} else begin();`,
+  );
+  const calls: Array<{ argv: readonly string[]; cwd: string; role: string }> =
+    [];
+  const exists = async (name: string) => {
+    try {
+      await readFile(path.join(root, ".git", name));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const dependencies: SchedulerDependencies = {
+    cwd: root,
+    repo: "owner/repo",
+    runner,
+    bundleRoot,
+    workerEnvironment: (role) => ({
+      PATH: process.env.PATH,
+      TEST_ROLE_TOKEN: role,
+    }),
+    executable: process.execPath,
+    executableArgs: [script],
+    claimRenewalMs: 40,
+    execute: async (argv, scope) => {
+      calls.push({ argv, cwd: scope.cwd, role: scope.role });
+      const issue = argv.includes("--issue")
+        ? Number(argv[argv.indexOf("--issue") + 1])
+        : Number(argv[argv.indexOf("--pr") + 1]) - 100;
+      if (argv[0] === "operate") {
+        if (options.review && (await exists(`${issue}-builder`))) {
+          return success("route", {
+            issue,
+            kind: "pull-request",
+            number: issue + 100,
+            next: (await exists(`${issue}-reviewer`)) ? null : "reviewer",
+            stop: (await exists(`${issue}-reviewer`)) ? "merged" : null,
+            headSha: baseSha,
+            baseSha,
+            policySha: baseSha,
+          });
+        }
+        const done = await exists(`${issue}-builder`);
+        return success("route", {
+          kind: "issue",
+          number: issue,
+          next: done ? null : "builder",
+          stop: done ? "done" : null,
+          policySha: baseSha,
+        });
+      }
+      if (argv[0] === "claim" && argv[1] === "status") {
+        return success("claim", {
+          contenders: [],
+          lapsed: [],
+          abandoned: false,
+        });
+      }
+      if (argv[0] === "claim" && ["acquire", "renew"].includes(argv[1] ?? "")) {
+        return success("claim", {
+          claim: {
+            laneNonce: argv[argv.indexOf("--lane-nonce") + 1],
+            expiresAt: new Date(Date.now() + 900_000).toISOString(),
+          },
+        });
+      }
+      if (argv[0] === "review" && argv[1] === "prepare") {
+        const directory = path.join(
+          root,
+          ".git",
+          path.basename(scope.cwd),
+          "review",
+        );
+        await mkdir(directory, { recursive: true });
+        const diffFile = path.join(directory, "review.patch");
+        await writeFile(diffFile, "immutable fixture patch\n");
+        return success("prepared", {
+          pr: Number(argv[argv.indexOf("--pr") + 1]),
+          headSha: baseSha,
+          baseSha,
+          directory,
+          diffFile,
+        });
+      }
+      return success("checked");
+    },
+  };
+  return { root, dependencies, calls, log };
+}
+
+describe("bounded managed scheduling with real git worktrees and workers", () => {
+  it("deduplicates issues, bounds overlap and retains deterministic output order", async () => {
+    const { root, dependencies, log, calls } = await fixture({ barrier: 2 });
+    await writeFile(
+      path.join(root, "tracked.txt"),
+      "user-owned dirty content\n",
+    );
+    const result = await operateRun(
+      {
+        issues: [3, 1, 3, 2],
+        runtime: "claude",
+        concurrency: 2,
+      },
+      dependencies,
+    );
+    expect(result.lanes.map((lane) => lane.issue)).toEqual([3, 1, 2]);
+    expect(result.workerCount, JSON.stringify(result)).toBe(3);
+    expect(result.lanes.map((lane) => lane.status)).toEqual([
+      "completed",
+      "completed",
+      "completed",
+    ]);
+    const events = (await readFile(log, "utf8"))
+      .trim()
+      .split("\n")
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            event: string;
+            issue: number;
+            cwd: string;
+            token: string;
+          },
+      );
+    let active = 0;
+    let maximum = 0;
+    for (const event of events) {
+      active += event.event === "start" ? 1 : -1;
+      maximum = Math.max(maximum, active);
+      expect(event.token).toBe("builder");
+    }
+    expect(maximum).toBe(2);
+    expect(active).toBe(0);
+    expect(
+      new Set(
+        events
+          .filter((event) => event.event === "start")
+          .map((event) => event.cwd),
+      ).size,
+    ).toBe(3);
+    expect(await readFile(path.join(root, "tracked.txt"), "utf8")).toBe(
+      "user-owned dirty content\n",
+    );
+    expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(3);
+    expect(
+      calls.filter((call) => call.argv[1] === "renew").length,
+    ).toBeGreaterThan(0);
+    const renewals = calls.length;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(calls).toHaveLength(renewals);
+    expect(
+      (await inspectManagedLanes(dependencies)).map((lane) => lane.recovery),
+    ).toEqual(["not-needed", "not-needed", "not-needed"]);
+  });
+
+  it("parks failure and no-progress independently while other lanes finish", async () => {
+    const { dependencies, calls } = await fixture({ fail: 1, noProgress: 2 });
+    const result = await operateRun(
+      {
+        issues: [1, 2, 3],
+        runtime: "claude",
+        concurrency: 3,
+      },
+      dependencies,
+    );
+    expect(result.lanes.map((lane) => lane.reason)).toEqual([
+      "worker-failed",
+      "no-progress",
+      "done",
+    ]);
+    expect(result.lanes.map((lane) => lane.steps)).toEqual([1, 1, 1]);
+    for (const issue of [1, 2, 3]) {
+      expect(
+        calls.filter(
+          (call) =>
+            call.argv[0] === "operate" && call.argv.at(-1) === String(issue),
+        ).length,
+      ).toBe(4);
+    }
+  });
+
+  it("uses a fresh independent reviewer worktree and credential scope", async () => {
+    const { dependencies, calls, log } = await fixture({ review: true });
+    const result = await operateRun(
+      { issues: [42], runtime: "claude" },
+      dependencies,
+    );
+    expect(result.lanes[0]?.status).toBe("completed");
+    const starts = (await readFile(log, "utf8"))
+      .trim()
+      .split("\n")
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            event: string;
+            role: string;
+            cwd: string;
+            token: string;
+          },
+      )
+      .filter((event) => event.event === "start");
+    expect(starts.map((event) => event.role)).toEqual(["builder", "reviewer"]);
+    expect(starts[0]?.cwd).not.toBe(starts[1]?.cwd);
+    expect(starts.map((event) => event.token)).toEqual(["builder", "reviewer"]);
+    expect(calls.find((call) => call.argv[0] === "review")).toMatchObject({
+      cwd: starts[1]?.cwd,
+      role: "reviewer",
+    });
+  });
+
+  it("does not start workers or acquire claims in dry-run mode", async () => {
+    const { dependencies, calls } = await fixture();
+    const result = await operateRun(
+      { issues: [1], runtime: "copilot", dryRun: true },
+      dependencies,
+    );
+    expect(result.workerCount).toBe(0);
+    expect(result.lanes[0]?.status).toBe("dry-run");
+    expect(calls.every((call) => call.argv[0] === "operate")).toBe(true);
+  });
+
+  it("cancels real timed-out workers and releases claims", async () => {
+    const { dependencies, calls } = await fixture({ delay: 5_000 });
+    const result = await operateRun(
+      {
+        issues: [1, 2],
+        runtime: "claude",
+        concurrency: 2,
+        workerTimeoutMs: 100,
+      },
+      dependencies,
+    );
+    expect(result.lanes.map((lane) => lane.reason)).toEqual([
+      "worker-timeout",
+      "worker-timeout",
+    ]);
+    expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(2);
+    expect(result.elapsedMs).toBeLessThan(5_000);
+  });
+
+  it("rejects unsafe concurrency and mismatched repository identity before any worker", async () => {
+    const { dependencies, calls } = await fixture();
+    await expect(
+      operateRun(
+        { issues: [1], runtime: "claude", concurrency: 9 },
+        dependencies,
+      ),
+    ).rejects.toMatchObject({ outcome: { code: "INVALID_INPUT" } });
+    await expect(
+      operateRun(
+        { issues: [1], runtime: "claude" },
+        { ...dependencies, repo: "other/repo" },
+      ),
+    ).rejects.toMatchObject({ outcome: { code: "CONFLICT" } });
+    expect(calls).toEqual([]);
+  });
+
+  it("parks an operator gate without stopping another issue", async () => {
+    const { dependencies } = await fixture();
+    const execute = dependencies.execute;
+    dependencies.execute = (argv, scope) =>
+      argv[0] === "operate" && argv.at(-1) === "1"
+        ? Promise.resolve(
+            success("gate", {
+              target: { kind: "issue", number: 1, issue: 1 },
+              next: null,
+              stop: "waiting on a human",
+            }),
+          )
+        : execute(argv, scope);
+    const result = await operateRun(
+      { issues: [1, 2], runtime: "claude", concurrency: 2 },
+      dependencies,
+    );
+    expect(result.lanes.map((lane) => lane.status)).toEqual([
+      "parked",
+      "completed",
+    ]);
+    expect(result.lanes[0]?.reason).toBe("waiting on a human");
+    expect(result.lanes[0]?.worktrees).toEqual([]);
+    expect(result.workerCount).toBe(1);
+  });
+
+  it("rereads a resumed lane and reuses only its clean matching managed worktree", async () => {
+    const { dependencies } = await fixture({ noProgress: 1 });
+    const first = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    const second = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    expect(second.lanes[0]?.worktrees).toEqual(first.lanes[0]?.worktrees);
+    const worktree = first.lanes[0]!.worktrees[0]!;
+    await writeFile(
+      path.join(worktree, "tracked.txt"),
+      "preserve interrupted edits\n",
+    );
+    const third = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    expect(third.lanes[0]?.reason).toBe("DIRTY");
+    expect(third.workerCount).toBe(0);
+    expect(await readFile(path.join(worktree, "tracked.txt"), "utf8")).toBe(
+      "preserve interrupted edits\n",
+    );
+  });
+
+  it("prevents duplicate workers across concurrent manager invocations", async () => {
+    const { dependencies } = await fixture({ delay: 300 });
+    const results = await Promise.all([
+      operateRun({ issues: [1], runtime: "claude" }, dependencies),
+      operateRun({ issues: [1], runtime: "claude" }, dependencies),
+    ]);
+    expect(
+      results.reduce((count, result) => count + result.workerCount, 0),
+    ).toBe(1);
+    expect(
+      results
+        .flatMap((result) => result.lanes.map((lane) => lane.reason))
+        .sort(),
+    ).toEqual(["CONFLICT", "done"]);
+  });
+
+  it("enforces the step limit while recognizing a terminal final step", async () => {
+    const first = await fixture({ review: true });
+    const capped = await operateRun(
+      { issues: [1], runtime: "claude", maxSteps: 1 },
+      first.dependencies,
+    );
+    expect(capped.lanes[0]?.reason).toBe("step-limit");
+    expect(capped.lanes[0]?.next).toBe("reviewer");
+    const second = await fixture();
+    const terminal = await operateRun(
+      { issues: [1], runtime: "claude", maxSteps: 1 },
+      second.dependencies,
+    );
+    expect(terminal.lanes[0]?.status).toBe("completed");
+  });
+
+  it("cancels the active worker on an uncertain renewal and never retries it", async () => {
+    const { dependencies, calls } = await fixture({ delay: 5_000 });
+    const execute = dependencies.execute;
+    let renewals = 0;
+    dependencies.execute = (argv, scope) => {
+      if (argv[0] === "claim" && argv[1] === "renew") {
+        renewals += 1;
+        return Promise.resolve(
+          new OutcomeError("UNKNOWN", "Uncertain claim renewal").outcome,
+        );
+      }
+      return execute(argv, scope);
+    };
+    const result = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    expect(result.lanes[0]?.reason).toBe("claim-renewal-failed");
+    expect(result.lanes[0]?.workers[0]?.cancelled).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(renewals).toBe(1);
+    expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(1);
+  });
+
+  it("does not count the supervisor's own claim transition as worker progress", async () => {
+    const { dependencies } = await fixture({ noProgress: 1 });
+    const execute = dependencies.execute;
+    let claimed = false;
+    dependencies.execute = async (argv, scope) => {
+      const outcome = await execute(argv, scope);
+      if (argv[0] === "claim" && argv[1] === "acquire") claimed = true;
+      if (argv[0] === "operate" && outcome.ok) {
+        return success("route", {
+          ...(outcome.data as Record<string, unknown>),
+          current: claimed ? "claimed" : "ready-for-agent",
+        });
+      }
+      return outcome;
+    };
+    const result = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    expect(result.workerCount).toBe(1);
+    expect(result.lanes[0]?.reason).toBe("no-progress");
+  });
+
+  it("enforces an overall lane deadline and still performs read-back and claim release", async () => {
+    const { dependencies, calls } = await fixture({ delay: 5_000 });
+    const result = await operateRun(
+      {
+        issues: [1],
+        runtime: "claude",
+        timeoutMs: 600,
+        workerTimeoutMs: 5_000,
+      },
+      dependencies,
+    );
+    expect(result.lanes[0]?.reason).toBe("lane-timeout");
+    expect(result.workerCount).toBe(1);
+    expect(calls.filter((call) => call.argv[0] === "operate")).toHaveLength(4);
+    expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(1);
+    expect(result.elapsedMs).toBeLessThan(3_000);
+  });
+
+  it("inspects and explicitly recovers only dead local lanes without live claims", async () => {
+    const { root, dependencies } = await fixture();
+    const ended = await runner.run({
+      command: process.execPath,
+      args: ["-e", "console.log(process.pid)"],
+    });
+    const pid = Number(ended.stdout.trim());
+    const lock = path.join(root, ".git/agent-pipeline/locks/1");
+    const id = randomUUID();
+    await mkdir(lock, { recursive: true });
+    await writeFile(
+      path.join(lock, "owner.json"),
+      JSON.stringify({
+        version: 1,
+        id,
+        pid,
+        hostname: hostname(),
+        issue: 1,
+        startedAt: new Date().toISOString(),
+      }),
+    );
+    await writeFile(
+      path.join(lock, "worker.json"),
+      JSON.stringify({
+        status: "running",
+        pid: process.pid,
+        processGroup: process.pid,
+      }),
+    );
+    expect((await inspectManagedLanes(dependencies))[0]?.recovery).toBe(
+      "worker-active",
+    );
+    await expect(recoverManagedLane(1, dependencies)).rejects.toMatchObject({
+      outcome: { code: "BLOCKED" },
+    });
+    await writeFile(
+      path.join(lock, "worker.json"),
+      JSON.stringify({ status: "running", pid, processGroup: pid }),
+    );
+    await recoverManagedLane(1, dependencies);
+    expect(
+      await readFile(
+        path.join(root, `.git/agent-pipeline/recovered/1-${id}/owner.json`),
+        "utf8",
+      ),
+    ).toContain(id);
+    const resumed = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    expect(resumed.lanes[0]?.status).toBe("completed");
+  });
+
+  it.each(["claude", "copilot"] as const)(
+    "runs one %s builder stage without claiming unchanged routing proves delivery",
+    async (runtime) => {
+      const { dependencies, calls } = await fixture({ noProgress: 1 });
+      const report = await runAgentStage(
+        { role: "builder", issue: 1, runtime },
+        dependencies,
+      );
+      expect(report.execution).toBe("completed");
+      expect(report.delivery).toBe("not-asserted");
+      expect(report.observation.reason).toBe("stage-executed");
+      expect(report.observation.observed?.next).toBe("builder");
+      expect(report.observation.workers).toHaveLength(1);
+      expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(
+        1,
+      );
+    },
+  );
+
+  it("runs an exact-PR namespace review with only reviewer credentials and a fresh worktree", async () => {
+    const { root, dependencies, log, calls } = await fixture({ review: true });
+    await writeFile(path.join(root, ".git/42-builder"), "already published");
+    const execute = dependencies.execute;
+    dependencies.execute = (argv, scope) => {
+      expect(scope.role).toBe("reviewer");
+      return execute(argv, scope);
+    };
+    dependencies.gitRunner = (role) => {
+      expect(role).toBe("reviewer");
+      return runner;
+    };
+    dependencies.workerEnvironment = (role) => {
+      expect(role).toBe("reviewer");
+      return { PATH: process.env.PATH, TEST_ROLE_TOKEN: "reviewer" };
+    };
+    const report = await runAgentStage(
+      {
+        role: "reviewer",
+        pr: 142,
+        namespace: "source",
+        runtime: "claude",
+      },
+      dependencies,
+    );
+    expect(report).toMatchObject({
+      issue: 42,
+      pr: 142,
+      namespace: "source",
+      execution: "completed",
+      delivery: "not-asserted",
+    });
+    expect(report.observation.worktrees).toHaveLength(1);
+    expect(report.observation.worktrees[0]).toContain("reviewer-42-");
+    const events = (await readFile(log, "utf8"))
+      .trim()
+      .split("\n")
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            event: string;
+            role: string;
+            token: string;
+            scopedNamespace: boolean;
+          },
+      );
+    expect(events.find((event) => event.event === "start")).toMatchObject({
+      role: "reviewer",
+      token: "reviewer",
+      scopedNamespace: true,
+    });
+    expect(calls.every((call) => call.argv[0] !== "claim")).toBe(true);
+    expect(
+      calls
+        .filter((call) => call.argv[0] === "operate")
+        .every((call) => call.argv.includes("--pr")),
+    ).toBe(true);
+  });
+
+  it("reviews independently without reading or changing a dirty builder checkout", async () => {
+    const { dependencies } = await fixture({ review: true });
+    const built = await operateRun(
+      { issues: [1], runtime: "claude", maxSteps: 1 },
+      dependencies,
+    );
+    const builderTree = built.lanes[0]!.worktrees[0]!;
+    await writeFile(
+      path.join(builderTree, "tracked.txt"),
+      "uncommitted builder edits\n",
+    );
+    const reviewed = await runAgentStage(
+      { role: "reviewer", pr: 101, runtime: "claude" },
+      dependencies,
+    );
+    expect(reviewed.execution).toBe("completed");
+    expect(reviewed.observation.worktrees).not.toContain(builderTree);
+    expect(await readFile(path.join(builderTree, "tracked.txt"), "utf8")).toBe(
+      "uncommitted builder edits\n",
+    );
+  });
+
+  it("heals an existing PR with only healer credentials and no builder checkout", async () => {
+    const { dependencies, calls } = await fixture();
+    const base = await runner.run({
+      command: "git",
+      args: ["rev-parse", "HEAD"],
+      cwd: dependencies.cwd,
+    });
+    const sha = base.stdout.trim();
+    dependencies.execute = (argv, scope) => {
+      calls.push({ argv, cwd: scope.cwd, role: scope.role });
+      expect(scope.role).toBe("ci-healer");
+      expect(argv[0]).toBe("operate");
+      return Promise.resolve(
+        success("route", {
+          issue: 42,
+          kind: "pull-request",
+          number: 142,
+          next: "ci-healer",
+          stop: null,
+          headSha: sha,
+          baseSha: sha,
+          policySha: sha,
+        }),
+      );
+    };
+    dependencies.gitRunner = (role) => {
+      expect(role).toBe("ci-healer");
+      return runner;
+    };
+    dependencies.workerEnvironment = (role) => {
+      expect(role).toBe("ci-healer");
+      return { PATH: process.env.PATH };
+    };
+    const report = await runAgentStage(
+      { role: "ci-healer", pr: 142, runtime: "claude" },
+      dependencies,
+    );
+    expect(report).toMatchObject({ execution: "completed", workerCount: 1 });
+    expect(report.observation.worktrees[0]).toContain("ci-healer-42-");
+    expect(calls.every((call) => call.argv[0] !== "claim")).toBe(true);
+  });
+
+  it("parks a role that is not currently routable and rejects ambiguous targets before reads", async () => {
+    const { dependencies, calls } = await fixture();
+    await expect(
+      runAgentStage(
+        { role: "reviewer", issue: 1, pr: 101, runtime: "claude" },
+        dependencies,
+      ),
+    ).rejects.toMatchObject({ outcome: { code: "INVALID_INPUT" } });
+    await expect(
+      runAgentStage(
+        { role: "builder", issue: 1, namespace: "source", runtime: "claude" },
+        dependencies,
+      ),
+    ).rejects.toMatchObject({ outcome: { code: "INVALID_INPUT" } });
+    expect(calls).toEqual([]);
+    const result = await runAgentStage(
+      { role: "reviewer", issue: 1, runtime: "claude" },
+      dependencies,
+    );
+    expect(result.execution).toBe("parked");
+    expect(result.observation.reason).toBe("role-not-routable");
+    expect(result.observation.workers).toEqual([]);
+  });
+
+  it("does not report a failed single worker as execution or delivery success", async () => {
+    const { dependencies, calls } = await fixture({ fail: 1, review: true });
+    const result = await runAgentStage(
+      { role: "builder", issue: 1, runtime: "claude" },
+      dependencies,
+    );
+    expect(result.execution).toBe("failed");
+    expect(result.delivery).toBe("not-asserted");
+    expect(result.observation.workers[0]?.exitCode).toBe(1);
+    expect(result.observation.observed?.pr).toBe(101);
+    expect(calls.find((call) => call.argv[1] === "release")?.argv).toContain(
+      "--pr",
+    );
+  });
+
+  it("supports explicitly local inspection without assuming or querying GitHub claims", async () => {
+    const { root, dependencies } = await fixture();
+    const lock = path.join(root, ".git/agent-pipeline/locks/1");
+    await mkdir(lock, { recursive: true });
+    await writeFile(
+      path.join(lock, "owner.json"),
+      JSON.stringify({
+        version: 1,
+        id: randomUUID(),
+        pid: process.pid,
+        hostname: hostname(),
+        issue: 1,
+        workerState: "idle",
+        startedAt: new Date().toISOString(),
+      }),
+    );
+    let reads = 0;
+    dependencies.execute = () => {
+      reads += 1;
+      return Promise.reject(
+        new Error("No credentials resolved for local inspection"),
+      );
+    };
+    const inspected = await inspectManagedLanes(dependencies, {
+      localOnly: true,
+    });
+    expect(inspected[0]).toMatchObject({
+      issue: 1,
+      locked: true,
+      recovery: "manager-active",
+    });
+    expect(inspected[0]).not.toHaveProperty("claim");
+    expect(reads).toBe(0);
+  });
+
+  it("refuses unreadable routing and unreadable stale lock metadata", async () => {
+    const { root, dependencies } = await fixture();
+    const malformed = {
+      ...dependencies,
+      execute: () => Promise.resolve(success("invalid", { next: [] })),
+    };
+    const result = await operateRun(
+      { issues: [1], runtime: "claude" },
+      malformed,
+    );
+    expect(result.lanes[0]?.reason).toBe("MALFORMED");
+    const lock = path.join(root, ".git/agent-pipeline/locks/1");
+    await mkdir(lock, { recursive: true });
+    await writeFile(path.join(lock, "owner.json"), "{");
+    expect((await inspectManagedLanes(dependencies))[0]?.recovery).toBe(
+      "unreadable",
+    );
+    expect(
+      (await operateRun({ issues: [1], runtime: "claude" }, dependencies))
+        .lanes[0]?.reason,
+    ).toBe("CONFLICT");
+    await expect(recoverManagedLane(1, dependencies)).rejects.toMatchObject({
+      outcome: { code: "MALFORMED" },
+    });
+  });
+});

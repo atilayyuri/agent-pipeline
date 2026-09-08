@@ -6,8 +6,6 @@ disallowedTools: Edit, Write, NotebookEdit, Agent
 model: sonnet
 effort: medium
 maxTurns: 12
-skills:
-  - agent-pipeline:triage
 ---
 
 - Load the issue only with `agent-pipeline triage inspect --issue <number>`.

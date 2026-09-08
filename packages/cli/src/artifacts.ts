@@ -93,13 +93,14 @@ export const CiRerunSchema = z
   .object({
     version: z.literal(1),
     kind: z.literal("ci-rerun"),
-    action: z.enum(["requested", "completed", "abandoned"]),
+    action: z.enum(["requested", "issued", "completed", "abandoned"]),
     pr: z.number().int().positive(),
     sha: shaSchema,
     runId: z.number().int().positive(),
     actor: actorSchema,
     tokenNonce: uuidSchema,
     attempt: z.number().int().positive(),
+    runAttempt: z.number().int().positive().optional(),
     policySha: shaSchema,
     createdAt: timestampSchema,
   })
@@ -144,13 +145,18 @@ export const PlanVerdictSchema = z
 
 export const DeploymentRecordSchema = z
   .object({
-    version: z.literal(1),
+    version: z.literal(2),
     kind: z.literal("deployment"),
     pr: z.number().int().positive(),
     sha: shaSchema,
     actor: actorSchema,
+    policySha: shaSchema,
+    configDigest: digestSchema,
+    deploymentId: z.number().int().positive(),
+    statusId: z.number().int().positive(),
+    artifactId: z.string().regex(/^(?:[^\s]+@)?sha256:[0-9a-f]{64}$/),
     environment: z.string().min(1),
-    status: z.enum(["healthy", "failed"]),
+    status: z.literal("healthy"),
     evidence: z.array(z.string().min(1)),
     createdAt: timestampSchema,
   })
@@ -158,11 +164,17 @@ export const DeploymentRecordSchema = z
 
 export const ReleaseAuthorizationSchema = z
   .object({
-    version: z.literal(1),
+    version: z.literal(2),
     kind: z.literal("release-authorization"),
     pr: z.number().int().positive(),
     sha: shaSchema,
     actor: actorSchema,
+    policySha: shaSchema,
+    configDigest: digestSchema,
+    deploymentId: z.number().int().positive(),
+    statusId: z.number().int().positive(),
+    environment: z.string().min(1),
+    artifactId: z.string().regex(/^(?:[^\s]+@)?sha256:[0-9a-f]{64}$/),
     decision: z.enum(["authorize", "revoke"]),
     createdAt: timestampSchema,
   })

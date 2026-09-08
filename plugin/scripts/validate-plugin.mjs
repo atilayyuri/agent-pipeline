@@ -35,7 +35,6 @@ const agentNames = [
   "reviewer",
   "ci-healer",
   "shipper",
-  "orchestrator",
 ];
 
 const skillFields = new Set([
@@ -77,29 +76,13 @@ const agentFields = new Set([
   "initialPrompt",
 ]);
 
-/**
- * The single shell permitted to spawn other agents. Every other shell must deny
- * Agent, which is what stops a role agent recursing into more agents.
- */
-const DISPATCHING_AGENT = "orchestrator";
-
 const restrictedAgentTools = {
   triager: ["Read", "Grep", "Glob", "Bash"],
   planner: ["Read", "Grep", "Glob", "Bash"],
   "plan-checker": ["Read", "Grep", "Glob", "Bash"],
   reviewer: ["Read", "Grep", "Glob", "Bash"],
+  "ci-healer": ["Read", "Grep", "Glob", "Bash"],
   shipper: ["Read", "Bash"],
-};
-
-const agentSkills = {
-  triager: "triage",
-  planner: "plan-epic",
-  "plan-checker": "check-epic-plan",
-  builder: "build",
-  reviewer: "review",
-  "ci-healer": "heal-ci",
-  shipper: "ship",
-  orchestrator: "orchestrate",
 };
 
 const cliCommands = new Set([
@@ -111,20 +94,32 @@ const cliCommands = new Set([
   "triage inspect",
   "triage apply",
   "plan validate",
+  "plan-epic inspect",
+  "plan-epic propose",
+  "plan-epic approve",
+  "plan-epic check",
   "claim acquire",
   "claim release",
   "claim status",
   "verify commands",
   "verify write",
   "build prepare",
+  "build sync",
+  "build commit",
+  "build push",
   "build open-pr",
   "review scope",
+  "review prepare",
   "review post",
   "heal-ci inspect",
   "heal-ci rerun",
   "ship check",
   "ship enqueue",
   "operate next-state",
+  "operate run",
+  "operate inspect",
+  "operate recover",
+  "agent run",
   "claim renew",
   "board",
   "docs agents",
@@ -339,10 +334,10 @@ function validateSkill(name) {
   if (name === "review") {
     if (
       data.context !== undefined ||
-      !sameSet(stringList(data["allowed-tools"]), ["Agent"])
+      !sameSet(stringList(data["allowed-tools"]), ["Bash"])
     ) {
       errors.push(
-        `${path}: review must launch a fresh custom agent with only Agent access`,
+        `${path}: review must use the credential-scoped CLI launcher with only Bash access`,
       );
     }
     for (const requirement of [
@@ -352,6 +347,33 @@ function validateSkill(name) {
       if (!body.includes(requirement)) {
         errors.push(`${path}: independent review must state ${requirement}`);
       }
+    }
+  }
+  if (
+    [
+      "triage",
+      "plan-epic",
+      "check-epic-plan",
+      "build",
+      "review",
+      "heal-ci",
+      "ship",
+      "orchestrate",
+    ].includes(name)
+  ) {
+    if (
+      data.context !== undefined ||
+      data.agent !== undefined ||
+      !sameSet(stringList(data["allowed-tools"]), ["Bash"]) ||
+      !body.includes(
+        name === "orchestrate"
+          ? "agent-pipeline operate run"
+          : "agent-pipeline agent run",
+      )
+    ) {
+      errors.push(
+        `${path}: stage launchers must use the supervisor, never nested or inherited-credential agents`,
+      );
     }
   }
   if (
@@ -432,7 +454,7 @@ function validateAgent(name) {
   if (data.background !== undefined && typeof data.background !== "boolean") {
     errors.push(`${path}: background must be boolean`);
   }
-  for (const field of ["tools", "disallowedTools", "skills"]) {
+  for (const field of ["tools", "disallowedTools"]) {
     assertStringOrList(path, field, data[field]);
   }
   if (
@@ -465,26 +487,12 @@ function validateAgent(name) {
 
   const tools = stringList(data.tools);
   const denied = stringList(data.disallowedTools);
-  const skills = stringList(data.skills);
   if (tools.length === 0) errors.push(`${path}: tools must be nonempty`);
-  // Dispatching is the orchestrator's whole job, so it is the ONE shell that
-  // carries Agent. The exception is named rather than inferred from a role list,
-  // and it is paid for below: a shell that can spawn must not be able to
-  // construct, or it could do a builder's work without a builder's gates.
-  if (name === DISPATCHING_AGENT) {
-    if (!tools.includes("Agent")) {
-      errors.push(`${path}: the dispatching shell must carry Agent`);
-    }
-    for (const tool of ["Edit", "Write"]) {
-      if (tools.includes(tool) || !denied.includes(tool)) {
-        errors.push(`${path}: the dispatching shell must deny ${tool}`);
-      }
-    }
-  } else if (tools.includes("Agent") || !denied.includes("Agent")) {
+  if (tools.includes("Agent") || !denied.includes("Agent")) {
     errors.push(`${path}: nested Agent access must be denied`);
   }
-  if (!skills.includes(`agent-pipeline:${agentSkills[name]}`)) {
-    errors.push(`${path}: required role skill is not preloaded`);
+  if (data.skills !== undefined) {
+    errors.push(`${path}: worker briefs must not preload launcher skills`);
   }
 
   const expectedTools = restrictedAgentTools[name];

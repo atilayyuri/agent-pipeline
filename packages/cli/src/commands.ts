@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { access, readFile, readdir, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   BuildRecordSchema,
@@ -63,6 +63,8 @@ import {
   routeState,
   stateFromLabels,
   type LifecycleState,
+  type NextOperation,
+  type OperationTarget,
 } from "./lifecycle.js";
 import { matchesAny } from "./pattern.js";
 import { bundledDocs, readBundledDoc, type BundledDoc } from "./bundled.js";
@@ -78,6 +80,7 @@ import {
 } from "./enforcement.js";
 import { absent, present, unreadable, type Reading } from "./reading.js";
 import { classifyTier, type TierDecision } from "./tier.js";
+import { reviewRubric } from "./review-rubric.js";
 import { loadPlan, validatePlan } from "./plan.js";
 import {
   resolveDefaultPolicy,
@@ -91,6 +94,7 @@ export interface CommandEnvironment {
   cwd: string;
   runner: ProcessRunner;
   clock?: Clock;
+  environment?: Readonly<Record<string, string | undefined>>;
 }
 
 interface CommandContext extends CommandEnvironment {
@@ -228,6 +232,19 @@ async function reviewScope(
   const required = applicable
     .filter((namespace) => namespace.required)
     .map((namespace) => namespace.name);
+  const uncovered = files.filter(
+    (file) =>
+      !applicable.some(
+        (namespace) => namespace.required && matchesAny(namespace.paths, file),
+      ),
+  );
+  if (required.length === 0 || uncovered.length > 0) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Every changed path needs required independent review coverage",
+      { uncovered },
+    );
+  }
   const tierConfig = policy.config.trivialTier;
   const tier = classifyTier({
     enabled: tierConfig.enabled,
@@ -436,17 +453,25 @@ async function verifiedBuild(
       artifact.action === "acquire" &&
       artifact.actor === comment.author &&
       artifact.actor === build.claimant &&
+      artifact.issue === build.issue &&
       artifact.laneNonce === build.laneNonce &&
       artifact.tokenNonce === build.claimTokenNonce &&
-      artifact.policySha === scope.policy.commitSha &&
       artifact.configDigest === scope.policy.configDigest,
   );
-  if (historicalClaims.length !== 1) {
+  if (historicalClaims.length === 0) {
     throw new OutcomeError(
       "BLOCKED",
-      "Build identity lacks exactly one trusted historical claim",
+      "Build identity lacks a trusted historical claim",
     );
   }
+  resolveClaimState(
+    issueComments,
+    build.issue,
+    scope.policy.config,
+    scope.policy.commitSha,
+    scope.policy.configDigest,
+    new Date(),
+  );
   const current = trustedArtifacts(
     comments,
     "verification",
@@ -455,6 +480,8 @@ async function verifiedBuild(
     const evidence = artifact;
     return (
       evidence.sha === scope.pr.headSha &&
+      evidence.policySha === scope.policy.commitSha &&
+      evidence.configDigest === scope.policy.configDigest &&
       evidence.actor === comment.author &&
       evidence.actor === build.builder
     );
@@ -814,6 +841,7 @@ async function commandTriageInspect(
 async function commandTriageApply(
   commandContext: CommandContext,
   parsed: ParsedArguments,
+  humanApproval = false,
 ): Promise<Outcome> {
   rejectUnknownOptions(parsed, ["issue", "state", "dry-run"]);
   const issueNumber = integerOption(parsed, "issue");
@@ -827,8 +855,26 @@ async function commandTriageApply(
     githubAdapter.currentActor(),
     githubAdapter.getIssue(issueNumber),
   ]);
-  requireRole(actor, policy.config.roles.triagers, "triager");
+  requireRole(
+    actor,
+    humanApproval
+      ? policy.config.github.humanApprovers
+      : policy.config.roles.triagers,
+    humanApproval ? "human approver" : "triager",
+  );
   const current = stateFromLabels(issue.labels);
+  if (
+    humanApproval
+      ? !["ready-for-human", "parked"].includes(current) ||
+        !["ready-for-agent", "parked"].includes(next)
+      : current !== "needs-triage" ||
+        !["ready-for-human", "ready-for-agent", "parked"].includes(next)
+  ) {
+    throw new OutcomeError(
+      "UNAUTHORIZED",
+      "Triage cannot assert another stage's completion",
+    );
+  }
   if (!allowedTransitions(current).includes(next)) {
     throw new OutcomeError(
       "BLOCKED",
@@ -857,6 +903,46 @@ async function commandTriageApply(
   });
 }
 
+function inactiveIssueReason(
+  issue: Pick<GitHubIssue, "state" | "labels">,
+): string | undefined {
+  if (issue.state.toLowerCase() !== "open") return "issue is closed";
+  const state = stateFromLabels(issue.labels);
+  if (state === "parked" || state === "ready-for-human")
+    return "waiting on a human";
+  return undefined;
+}
+
+async function requireActiveIssue(
+  adapter: GitHubAdapter,
+  issue: number,
+): Promise<void> {
+  const reason = inactiveIssueReason(await adapter.getIssue(issue));
+  if (reason !== undefined)
+    throw new OutcomeError("BLOCKED", reason, { issue });
+}
+
+async function recordIssueState(
+  adapter: GitHubAdapter,
+  issueNumber: number,
+  next: LifecycleState,
+): Promise<void> {
+  const issue = await adapter.getIssue(issueNumber);
+  const current = stateFromLabels(issue.labels);
+  if (current === next) return;
+  if (current === "parked" || current === "ready-for-human") {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Operator-owned issue cannot advance automatically",
+    );
+  }
+  await adapter.transitionStatusLabel(
+    issueNumber,
+    issue.labels,
+    `status:${next}`,
+  );
+}
+
 async function commandPlanValidate(
   commandContext: CommandContext,
   parsed: ParsedArguments,
@@ -871,15 +957,179 @@ async function commandPlanValidate(
   });
 }
 
+function currentEpicRecords(
+  comments: readonly GitHubComment[],
+  issue: number,
+  policy: TrustedPolicy,
+) {
+  const plan = trustedArtifacts(
+    comments,
+    "epic-plan",
+    policy.config.roles.planners,
+  )
+    .filter(
+      ({ artifact, comment }) =>
+        artifact.planner === comment.author &&
+        artifact.epic === issue &&
+        artifact.policySha === policy.commitSha,
+    )
+    .at(-1);
+  const approval =
+    plan === undefined
+      ? undefined
+      : trustedArtifacts(
+          comments,
+          "epic-approval",
+          policy.config.github.humanApprovers,
+        )
+          .filter(
+            ({ artifact, comment }) =>
+              artifact.approver === comment.author &&
+              artifact.epic === issue &&
+              artifact.planDigest === plan.artifact.planDigest,
+          )
+          .at(-1);
+  const checked =
+    plan !== undefined &&
+    trustedArtifacts(comments, "plan-verdict", policy.config.roles.planCheckers)
+      .filter(
+        ({ artifact, comment }) =>
+          artifact.checker === comment.author &&
+          artifact.checker !== plan.artifact.planner &&
+          artifact.epic === issue &&
+          artifact.planDigest === plan.artifact.planDigest,
+      )
+      .at(-1)?.artifact.verdict === "valid";
+  return { plan, approval, checked };
+}
+
+function validatedEpicContent(artifact: {
+  epic: number;
+  plan: unknown;
+  planDigest: string;
+}) {
+  const plan = validatePlan(artifact.plan);
+  if (plan.epic !== artifact.epic) {
+    throw new OutcomeError(
+      "MALFORMED",
+      "Plan content belongs to a different epic",
+    );
+  }
+  if (digest(stableJson(plan)) !== artifact.planDigest) {
+    throw new OutcomeError("MALFORMED", "Plan content digest is invalid");
+  }
+  return plan;
+}
+
+async function commandPlanEpicInspect(
+  commandContext: CommandContext,
+  parsed: ParsedArguments,
+): Promise<Outcome> {
+  rejectUnknownOptions(parsed, ["issue"]);
+  const issueNumber = integerOption(parsed, "issue");
+  if (!Number.isSafeInteger(issueNumber)) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "--issue must be a safe positive integer",
+    );
+  }
+  const githubAdapter = await github(commandContext);
+  const [policy, issue, comments] = await Promise.all([
+    resolveDefaultPolicy(githubAdapter),
+    githubAdapter.getIssue(issueNumber),
+    githubAdapter.listIssueComments(issueNumber),
+  ]);
+  const { plan, approval } = currentEpicRecords(comments, issueNumber, policy);
+  const content =
+    plan === undefined ? undefined : validatedEpicContent(plan.artifact);
+  await assertPolicyCurrent(githubAdapter, policy);
+  return success(
+    "Persisted epic plan inspected; semantic correctness is not asserted",
+    {
+      issue: issueNumber,
+      policy,
+      plan:
+        plan === undefined
+          ? {
+              state: "absent",
+              reason: "No trusted proposal exists for the current policy",
+            }
+          : {
+              state: "present",
+              content,
+              planDigest: plan.artifact.planDigest,
+              planner: plan.artifact.planner,
+              policySha: plan.artifact.policySha,
+              commentId: plan.comment.id,
+              createdAt: plan.comment.createdAt,
+            },
+      approval:
+        approval === undefined
+          ? {
+              state: "absent",
+              reason:
+                plan === undefined
+                  ? "No current trusted plan"
+                  : "No matching human decision",
+            }
+          : {
+              state:
+                approval.artifact.decision === "approve"
+                  ? "approved"
+                  : "rejected",
+              approver: approval.artifact.approver,
+              planDigest: approval.artifact.planDigest,
+              commentId: approval.comment.id,
+              createdAt: approval.comment.createdAt,
+            },
+      semanticReview: "not-asserted",
+      untrusted: {
+        issue: { number: issue.number, title: issue.title, body: issue.body },
+      },
+    },
+  );
+}
+
 async function commandPlanEpicPropose(
   commandContext: CommandContext,
   parsed: ParsedArguments,
 ): Promise<Outcome> {
-  rejectUnknownOptions(parsed, ["issue", "file", "dry-run"]);
+  rejectUnknownOptions(parsed, ["issue", "file", "plan-json", "dry-run"]);
   const issueNumber = integerOption(parsed, "issue");
-  const plan = await loadPlan(
-    path.resolve(commandContext.cwd, requiredOption(parsed, "file")),
-  );
+  const inline = option(parsed, "plan-json");
+  const file = option(parsed, "file");
+  if ((inline === undefined) === (file === undefined)) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "Supply exactly one of --plan-json or --file",
+    );
+  }
+  let plan: ReturnType<typeof validatePlan>;
+  if (inline !== undefined) {
+    if (Buffer.byteLength(inline, "utf8") > 48 * 1024) {
+      throw new OutcomeError(
+        "INVALID_INPUT",
+        "Inline plan exceeds the 48 KiB proposal limit",
+      );
+    }
+    let value: unknown;
+    try {
+      value = JSON.parse(inline);
+    } catch {
+      throw new OutcomeError("MALFORMED", "Inline plan is not valid JSON");
+    }
+    plan = validatePlan(value);
+  } else {
+    plan = await loadPlan(
+      path.resolve(commandContext.cwd, requiredOption(parsed, "file")),
+    );
+  }
+  if (Buffer.byteLength(stableJson(plan), "utf8") > 48 * 1024) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "Structured plan exceeds the 48 KiB proposal limit",
+    );
+  }
   if (plan.epic !== issueNumber) {
     throw new OutcomeError("MALFORMED", "Plan epic does not match issue");
   }
@@ -913,6 +1163,7 @@ async function commandPlanEpicPropose(
     encodeArtifact("epic-plan", artifact),
     actor,
   );
+  await recordIssueState(githubAdapter, issueNumber, "ready-for-human");
   return success("Epic plan posted", { artifact });
 }
 
@@ -940,8 +1191,11 @@ async function commandPlanEpicApprove(
     "epic-plan",
     policy.config.roles.planners,
   ).filter(
-    ({ artifact }) =>
-      artifact.epic === issueNumber && artifact.planDigest === planDigest,
+    ({ artifact, comment }) =>
+      artifact.planner === comment.author &&
+      artifact.policySha === policy.commitSha &&
+      artifact.epic === issueNumber &&
+      artifact.planDigest === planDigest,
   );
   if (plans.length !== 1) {
     throw new OutcomeError(
@@ -972,6 +1226,16 @@ async function commandPlanEpicApprove(
     encodeArtifact("epic-approval", artifact),
     actor,
   );
+  const issue = await githubAdapter.getIssue(issueNumber);
+  const current = currentEpicRecords(comments, issueNumber, policy);
+  await githubAdapter.transitionStatusLabel(
+    issueNumber,
+    issue.labels,
+    decision === "approve" &&
+      !(current.checked && current.plan?.artifact.planDigest === planDigest)
+      ? "status:ready-for-agent"
+      : "status:ready-for-human",
+  );
   return success("Epic approval recorded", { artifact });
 }
 
@@ -988,39 +1252,21 @@ async function commandCheckEpicPlan(
     githubAdapter.listIssueComments(issueNumber),
   ]);
   requireRole(actor, policy.config.roles.planCheckers, "plan checker");
-  const plans = trustedArtifacts(
+  const { plan: latestPlan, approval: latestApproval } = currentEpicRecords(
     comments,
-    "epic-plan",
-    policy.config.roles.planners,
-  ).filter(
-    ({ artifact }) =>
-      artifact.epic === issueNumber && artifact.policySha === policy.commitSha,
+    issueNumber,
+    policy,
   );
-  if (plans.length === 0) {
+  if (latestPlan === undefined) {
     throw new OutcomeError("BLOCKED", "No trusted epic plan exists");
   }
-  const latestPlan = plans.at(-1)!;
   if (latestPlan.artifact.planner === actor) {
     throw new OutcomeError("UNAUTHORIZED", "Planner cannot check its own plan");
   }
-  const approvals = trustedArtifacts(
-    comments,
-    "epic-approval",
-    policy.config.github.humanApprovers,
-  ).filter(
-    ({ artifact, comment }) =>
-      artifact.approver === comment.author &&
-      artifact.epic === issueNumber &&
-      artifact.planDigest === latestPlan.artifact.planDigest,
-  );
-  const latestApproval = approvals.at(-1)?.artifact;
-  if (latestApproval?.decision !== "approve") {
+  if (latestApproval?.artifact.decision !== "approve") {
     throw new OutcomeError("BLOCKED", "Latest plan lacks human approval");
   }
-  const plan = validatePlan(latestPlan.artifact.plan);
-  if (digest(stableJson(plan)) !== latestPlan.artifact.planDigest) {
-    throw new OutcomeError("MALFORMED", "Plan content digest is invalid");
-  }
+  const plan = validatedEpicContent(latestPlan.artifact);
   const unknownCommands = plan.tasks.flatMap((task) =>
     task.commands.filter((name) => !(name in policy.config.commands)),
   );
@@ -1048,7 +1294,11 @@ async function commandCheckEpicPlan(
     encodeArtifact("plan-verdict", artifact),
     actor,
   );
-  return success("Epic plan validated", { artifact });
+  await recordIssueState(githubAdapter, issueNumber, "ready-for-human");
+  return success(
+    "Epic plan validated; operator must materialize scoped child issues",
+    { artifact },
+  );
 }
 
 async function claimOperation(
@@ -1118,6 +1368,17 @@ async function claimOperation(
       ? live[0]
       : undefined;
   if (action === "acquire" && own !== undefined) {
+    if (
+      !booleanOption(parsed, "dry-run") &&
+      prNumber === undefined &&
+      stateFromLabels(issue.labels) === "ready-for-agent"
+    ) {
+      await githubAdapter.transitionStatusLabel(
+        issueNumber,
+        issue.labels,
+        "status:claimed",
+      );
+    }
     return success("Claim acquisition is idempotently satisfied", {
       issue: issueNumber,
       claim: own,
@@ -1126,6 +1387,40 @@ async function claimOperation(
   }
   if (action === "release") {
     if (own === undefined) {
+      const released = trustedArtifacts(
+        comments,
+        "claim",
+        policy.config.roles.builders,
+      ).some(
+        ({ artifact, comment }) =>
+          artifact.action === "release" &&
+          artifact.actor === comment.author &&
+          artifact.actor === actor &&
+          artifact.issue === issueNumber &&
+          artifact.laneNonce === laneNonce &&
+          artifact.configDigest === policy.configDigest,
+      );
+      if (released) {
+        if (
+          !booleanOption(parsed, "dry-run") &&
+          prNumber === undefined &&
+          live.length === 0 &&
+          ["claimed", "building", "repair"].includes(
+            stateFromLabels(issue.labels),
+          )
+        ) {
+          await githubAdapter.transitionStatusLabel(
+            issueNumber,
+            issue.labels,
+            "status:ready-for-agent",
+          );
+        }
+        return success("Claim release is already recorded", {
+          issue: issueNumber,
+          laneNonce,
+          idempotent: true,
+        });
+      }
       throw new OutcomeError(
         "UNAUTHORIZED",
         "No live claim belongs to this actor and lane nonce",
@@ -1167,7 +1462,11 @@ async function claimOperation(
     if (readBack.some((claim) => claim.tokenNonce === own.tokenNonce)) {
       throw new OutcomeError("UNKNOWN", "Claim release failed read-back");
     }
-    if (prNumber === undefined) {
+    if (
+      prNumber === undefined &&
+      readBack.length === 0 &&
+      ["claimed", "building", "repair"].includes(stateFromLabels(issue.labels))
+    ) {
       await assertPolicyCurrent(githubAdapter, policy);
       await githubAdapter.transitionStatusLabel(
         issueNumber,
@@ -1243,6 +1542,12 @@ async function claimOperation(
   if (
     prNumber === undefined &&
     stateFromLabels(issue.labels) !== "ready-for-agent" &&
+    !(
+      claimState.lapsed.length > 0 &&
+      ["claimed", "planned", "building", "repair"].includes(
+        stateFromLabels(issue.labels),
+      )
+    ) &&
     live.length === 0
   ) {
     throw new OutcomeError("BLOCKED", "Issue is not ready for claim");
@@ -1331,6 +1636,7 @@ async function assertBuildReady(
   issueNumber: number,
   laneNonce: string,
   prNumber?: number,
+  mode: "clean" | "dirty" | "sync" = "clean",
 ): Promise<{
   policy: TrustedPolicy;
   github: GitHubAdapter;
@@ -1340,7 +1646,7 @@ async function assertBuildReady(
   branch: string;
   claim: ReturnType<typeof resolveLiveClaims>[number];
 }> {
-  await commandContext.git.assertClean();
+  if (mode !== "dirty") await commandContext.git.assertClean();
   const githubAdapter = await github(commandContext);
   const policy =
     prNumber === undefined
@@ -1370,11 +1676,21 @@ async function assertBuildReady(
       { claims },
     );
   }
-  if (stateFromLabels(issue.labels) !== "claimed") {
-    throw new OutcomeError("BLOCKED", "Issue status is not claimed");
+  if (
+    !["claimed", "planned", "building", "repair", "review"].includes(
+      stateFromLabels(issue.labels),
+    )
+  ) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Issue is not in a buildable lifecycle state",
+    );
   }
   const sha = await commandContext.git.headSha();
-  if (!(await commandContext.git.isAncestor(policy.commitSha, sha))) {
+  if (
+    mode !== "sync" &&
+    !(await commandContext.git.isAncestor(policy.commitSha, sha))
+  ) {
     throw new OutcomeError(
       "MOVED",
       "Builder head is not descended from trusted policy SHA",
@@ -1393,6 +1709,253 @@ async function assertBuildReady(
     branch,
     claim: claims[0],
   };
+}
+
+async function commandBuildCommit(
+  commandContext: CommandContext,
+  parsed: ParsedArguments,
+): Promise<Outcome> {
+  rejectUnknownOptions(parsed, [
+    "issue",
+    "lane-nonce",
+    "message",
+    "paths",
+    "pr",
+  ]);
+  const paths = listOption(parsed, "paths");
+  const message = requiredOption(parsed, "message");
+  if (
+    paths.length === 0 ||
+    paths.some(
+      (file) =>
+        file === "" ||
+        path.isAbsolute(file) ||
+        file
+          .split(/[\\/]/)
+          .some((segment) =>
+            ["", ".", "..", ".git", ".agent-pipeline"].includes(segment),
+          ) ||
+        /[\0\r\n]/.test(file),
+    )
+  ) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "--paths must list explicit repository-relative files, excluding pipeline state",
+    );
+  }
+  const ready = await assertBuildReady(
+    commandContext,
+    integerOption(parsed, "issue"),
+    requiredOption(parsed, "lane-nonce"),
+    option(parsed, "pr") === undefined
+      ? undefined
+      : integerOption(parsed, "pr"),
+    "dirty",
+  );
+  if (
+    path.resolve(commandContext.cwd) !==
+    path.resolve(await commandContext.git.root())
+  ) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Scoped commits must run from the worktree root",
+    );
+  }
+  const dirty = await commandContext.git.dirtyPaths();
+  const requested = [...new Set(paths)].sort();
+  if (stableJson(dirty) !== stableJson(requested)) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Dirty paths must exactly match the explicit issue scope",
+      {
+        dirty,
+        requested,
+      },
+    );
+  }
+  const identity = await ready.github.currentActorIdentity();
+  if (identity.login !== ready.actor) {
+    throw new OutcomeError(
+      "UNAUTHORIZED",
+      "Commit identity differs from the validated builder actor",
+    );
+  }
+  const sha = await commandContext.git.commitPaths(
+    requested,
+    message,
+    identity,
+  );
+  if (!(await commandContext.git.isAncestor(ready.sha, sha))) {
+    throw new OutcomeError(
+      "MOVED",
+      "Commit moved outside the validated branch history",
+    );
+  }
+  const committed = await commandContext.git.changedFiles(ready.sha, sha);
+  if (committed.some((file) => !requested.includes(file))) {
+    throw new OutcomeError(
+      "UNKNOWN",
+      "Commit included changes outside its validated scope; publication is not authorized",
+      {
+        requested,
+        committed,
+      },
+    );
+  }
+  return success("Scoped issue changes committed", {
+    issue: ready.issue.number,
+    branch: ready.branch,
+    sha,
+    paths: requested,
+  });
+}
+
+async function commandBuildPush(
+  commandContext: CommandContext,
+  parsed: ParsedArguments,
+): Promise<Outcome> {
+  rejectUnknownOptions(parsed, ["issue", "lane-nonce", "pr"]);
+  const ready = await assertBuildReady(
+    commandContext,
+    integerOption(parsed, "issue"),
+    requiredOption(parsed, "lane-nonce"),
+    option(parsed, "pr") === undefined
+      ? undefined
+      : integerOption(parsed, "pr"),
+  );
+  await commandContext.git.pushBranch(
+    ready.github.repository,
+    ready.branch,
+    ready.sha,
+  );
+  if ((await commandContext.git.headSha()) !== ready.sha) {
+    throw new OutcomeError("STALE", "Local head moved during publication");
+  }
+  await commandContext.git.assertClean();
+  return success("Issue branch publication verified", {
+    issue: ready.issue.number,
+    branch: ready.branch,
+    sha: ready.sha,
+  });
+}
+
+async function commandBuildSync(
+  commandContext: CommandContext,
+  parsed: ParsedArguments,
+): Promise<Outcome> {
+  rejectUnknownOptions(parsed, ["issue", "lane-nonce", "pr"]);
+  const issue = integerOption(parsed, "issue");
+  const laneNonce = requiredOption(parsed, "lane-nonce");
+  const pr =
+    option(parsed, "pr") === undefined
+      ? undefined
+      : integerOption(parsed, "pr");
+  if (
+    !Number.isSafeInteger(issue) ||
+    (pr !== undefined && !Number.isSafeInteger(pr)) ||
+    !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(laneNonce)
+  ) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "Base synchronization requires exact issue/PR numbers and a lane UUID",
+    );
+  }
+  const ready = await assertBuildReady(
+    commandContext,
+    issue,
+    laneNonce,
+    pr,
+    "sync",
+  );
+  if (
+    path.resolve(commandContext.cwd) !==
+    path.resolve(await commandContext.git.root())
+  ) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Base synchronization must run from the owned worktree root",
+    );
+  }
+  if (pr !== undefined) {
+    const pull = await ready.github.getPullRequest(pr);
+    const build = decodeArtifact(pull.body, "build-record");
+    if (
+      pull.state.toLowerCase() !== "open" ||
+      pull.author !== ready.actor ||
+      pull.headRef !== ready.branch ||
+      pull.baseSha !== ready.policy.commitSha ||
+      build?.issue !== issue ||
+      build.builder !== ready.actor ||
+      build.laneNonce !== laneNonce
+    ) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "PR identity does not match the claimed issue branch",
+      );
+    }
+  }
+  await commandContext.git.assertNoOperation();
+  await commandContext.git.fetchCommit(
+    ready.github.repository,
+    ready.policy.commitSha,
+  );
+  const checked = await assertBuildReady(
+    commandContext,
+    issue,
+    laneNonce,
+    pr,
+    "sync",
+  );
+  if (
+    checked.sha !== ready.sha ||
+    checked.branch !== ready.branch ||
+    checked.claim.tokenNonce !== ready.claim.tokenNonce ||
+    checked.policy.commitSha !== ready.policy.commitSha
+  ) {
+    throw new OutcomeError(
+      "STALE",
+      "Branch, claim or trusted base changed before synchronization",
+    );
+  }
+  const identity = await ready.github.currentActorIdentity();
+  if (identity.login !== ready.actor) {
+    throw new OutcomeError(
+      "UNAUTHORIZED",
+      "Merge identity differs from the validated builder actor",
+    );
+  }
+  await assertPolicyCurrent(ready.github, ready.policy);
+  const merged = await commandContext.git.mergeTrustedBase(
+    ready.policy.commitSha,
+    ready,
+    identity,
+  );
+  const observed = await assertBuildReady(commandContext, issue, laneNonce, pr);
+  if (
+    observed.sha !== merged.sha ||
+    observed.branch !== ready.branch ||
+    observed.claim.tokenNonce !== ready.claim.tokenNonce ||
+    observed.policy.commitSha !== ready.policy.commitSha
+  ) {
+    throw new OutcomeError(
+      "STALE",
+      "Branch, claim or trusted base changed during synchronization; re-inspect before publication",
+    );
+  }
+  return success(
+    merged.idempotent
+      ? "Issue branch already contains the trusted base"
+      : "Trusted base merged; fresh verification evidence is required",
+    {
+      issue,
+      branch: ready.branch,
+      beforeSha: ready.sha,
+      sha: merged.sha,
+      policySha: ready.policy.commitSha,
+      configDigest: ready.policy.configDigest,
+      idempotent: merged.idempotent,
+    },
+  );
 }
 
 async function commandBuildPrepare(
@@ -1474,6 +2037,13 @@ async function commandVerifyCommands(
         },
       );
     }
+    await commandContext.git.assertClean();
+    if ((await commandContext.git.headSha()) !== ready.sha) {
+      throw new OutcomeError(
+        "STALE",
+        "Verification commands changed the verified head",
+      );
+    }
     results.push({
       name: command.name,
       argv: command.argv,
@@ -1498,14 +2068,31 @@ async function commandVerifyCommands(
     ...unsigned,
     digest: evidenceDigest(unsigned),
   });
-  const output = option(parsed, "output");
-  if (output !== undefined) {
-    await writeFile(
-      path.resolve(commandContext.cwd, output),
-      `${JSON.stringify(evidence, null, 2)}\n`,
-      { encoding: "utf8", mode: 0o600 },
+  const defaultOutput = await commandContext.git.statePath(
+    "evidence",
+    `${issueNumber}-${ready.sha}.json`,
+  );
+  const output =
+    option(parsed, "output") === undefined
+      ? defaultOutput
+      : path.resolve(commandContext.cwd, requiredOption(parsed, "output"));
+  const root = await commandContext.git.root();
+  const relative = path.relative(root, output);
+  if (
+    !relative.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relative) &&
+    !output.startsWith(path.dirname(path.dirname(defaultOutput)) + path.sep)
+  ) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "Evidence output must not dirty the worktree; omit --output to use Git-owned state",
     );
   }
+  await mkdir(path.dirname(output), { recursive: true });
+  await writeFile(output, `${JSON.stringify(evidence, null, 2)}\n`, {
+    encoding: "utf8",
+    mode: 0o600,
+  });
   return success("All trusted verification commands passed", {
     evidence,
     output,
@@ -1588,18 +2175,41 @@ async function commandVerifyWrite(
     existingComments,
     "build-record",
     scope.policy.config.roles.builders,
-  ).filter(({ artifact }) => artifact.sha === evidence.sha);
+  ).filter(
+    ({ artifact }) =>
+      artifact.sha === evidence.sha &&
+      artifact.policySha === scope.policy.commitSha &&
+      artifact.configDigest === scope.policy.configDigest,
+  );
   const existingEvidence = trustedArtifacts(
     existingComments,
     "verification",
     scope.policy.config.roles.builders,
-  ).filter(({ artifact }) => artifact.sha === evidence.sha);
-  if (
+  ).filter(
+    ({ artifact }) =>
+      artifact.sha === evidence.sha &&
+      artifact.policySha === scope.policy.commitSha &&
+      artifact.configDigest === scope.policy.configDigest,
+  );
+  const compatibleBuild =
     existingBuilds.length === 1 &&
-    existingEvidence.length === 1 &&
     existingBuilds[0]!.artifact.evidenceDigest === evidence.digest &&
-    existingEvidence[0]!.artifact.digest === evidence.digest
-  ) {
+    existingBuilds[0]!.artifact.builder === actor &&
+    existingBuilds[0]!.artifact.claimant === actor &&
+    existingBuilds[0]!.artifact.laneNonce === laneNonce &&
+    existingBuilds[0]!.artifact.issue === evidence.issue;
+  const compatibleEvidence =
+    existingEvidence.length === 1 &&
+    existingEvidence[0]!.artifact.digest === evidence.digest &&
+    existingEvidence[0]!.artifact.actor === actor;
+  if (compatibleBuild && compatibleEvidence) {
+    const issue = await githubAdapter.getIssue(evidence.issue);
+    if (
+      !booleanOption(parsed, "dry-run") &&
+      ["claimed", "building", "repair"].includes(stateFromLabels(issue.labels))
+    ) {
+      await recordIssueState(githubAdapter, evidence.issue, "review");
+    }
     return success("Verification evidence is idempotently recorded", {
       pr: prNumber,
       sha: evidence.sha,
@@ -1607,10 +2217,13 @@ async function commandVerifyWrite(
       idempotent: true,
     });
   }
-  if (existingBuilds.length > 0 || existingEvidence.length > 0) {
+  if (
+    (existingBuilds.length > 0 && !compatibleBuild) ||
+    (existingEvidence.length > 0 && !compatibleEvidence)
+  ) {
     throw new OutcomeError(
       "CONFLICT",
-      "Current head has partial or conflicting build evidence",
+      "Current head has conflicting build evidence",
     );
   }
   if (booleanOption(parsed, "dry-run")) {
@@ -1621,13 +2234,10 @@ async function commandVerifyWrite(
       build,
     });
   }
-  await postCommentRecover(
-    githubAdapter,
-    prNumber,
-    encodeArtifact("build-record", build),
-    actor,
-  );
-  const body = encodeArtifact("verification", evidence);
+  const body = [
+    ...(compatibleBuild ? [] : [encodeArtifact("build-record", build)]),
+    ...(compatibleEvidence ? [] : [encodeArtifact("verification", evidence)]),
+  ].join("\n");
   const comment = await postCommentRecover(
     githubAdapter,
     prNumber,
@@ -1641,6 +2251,7 @@ async function commandVerifyWrite(
       "Pull request head changed while evidence was posted",
     );
   }
+  await recordIssueState(githubAdapter, evidence.issue, "review");
   return success("Verification evidence posted", {
     pr: prNumber,
     sha: evidence.sha,
@@ -1707,7 +2318,18 @@ async function commandBuildOpenPr(
       evidenceDigest: evidence.digest,
     });
   }
-  const pr = await ready.github.createPullRequest(request);
+  const existing = (await ready.github.listPullRequests()).filter(
+    (candidate) =>
+      candidate.headRef === ready.branch &&
+      candidate.author === ready.actor &&
+      candidate.state.toLowerCase() === "open",
+  );
+  if (existing.length > 1)
+    throw new OutcomeError(
+      "CONFLICT",
+      "Multiple pull requests use this issue branch",
+    );
+  const pr = existing[0] ?? (await ready.github.createPullRequest(request));
   if (pr.baseSha !== ready.policy.commitSha || pr.headSha !== ready.sha) {
     throw new OutcomeError(
       "STALE",
@@ -1720,18 +2342,16 @@ async function commandBuildOpenPr(
       },
     );
   }
-  await postCommentRecover(
-    ready.github,
-    pr.number,
-    encodeArtifact("build-record", build),
-    ready.actor,
-  );
-  await postCommentRecover(
-    ready.github,
-    pr.number,
-    encodeArtifact("verification", evidence),
-    ready.actor,
-  );
+  parsed.options.set("pr", [String(pr.number)]);
+  const publicationOptions = new Map<string, string[]>([
+    ["pr", [String(pr.number)]],
+    ["evidence", [requiredOption(parsed, "evidence")]],
+    ["lane-nonce", [laneNonce]],
+  ]);
+  await commandVerifyWrite(commandContext, {
+    positionals: [],
+    options: publicationOptions,
+  });
   const live = await ready.github.getPullRequest(pr.number);
   if (live.headSha !== ready.sha) {
     throw new OutcomeError("STALE", "Pull request head moved during creation");
@@ -1784,9 +2404,10 @@ async function commandReviewScope(
     );
   }
   const verified = await verifiedBuild(githubAdapter, scope);
-  const pushers = await githubAdapter.listPullRequestCommitActors(
-    scope.pr.number,
-  );
+  const [pushers, issue] = await Promise.all([
+    githubAdapter.listPullRequestCommitActors(scope.pr.number),
+    githubAdapter.getIssue(verified.build.issue),
+  ]);
   const trivial = scope.tier.tier === "trivial";
   // A trivial reviewer only ever acts on the one required namespace, so the
   // other applicable namespaces are dead weight in its context. The PR body is
@@ -1801,6 +2422,7 @@ async function commandReviewScope(
         ? scope.requiredNamespaces
         : scope.namespaces;
   return success("Immutable review scope loaded", {
+    rubric: await reviewRubric(scope.tier.tier),
     pr: scope.pr.number,
     headSha: scope.pr.headSha,
     baseSha: scope.pr.baseSha,
@@ -1828,14 +2450,62 @@ async function commandReviewScope(
     // `## Deviations` section is carried through: that section is the builder
     // disclosing it departed from the issue contract, and a review that cannot
     // see it is a weaker gate rather than a cheaper one.
-    untrusted: trivial
-      ? {
-          title: scope.pr.title,
-          ...(deviationsFrom(scope.pr.body) === undefined
-            ? {}
-            : { deviations: deviationsFrom(scope.pr.body) }),
-        }
-      : { title: scope.pr.title, body: scope.pr.body },
+    untrusted: {
+      title: scope.pr.title,
+      issue: { number: issue.number, title: issue.title, body: issue.body },
+      deviations: deviationsFrom(scope.pr.body) ?? null,
+      ...(trivial ? {} : { body: scope.pr.body }),
+    },
+  });
+}
+
+async function commandReviewPrepare(
+  commandContext: CommandContext,
+  parsed: ParsedArguments,
+): Promise<Outcome> {
+  rejectUnknownOptions(parsed, ["pr", "sha"]);
+  const number = integerOption(parsed, "pr");
+  const sha = requiredSha(requiredOption(parsed, "sha"));
+  const adapter = await github(commandContext);
+  const scope = await reviewScope(adapter, number);
+  if (scope.pr.headSha !== sha)
+    throw new OutcomeError("STALE", "Review head changed");
+  const verified = await verifiedBuild(adapter, scope);
+  const actor = await adapter.currentActor();
+  requireRole(actor, scope.policy.config.roles.reviewers, "reviewer");
+  const participants = await adapter.listPullRequestCommitActors(number);
+  if (
+    [
+      scope.pr.author,
+      verified.build.builder,
+      verified.build.claimant,
+      ...participants,
+    ].includes(actor)
+  ) {
+    throw new OutcomeError(
+      "UNAUTHORIZED",
+      "Review preparation requires an independent actor",
+    );
+  }
+  const acquired = await commandContext.git.prepareReview(
+    adapter.repository,
+    scope.pr.baseSha,
+    sha,
+  );
+  const live = await adapter.getPullRequest(number);
+  if (live.headSha !== sha || live.baseSha !== scope.pr.baseSha) {
+    throw new OutcomeError(
+      "STALE",
+      "Review base or head moved during acquisition",
+    );
+  }
+  return success("Immutable review patch acquired", {
+    pr: number,
+    headSha: sha,
+    baseSha: scope.pr.baseSha,
+    policySha: scope.policy.commitSha,
+    files: scope.files,
+    ...acquired,
   });
 }
 
@@ -1918,6 +2588,24 @@ async function commandReviewPost(
       "STALE",
       "Pull request head changed during review post",
     );
+  }
+  if (parsedVerdict.data.verdict === "request-changes") {
+    await recordIssueState(githubAdapter, verified.build.issue, "repair");
+  } else {
+    let shipReady = false;
+    try {
+      await verifyShip(githubAdapter, prNumber);
+      shipReady = true;
+    } catch (error) {
+      if (!(error instanceof OutcomeError) || error.outcome.code !== "BLOCKED")
+        throw error;
+    }
+    if (shipReady)
+      await recordIssueState(
+        githubAdapter,
+        verified.build.issue,
+        "ready-to-ship",
+      );
   }
   return success("Review verdict posted", {
     verdict: parsedVerdict.data,
@@ -2007,26 +2695,13 @@ async function commandHealRerun(
     githubAdapter.listIssueComments(prNumber),
   ]);
   requireRole(actor, scope.policy.config.roles.ciHealers, "CI healer");
-  if (inspection.classification !== "rerunnable") {
-    throw new OutcomeError(
-      "BLOCKED",
-      "CI state is not eligible for autonomous rerun",
-      inspection,
-    );
-  }
-  const eligible = inspection.rerunnable as GitHubCheck[];
-  if (!eligible.some((check) => check.runId === runId)) {
-    throw new OutcomeError(
-      "UNAUTHORIZED",
-      "Run is not a configured flaky gate",
-    );
-  }
   const markers = trustedArtifacts(
     comments,
     "ci-rerun",
     scope.policy.config.roles.ciHealers,
   ).filter(
-    ({ artifact }) =>
+    ({ artifact, comment }) =>
+      artifact.actor === comment.author &&
       artifact.pr === prNumber &&
       artifact.sha === scope.pr.headSha &&
       artifact.runId === runId &&
@@ -2037,35 +2712,100 @@ async function commandHealRerun(
       .filter(({ artifact }) => artifact.action === "completed")
       .map(({ artifact }) => artifact.tokenNonce),
   );
+  const abandoned = new Set(
+    markers
+      .filter(({ artifact }) => artifact.action === "abandoned")
+      .map(({ artifact }) => artifact.tokenNonce),
+  );
+  const outstanding = markers
+    .filter(
+      ({ artifact }) =>
+        artifact.action === "requested" &&
+        !completed.has(artifact.tokenNonce) &&
+        !abandoned.has(artifact.tokenNonce),
+    )
+    .sort((left, right) => left.comment.id - right.comment.id)[0]?.artifact;
   if (completed.size >= scope.policy.config.ciHealing.maxReruns) {
     throw new OutcomeError(
       "BLOCKED",
       "GitHub-authoritative rerun budget is exhausted",
     );
   }
-  const tokenNonce = randomUUID();
-  const requested = CiRerunSchema.parse({
-    version: 1,
-    kind: "ci-rerun",
-    action: "requested",
-    pr: prNumber,
-    sha: scope.pr.headSha,
-    runId,
-    actor,
-    tokenNonce,
-    attempt: completed.size + 1,
-    policySha: scope.policy.commitSha,
-    createdAt: commandContext.clock.now().toISOString(),
-  });
+  const observed = await githubAdapter.getWorkflowRun(runId);
+  if (observed.headSha !== scope.pr.headSha)
+    throw new OutcomeError("STALE", "Retry run is not the reviewed head");
+  if (
+    outstanding !== undefined &&
+    (outstanding.actor !== actor || outstanding.runAttempt === undefined)
+  ) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Outstanding retry requires its owning actor and an execution-attempt identity",
+    );
+  }
+  const recovering =
+    outstanding !== undefined && observed.attempt! > outstanding.runAttempt!;
+  const issued =
+    outstanding !== undefined &&
+    markers.some(
+      ({ artifact }) =>
+        artifact.action === "issued" &&
+        artifact.tokenNonce === outstanding.tokenNonce,
+    );
+  if (issued && !recovering) {
+    throw new OutcomeError(
+      "UNKNOWN",
+      "A retry may already have been transmitted; execution-attempt proof is required before recovery",
+      {
+        runId,
+        tokenNonce: outstanding.tokenNonce,
+        runAttempt: outstanding.runAttempt,
+      },
+    );
+  }
+  if (!recovering) {
+    if (inspection.classification !== "rerunnable") {
+      throw new OutcomeError(
+        "BLOCKED",
+        "CI state is not eligible for autonomous rerun",
+        inspection,
+      );
+    }
+    const eligible = inspection.rerunnable as GitHubCheck[];
+    if (!eligible.some((check) => check.runId === runId)) {
+      throw new OutcomeError(
+        "UNAUTHORIZED",
+        "Run is not a configured flaky gate",
+      );
+    }
+  }
+  const requested =
+    outstanding ??
+    CiRerunSchema.parse({
+      version: 1,
+      kind: "ci-rerun",
+      action: "requested",
+      pr: prNumber,
+      sha: scope.pr.headSha,
+      runId,
+      actor,
+      tokenNonce: randomUUID(),
+      attempt: completed.size + 1,
+      runAttempt: observed.attempt,
+      policySha: scope.policy.commitSha,
+      createdAt: commandContext.clock.now().toISOString(),
+    });
   if (booleanOption(parsed, "dry-run")) {
     return planned("CI rerun", { requested });
   }
-  await postCommentRecover(
-    githubAdapter,
-    prNumber,
-    encodeArtifact("ci-rerun", requested),
-    actor,
-  );
+  if (outstanding === undefined) {
+    await postCommentRecover(
+      githubAdapter,
+      prNumber,
+      encodeArtifact("ci-rerun", requested),
+      actor,
+    );
+  }
   const candidates = trustedArtifacts(
     await githubAdapter.listIssueComments(prNumber),
     "ci-rerun",
@@ -2076,15 +2816,17 @@ async function commandHealRerun(
         artifact.action === "requested" &&
         artifact.pr === prNumber &&
         artifact.sha === scope.pr.headSha &&
+        artifact.policySha === scope.policy.commitSha &&
         artifact.runId === runId &&
-        artifact.attempt === requested.attempt,
+        artifact.attempt === requested.attempt &&
+        !abandoned.has(artifact.tokenNonce),
     )
     .sort(
       (left, right) =>
         left.comment.createdAt.localeCompare(right.comment.createdAt) ||
         left.comment.id - right.comment.id,
     );
-  if (candidates[0]?.artifact.tokenNonce !== tokenNonce) {
+  if (candidates[0]?.artifact.tokenNonce !== requested.tokenNonce) {
     const abandoned = CiRerunSchema.parse({
       ...requested,
       action: "abandoned",
@@ -2098,7 +2840,21 @@ async function commandHealRerun(
     );
     throw new OutcomeError("CONFLICT", "CI rerun race was lost");
   }
-  const run = await githubAdapter.rerunWorkflow(runId, scope.pr.headSha);
+  if (!recovering) {
+    await postCommentRecover(
+      githubAdapter,
+      prNumber,
+      encodeArtifact("ci-rerun", { ...requested, action: "issued" }),
+      actor,
+    );
+  }
+  const run = recovering
+    ? observed
+    : await githubAdapter.rerunWorkflow(
+        runId,
+        scope.pr.headSha,
+        requested.runAttempt!,
+      );
   const completedMarker = CiRerunSchema.parse({
     ...requested,
     action: "completed",
@@ -2132,6 +2888,7 @@ async function verifyShip(
     );
   }
   const verified = await verifiedBuild(githubAdapter, scope);
+  await requireActiveIssue(githubAdapter, verified.build.issue);
   const checks = latestChecks(await githubAdapter.listChecks(scope.pr.headSha));
   const requiredChecks = [
     ...new Set([
@@ -2283,6 +3040,49 @@ async function commandShipEnqueue(
   rejectUnknownOptions(parsed, ["pr", "sha", "dry-run"]);
   const prNumber = integerOption(parsed, "pr");
   const githubAdapter = await github(commandContext);
+  const observed = await githubAdapter.getPullRequest(prNumber);
+  if (observed.mergedAt != null && observed.mergeCommitSha != null) {
+    const policy = await resolveDefaultPolicy(githubAdapter);
+    requireRole(
+      await githubAdapter.currentActor(),
+      policy.config.roles.shippers,
+      "shipper",
+    );
+    const expected = option(parsed, "sha");
+    if (expected !== undefined && requiredSha(expected) !== observed.headSha) {
+      throw new OutcomeError(
+        "STALE",
+        "Merged pull request differs from requested head",
+      );
+    }
+    const identity = decodeArtifact(observed.body, "build-record");
+    if (
+      identity === undefined ||
+      identity.builder !== observed.author ||
+      !policy.config.roles.builders.includes(identity.builder)
+    ) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Merged pull request lacks a trusted issue identity",
+      );
+    }
+    if (booleanOption(parsed, "dry-run")) {
+      return planned("Confirmed merge lifecycle reconciliation", {
+        pr: prNumber,
+        issue: identity.issue,
+        sha: observed.headSha,
+        mergeCommitSha: observed.mergeCommitSha,
+      });
+    }
+    await recordIssueState(githubAdapter, identity.issue, "merged");
+    return success("Merge is already confirmed", {
+      pr: prNumber,
+      sha: observed.headSha,
+      merged: true,
+      mergeCommitSha: observed.mergeCommitSha,
+      idempotent: true,
+    });
+  }
   const verified = await verifyShip(githubAdapter, prNumber);
   const actor = await githubAdapter.currentActor();
   requireRole(actor, verified.scope.policy.config.roles.shippers, "shipper");
@@ -2296,6 +3096,7 @@ async function commandShipEnqueue(
       "Requested head differs from verified head",
     );
   }
+  await requireActiveIssue(githubAdapter, verified.verified.build.issue);
   const immediatelyLive = await githubAdapter.getPullRequest(prNumber);
   if (immediatelyLive.headSha !== verified.scope.pr.headSha) {
     throw new OutcomeError(
@@ -2337,6 +3138,11 @@ async function commandShipEnqueue(
       { state: after.state, queue, autoMerge: after.autoMergeEnabled },
     );
   }
+  await recordIssueState(
+    githubAdapter,
+    verified.verified.build.issue,
+    merged ? "merged" : "merge-queued",
+  );
   return success("Protected merge state verified", {
     ...verified.data,
     merged,
@@ -2346,67 +3152,154 @@ async function commandShipEnqueue(
   });
 }
 
+async function verifiedDeployment(
+  adapter: GitHubAdapter,
+  prNumber: number,
+  requestedId?: number,
+) {
+  const pr = await adapter.getPullRequest(prNumber);
+  if (
+    pr.state.toLowerCase() !== "closed" ||
+    pr.mergedAt == null ||
+    pr.mergeCommitSha == null
+  ) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Deployment requires a merged pull request and its actual merge SHA",
+    );
+  }
+  const policy = await resolveDefaultPolicy(adapter);
+  const config = policy.config.deployment;
+  if (config.trustedActors.length === 0 || config.healthChecks.length === 0) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Deployment requires configured external actors and health checks",
+    );
+  }
+  const deployments = (
+    await adapter.listDeployments(pr.mergeCommitSha, config.environment)
+  )
+    .filter(
+      (deployment) =>
+        deployment.sha === pr.mergeCommitSha &&
+        deployment.environment === config.environment,
+    )
+    .sort((left, right) => right.id - left.id);
+  const deployment = deployments[0];
+  if (
+    deployment === undefined ||
+    (requestedId !== undefined && deployment.id !== requestedId)
+  ) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "The requested deployment is not the latest deployment of the merged SHA",
+    );
+  }
+  if (!config.trustedActors.includes(deployment.actor)) {
+    throw new OutcomeError(
+      "UNAUTHORIZED",
+      "Deployment was not created by a configured external actor",
+    );
+  }
+  const status = (await adapter.deploymentStatuses(deployment.id)).sort(
+    (left, right) => right.id - left.id,
+  )[0];
+  if (
+    status?.state !== "success" ||
+    status.environment !== config.environment ||
+    !config.trustedActors.includes(status.actor)
+  ) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Latest external deployment status is not trusted success",
+    );
+  }
+  const checks = latestChecks(await adapter.listChecks(pr.mergeCommitSha));
+  if (config.evidenceChecks.length > 0) {
+    const headChecks =
+      pr.headSha === pr.mergeCommitSha
+        ? checks
+        : latestChecks(await adapter.listChecks(pr.headSha));
+    const missing = config.evidenceChecks.filter(
+      (name) =>
+        headChecks.get(name)?.status !== "completed" ||
+        headChecks.get(name)?.conclusion !== "success",
+    );
+    if (missing.length > 0) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "PR-head deployment evidence checks have not succeeded",
+        {
+          missing,
+          sha: pr.headSha,
+          scope: "pull-request-head",
+        },
+      );
+    }
+  }
+  const missing = config.healthChecks.filter(
+    (name) =>
+      checks.get(name)?.status !== "completed" ||
+      checks.get(name)?.conclusion !== "success",
+  );
+  if (missing.length > 0) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Merged deployment health checks have not succeeded",
+      { missing, sha: pr.mergeCommitSha, scope: "merged-commit" },
+    );
+  }
+  return {
+    policy,
+    identity: {
+      pr: prNumber,
+      sha: pr.mergeCommitSha,
+      deploymentId: deployment.id,
+      statusId: status.id,
+      environment: deployment.environment,
+      artifactId: deployment.artifactId,
+      policySha: policy.commitSha,
+      configDigest: policy.configDigest,
+    },
+    evidence: [...new Set([...config.evidenceChecks, ...config.healthChecks])],
+    checkScopes: {
+      evidence: { sha: pr.headSha, names: config.evidenceChecks },
+      health: { sha: pr.mergeCommitSha, names: config.healthChecks },
+    },
+  };
+}
+
 async function commandDeploy(
   commandContext: CommandContext,
   parsed: ParsedArguments,
   action: "check" | "record",
 ): Promise<Outcome> {
-  rejectUnknownOptions(parsed, [
-    "pr",
-    "environment",
-    "status",
-    "evidence",
-    "dry-run",
-  ]);
+  rejectUnknownOptions(parsed, ["pr", "deployment-id", "dry-run"]);
   const prNumber = integerOption(parsed, "pr");
   const githubAdapter = await github(commandContext);
-  const scope = await reviewScope(githubAdapter, prNumber);
-  const comments = await githubAdapter.listIssueComments(prNumber);
+  const verified = await verifiedDeployment(
+    githubAdapter,
+    prNumber,
+    option(parsed, "deployment-id") === undefined
+      ? undefined
+      : integerOption(parsed, "deployment-id"),
+  );
   if (action === "check") {
-    const records = trustedArtifacts(
-      comments,
-      "deployment",
-      scope.policy.config.roles.deployers,
-    ).filter(
-      ({ artifact, comment }) =>
-        artifact.actor === comment.author &&
-        artifact.sha === scope.pr.headSha &&
-        artifact.pr === prNumber,
-    );
-    return success("Deployment state inspected", {
-      pr: prNumber,
-      sha: scope.pr.headSha,
-      deployments: records.map(({ artifact }) => artifact),
+    return success("External deployment and health verified", {
+      ...verified.identity,
+      evidence: verified.evidence,
+      checkScopes: verified.checkScopes,
     });
   }
   const actor = await githubAdapter.currentActor();
-  requireRole(actor, scope.policy.config.roles.deployers, "deployer");
-  const evidence = listOption(parsed, "evidence");
-  const missing = scope.policy.config.deployment.healthChecks.filter(
-    (check) => !evidence.includes(check),
-  );
-  if (missing.length > 0) {
-    throw new OutcomeError(
-      "BLOCKED",
-      "Deployment health evidence is incomplete",
-      {
-        missing,
-      },
-    );
-  }
-  const deploymentStatus = requiredOption(parsed, "status");
-  if (deploymentStatus !== "healthy" && deploymentStatus !== "failed") {
-    throw new OutcomeError("INVALID_INPUT", "Deployment status is invalid");
-  }
+  requireRole(actor, verified.policy.config.roles.deployers, "deployer");
   const artifact = DeploymentRecordSchema.parse({
-    version: 1,
+    version: 2,
     kind: "deployment",
-    pr: prNumber,
-    sha: scope.pr.headSha,
+    ...verified.identity,
     actor,
-    environment: requiredOption(parsed, "environment"),
-    status: deploymentStatus,
-    evidence,
+    status: "healthy",
+    evidence: verified.evidence,
     createdAt: commandContext.clock.now().toISOString(),
   });
   if (booleanOption(parsed, "dry-run")) {
@@ -2426,44 +3319,70 @@ async function commandRelease(
   parsed: ParsedArguments,
   action: "authorize" | "check",
 ): Promise<Outcome> {
-  rejectUnknownOptions(parsed, ["pr", "decision", "dry-run"]);
+  rejectUnknownOptions(parsed, ["pr", "deployment-id", "decision", "dry-run"]);
   const prNumber = integerOption(parsed, "pr");
   const githubAdapter = await github(commandContext);
-  const scope = await reviewScope(githubAdapter, prNumber);
+  const policy = await resolveDefaultPolicy(githubAdapter);
   const comments = await githubAdapter.listIssueComments(prNumber);
   const records = trustedArtifacts(
     comments,
     "release-authorization",
-    scope.policy.config.github.humanApprovers,
+    policy.config.github.humanApprovers,
   ).filter(
     ({ artifact, comment }) =>
-      artifact.actor === comment.author &&
-      artifact.pr === prNumber &&
-      artifact.sha === scope.pr.headSha,
+      artifact.actor === comment.author && artifact.pr === prNumber,
   );
-  if (action === "check") {
-    const latest = records.at(-1)?.artifact;
-    if (
-      scope.policy.config.release.requireHumanAuthorization &&
-      latest?.decision !== "authorize"
-    ) {
-      throw new OutcomeError("BLOCKED", "Production release is not authorized");
-    }
-    return success("Release authorization state inspected", { latest });
-  }
-  const actor = await githubAdapter.currentActor();
-  if (!scope.policy.config.github.humanApprovers.includes(actor)) {
-    throw new OutcomeError("UNAUTHORIZED", "Actor cannot authorize release");
-  }
   const decision = option(parsed, "decision", "authorize");
   if (decision !== "authorize" && decision !== "revoke") {
     throw new OutcomeError("INVALID_INPUT", "Release decision is invalid");
   }
+  const actor =
+    action === "authorize" ? await githubAdapter.currentActor() : undefined;
+  if (
+    actor !== undefined &&
+    !policy.config.github.humanApprovers.includes(actor)
+  ) {
+    throw new OutcomeError("UNAUTHORIZED", "Actor cannot authorize release");
+  }
+  const latest = records.at(-1)?.artifact;
+  const verified =
+    decision === "revoke" && action === "authorize"
+      ? undefined
+      : await verifiedDeployment(
+          githubAdapter,
+          prNumber,
+          option(parsed, "deployment-id") === undefined
+            ? undefined
+            : integerOption(parsed, "deployment-id"),
+        );
+  if (action === "check") {
+    if (
+      latest?.decision !== "authorize" ||
+      verified === undefined ||
+      Object.entries(verified.identity).some(
+        ([key, value]) => latest[key as keyof typeof latest] !== value,
+      )
+    ) {
+      throw new OutcomeError("BLOCKED", "Production release is not authorized");
+    }
+    return success("Release authorization and live deployment verified", {
+      latest,
+    });
+  }
+  if (decision === "revoke" && latest === undefined)
+    throw new OutcomeError(
+      "BLOCKED",
+      "No release authorization exists to revoke",
+    );
+  if (actor === undefined)
+    throw new OutcomeError(
+      "UNAUTHORIZED",
+      "Release mutation requires an authenticated actor",
+    );
   const artifact = ReleaseAuthorizationSchema.parse({
-    version: 1,
+    ...(verified?.identity ?? latest),
+    version: 2,
     kind: "release-authorization",
-    pr: prNumber,
-    sha: scope.pr.headSha,
     actor,
     decision,
     createdAt: commandContext.clock.now().toISOString(),
@@ -2556,29 +3475,17 @@ async function commandOperate(
   const number = option(parsed, "number");
   if (issue === undefined && pr === undefined && number === undefined) {
     const githubAdapter = await github(commandContext);
-    const policy = await resolveDefaultPolicy(githubAdapter);
     const resources = await githubAdapter.listOpenIssueResources();
+    const lanes = [];
+    for (const resource of resources) {
+      const routed = await commandOperate(commandContext, {
+        positionals: [],
+        options: new Map([["number", [String(resource.number)]]]),
+      });
+      lanes.push(routed.data);
+    }
     return success("Next operations calculated", {
-      policySha: policy.commitSha,
-      lanes: resources.map((resource) => {
-        if (resource.isPullRequest) {
-          return {
-            kind: "pull-request",
-            number: resource.number,
-            next: "review",
-          };
-        }
-        const state = stateFromLabels(resource.labels);
-        const route = routeState(state);
-        return {
-          kind: "issue",
-          number: resource.number,
-          current: state,
-          allowed: allowedTransitions(state),
-          next: route.kind === "role" ? route.role : null,
-          stop: route.kind === "stop" ? route.reason : null,
-        };
-      }),
+      lanes,
     });
   }
   if (issue !== undefined || (number !== undefined && pr === undefined)) {
@@ -2590,47 +3497,178 @@ async function commandOperate(
     const resource = await githubAdapter.getIssueResource(Number(value));
     if (!resource.isPullRequest) {
       const state = stateFromLabels(resource.labels);
-      const route = routeState(state);
-      return success("Next issue operation calculated", {
+      const policy = await resolveDefaultPolicy(githubAdapter);
+      const target: OperationTarget = {
+        kind: "issue",
+        number: resource.number,
         issue: resource.number,
-        current: state,
-        allowed: allowedTransitions(state),
-        // An issue answers with a role too, so a driver never has to map a
-        // state name onto an actor itself.
-        next: route.kind === "role" ? route.role : null,
-        stop: route.kind === "stop" ? route.reason : null,
+      };
+      const answer = (next: NextOperation["next"], stop: string | null) =>
+        success("Next issue operation calculated", {
+          target,
+          current: state,
+          next,
+          stop,
+          policySha: policy.commitSha,
+          baseSha: policy.commitSha,
+          configDigest: policy.configDigest,
+        });
+      if (resource.state.toLowerCase() !== "open")
+        return answer(null, "issue is closed");
+      if (state === "parked" || state === "ready-for-human") {
+        return answer(
+          null,
+          routeState(state).kind === "stop"
+            ? "waiting on a human"
+            : "not dispatchable",
+        );
+      }
+      const prs = await githubAdapter.listPullRequests("all");
+      const linked = prs.filter((candidate) => {
+        if (!policy.config.roles.builders.includes(candidate.author))
+          return false;
+        const build = decodeArtifact(candidate.body, "build-record");
+        return (
+          build?.issue === resource.number && build.builder === candidate.author
+        );
       });
+      const open = linked.filter(
+        (candidate) => candidate.state.toLowerCase() === "open",
+      );
+      if (open.length > 1)
+        throw new OutcomeError(
+          "CONFLICT",
+          "Issue has multiple active pull requests",
+        );
+      const candidate =
+        open[0] ?? linked.find((entry) => entry.mergedAt != null);
+      if (candidate !== undefined) {
+        const routed = await commandOperate(commandContext, {
+          positionals: [],
+          options: new Map([["pr", [String(candidate.number)]]]),
+        });
+        return routed;
+      }
+      if (resource.labels.includes("type:epic")) {
+        const comments = await githubAdapter.listIssueComments(resource.number);
+        const { plan, approval, checked } = currentEpicRecords(
+          comments,
+          resource.number,
+          policy,
+        );
+        if (plan === undefined) return answer("planner", null);
+        if (approval?.artifact.decision !== "approve")
+          return answer(null, "plan awaits human approval");
+        return checked
+          ? answer(null, "validated epic plan awaits scoped child issues")
+          : answer("plan-checker", null);
+      }
+      const route = routeState(state);
+      return answer(
+        route.kind === "role" ? route.role : null,
+        route.kind === "stop" ? route.reason : null,
+      );
     }
     parsed.options.set("pr", [value]);
   }
   const prNumber = integerOption(parsed, "pr");
   const githubAdapter = await github(commandContext);
+  const live = await githubAdapter.getPullRequest(prNumber);
+  const buildIdentity = decodeArtifact(live.body, "build-record");
+  const linkedIssue = buildIdentity?.issue;
+  const target: OperationTarget = {
+    kind: "pull-request",
+    number: prNumber,
+    sha: live.headSha,
+    ...(linkedIssue === undefined ? {} : { issue: linkedIssue }),
+  };
+  const answer = (
+    next: NextOperation["next"],
+    stop: string | null,
+    extra: Record<string, unknown> = {},
+  ) =>
+    success("Next PR operation calculated", {
+      target,
+      next,
+      stop,
+      baseSha: live.baseSha,
+      policySha: live.baseSha,
+      ...extra,
+    });
+  if (live.state.toLowerCase() !== "open") {
+    return answer(
+      null,
+      live.mergedAt != null
+        ? "pull request is merged"
+        : "pull request is closed",
+    );
+  }
+  if (linkedIssue !== undefined) {
+    const reason = inactiveIssueReason(
+      await githubAdapter.getIssue(linkedIssue),
+    );
+    if (reason !== undefined) return answer(null, reason);
+  }
+  if (live.isDraft)
+    return answer("builder", null, { reason: "pull request is draft" });
+  const queue = await githubAdapter.mergeQueueState(prNumber);
+  if (queue.queued || live.autoMergeEnabled)
+    return answer(null, "merge is queued", { queue });
   const scope = await reviewScope(githubAdapter, prNumber);
+  try {
+    await verifiedBuild(githubAdapter, scope);
+  } catch (error) {
+    if (
+      error instanceof OutcomeError &&
+      ["BLOCKED", "STALE"].includes(error.outcome.code)
+    ) {
+      return answer("builder", null, {
+        reason: "current build evidence is missing or stale",
+        blocked: error.outcome,
+      });
+    }
+    throw error;
+  }
   const ci = await inspectCi(githubAdapter, scope);
   if (ci.classification === "pending") {
-    return success("Next PR operation calculated", { next: "wait", ci });
+    return answer(null, "CI is pending", { ci });
   }
   if (ci.classification === "rerunnable") {
-    return success("Next PR operation calculated", { next: "heal-ci", ci });
+    return answer("ci-healer", null, { ci });
   }
   if (ci.classification === "builder") {
-    return success("Next PR operation calculated", {
-      next: "build-repair",
-      ci,
-    });
+    return answer("builder", null, { ci });
   }
   try {
     const ship = await verifyShip(githubAdapter, prNumber);
-    return success("Next PR operation calculated", {
-      next: "ship",
-      ship: ship.data,
-    });
+    return answer("shipper", null, { ship: ship.data });
   } catch (error) {
     if (error instanceof OutcomeError && error.outcome.code === "BLOCKED") {
-      return success("Next PR operation calculated", {
-        next: "review",
-        blocked: error.outcome,
-      });
+      if (error.outcome.message.includes("human approval")) {
+        return answer(null, "current human review is required", {
+          blocked: error.outcome,
+        });
+      }
+      const comments = await githubAdapter.listIssueComments(prNumber);
+      const changes = trustedArtifacts(
+        comments,
+        "review-verdict",
+        scope.policy.config.roles.reviewers,
+      )
+        .filter(
+          ({ artifact, comment }) =>
+            artifact.actor === comment.author &&
+            artifact.sha === scope.pr.headSha &&
+            artifact.policySha === scope.policy.commitSha,
+        )
+        .at(-1)?.artifact;
+      return answer(
+        changes?.verdict === "request-changes" ? "builder" : "reviewer",
+        null,
+        {
+          blocked: error.outcome,
+        },
+      );
     }
     throw error;
   }
@@ -2716,6 +3754,8 @@ export async function executeCommand(
   if (group === "report" && second === undefined)
     return await commandReport(commandContext, parsed);
   if (group === "triage") {
+    if (second === "approve")
+      return await commandTriageApply(commandContext, parsed, true);
     if (/^[1-9]\d*$/.test(second ?? "")) {
       setOption(parsed, "issue", second);
       return parsed.options.has("state")
@@ -2730,9 +3770,25 @@ export async function executeCommand(
   if (group === "plan" && second === "validate")
     return await commandPlanValidate(commandContext, parsed);
   if (group === "plan-epic") {
+    if (second === "inspect") {
+      if (third !== undefined)
+        throw new OutcomeError(
+          "INVALID_INPUT",
+          "plan-epic inspect accepts only --issue",
+        );
+      return await commandPlanEpicInspect(commandContext, parsed);
+    }
     if (second === "approve")
       return await commandPlanEpicApprove(commandContext, parsed);
+    if (second === "check")
+      return await commandCheckEpicPlan(commandContext, parsed);
     if (/^[1-9]\d*$/.test(second ?? "")) setOption(parsed, "issue", second);
+    else if (second !== undefined && second !== "propose") {
+      throw new OutcomeError(
+        "INVALID_INPUT",
+        `Unknown plan-epic command: ${second}`,
+      );
+    }
     return await commandPlanEpicPropose(commandContext, parsed);
   }
   if (group === "check-epic-plan") {
@@ -2754,6 +3810,18 @@ export async function executeCommand(
   if (group === "verify" && second === "write")
     return await commandVerifyWrite(commandContext, parsed);
   if (group === "build") {
+    if (second === "sync") {
+      if (third !== undefined)
+        throw new OutcomeError(
+          "INVALID_INPUT",
+          "build sync accepts only --issue, --lane-nonce and optional --pr",
+        );
+      return await commandBuildSync(commandContext, parsed);
+    }
+    if (second === "commit")
+      return await commandBuildCommit(commandContext, parsed);
+    if (second === "push")
+      return await commandBuildPush(commandContext, parsed);
     if (/^[1-9]\d*$/.test(second ?? "")) {
       setOption(parsed, "issue", second);
       return await claimOperation(commandContext, parsed, "acquire");
@@ -2764,6 +3832,8 @@ export async function executeCommand(
       return await commandBuildOpenPr(commandContext, parsed);
   }
   if (group === "review") {
+    if (second === "prepare")
+      return await commandReviewPrepare(commandContext, parsed);
     if (/^[1-9]\d*$/.test(second ?? "")) {
       setOption(parsed, "pr", second);
       if (third !== undefined) setOption(parsed, "namespace", third);

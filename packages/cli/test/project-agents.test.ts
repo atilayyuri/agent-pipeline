@@ -150,6 +150,12 @@ describe("finding the pipeline's bundled documents", () => {
     }
   });
 
+  it("exposes the versioned orchestrator contract to runtime agents", async () => {
+    const doc = await readBundledDoc("orchestrator", path.resolve("../.."));
+    expect(doc.path).toMatch(/plugin\/agents\/orchestrator\.md$/);
+    expect(doc.text).toContain("You are the orchestrator");
+  });
+
   it.each(["node_modules/@scope/cli/dist", "vendor/cli/dist"])(
     "reads packaged resources at %s without adopting the host's contract",
     async (relative) => {

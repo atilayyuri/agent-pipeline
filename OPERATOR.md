@@ -92,47 +92,94 @@ The CLI has an independent managed-role command ACL, but executing untrusted rep
 
 Say you want to build something in Project A.
 
-**1. Go to that project's folder and start a session.**
+There are three separate actions:
+
+- Installing the Agent Pipeline integration makes its manual entry points available in Claude or Copilot.
+- Onboarding adds the repository-specific adapter and guidance once.
+- Invoking the orchestrator is an explicit choice in each session where you want pipeline work.
+
+None of those actions makes every future session a pipeline session.
+
+**1. Go to the project's folder.**
 
 ```bash
 cd ~/work/project-a
-claude
 ```
 
-An ordinary session is not an Agent Pipeline session.
-The integration does not inspect repository state, demand a Git remote, or inject pipeline instructions at session start.
-Use the orchestrator or a pipeline skill only when you explicitly ask for pipeline work.
+**2. Choose whether this session needs the pipeline.**
 
-**2. If the project has never been set up, say:**
+For ordinary work, start Claude or Copilot normally.
+
+```bash
+claude
+# or
+copilot
+```
+
+Do not select the orchestrator.
+The integration does not inspect repository state, demand a Git remote, or inject pipeline instructions at session start.
+Nothing about the session is pipeline-managed.
+
+For pipeline work, explicitly start or select the orchestrator.
+
+Claude:
+
+```bash
+claude --agent agent-pipeline:orchestrator
+```
+
+Copilot interactive:
+
+```bash
+copilot --effort high
+```
+
+Then run `/agent` and select `agent-pipeline-orchestrator`.
+
+Copilot non-interactive:
+
+```bash
+copilot --agent agent-pipeline-orchestrator --effort high --allow-all-tools \
+  --prompt "show me the pipeline state"
+```
+
+The Copilot agent is marked manual-only, so Copilot cannot select it automatically.
+
+**3. If the project has never been onboarded, tell the orchestrator:**
 
 > "onboard this repository"
 
-It looks at your project, works out your build and test commands, and proposes **two** files for you to approve:
+The orchestrator first confirms that `.agent-pipeline.yml` is absent.
+It then proposes **two** repository files for you to approve:
 
-- `.agent-pipeline.yml` — the config: your commands, your review areas, which paths always need a human.
-- `AGENTS.md` — so agents working in *that* project know the rules.
+- `.agent-pipeline.yml` - the config: your commands, your review areas, and which paths always need a human.
+- `AGENTS.md` - so agents working in that project know the rules.
 
 The `AGENTS.md` it writes **points at** the rules rather than copying them, so they can't drift apart across your projects. It only spells out what's genuinely local: your commands and review areas. If the project already has an `AGENTS.md`, yours is kept and a section is added below it.
 
-One time per project.
+Approve the proposal before it writes anything.
+This happens once per project, not once per session.
 
-**3. Describe what you want.**
+If `.agent-pipeline.yml` already exists, do not onboard again.
+The orchestrator validates it and reads current workflow state.
+
+**4. Describe what you want.**
 
 > "I want users to be able to export their reports as PDF"
 
-**4. Let it interrogate you.**
+**5. Let it interrogate you.**
 
 > "grill me on this"
 
 You get numbered questions — where do exports get stored, what about huge reports, who's allowed to export what. Answer them. Ask for another round if new questions appear.
 
-**5. When it's clear, turn it into an issue.**
+**6. When it's clear, turn it into an issue.**
 
 > "graduate this"
 
 Now there's a real GitHub issue with acceptance criteria someone could actually check.
 
-**6. Hand it over.**
+**7. Hand it over.**
 
 > "orchestrate 412"
 
@@ -140,7 +187,25 @@ The launcher delegates to the CLI supervisor.
 It derives the next role from GitHub state, starts the appropriate credential-scoped worker, renews active claims, and reports each lane as completed or parked.
 Independent lanes can run concurrently within an explicit bound; a stalled lane does not cancel the others.
 
-**7. Walk away.** Ask "where do things stand" whenever you feel like it.
+**8. Walk away.** Ask "where do things stand" whenever you feel like it.
+
+### Starting the orchestrator in a later session
+
+Close the session whenever you want.
+The next session does not inherit the previous conversation and does not activate Agent Pipeline automatically.
+
+Return to the onboarded repository and explicitly select the orchestrator again with one of the commands above.
+Then say:
+
+> "show me the pipeline state"
+
+or:
+
+> "resume issue 412"
+
+The orchestrator reconstructs the lane from `.agent-pipeline.yml`, GitHub issues, pull requests, labels, checks, decisions, and deterministic CLI state.
+It does not need the previous chat transcript.
+If required state was never written to one of those durable sources, it must report the missing context rather than invent it.
 
 ### If it's a big feature
 
@@ -156,15 +221,25 @@ Approve it **before** the automated check runs. Approving afterwards means redoi
 
 ## What to say
 
-The reference card. Most of this page you read once; this table you come back to.
+The reference card. Most of this page you read once; these tables you come back to.
 
-You never need to type a pipeline command yourself — saying it is the interface.
+After explicitly selecting the orchestrator, saying what you want is the interface.
+An ordinary session remains ordinary.
+
+### Starting or resuming an orchestrator session
+
+| Runtime | Explicit invocation |
+| --- | --- |
+| Claude | `claude --agent agent-pipeline:orchestrator` |
+| Copilot, interactive | Start `copilot --effort high`, run `/agent`, then select `agent-pipeline-orchestrator`. |
+| Copilot, non-interactive | `copilot --agent agent-pipeline-orchestrator --effort high --allow-all-tools --prompt "show me the pipeline state"` |
 
 ### Setting up a project
 
 | Say this | What happens |
 | --- | --- |
-| "onboard this repository" | Proposes the config and an `AGENTS.md` for a project that has never used the pipeline. One time only. |
+| "onboard this repository" | Proposes the config and an `AGENTS.md` for a project that has never used the pipeline. One time per project. |
+| "show me the pipeline state" | Reconstructs current state in an already-onboarded project without relying on a previous session. |
 
 ### Shaping an idea into work
 

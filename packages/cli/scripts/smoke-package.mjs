@@ -68,31 +68,43 @@ try {
   if (!globalHelp.includes("Commands:")) {
     throw new Error("Installed CLI global help is incomplete");
   }
-  const commandHelp = run(
-    path.join(installDirectory, "node_modules", ".bin", "agent-pipeline"),
-    ["review", "--help"],
+  const executable = path.join(
     installDirectory,
+    "node_modules",
+    ".bin",
+    "agent-pipeline",
   );
+  const commandHelp = run(executable, ["review", "--help"], installDirectory);
   if (!commandHelp.includes("Usage: agent-pipeline review")) {
     throw new Error("Installed CLI command help is incomplete");
   }
-  const version = run(
-    path.join(installDirectory, "node_modules", ".bin", "agent-pipeline"),
-    ["--version"],
-    installDirectory,
-  );
+  const version = run(executable, ["--version"], installDirectory);
   if (version !== manifest.version) {
     throw new Error(`Installed CLI returned unexpected version: ${version}`);
   }
   const documents = JSON.parse(
     run(
-      path.join(installDirectory, "node_modules", ".bin", "agent-pipeline"),
+      executable,
       ["docs", "agents"],
       installDirectory,
     ),
   );
   if (documents.ok !== true || documents.code !== "OK") {
     throw new Error("Installed CLI cannot read its own agent contract");
+  }
+  const orchestrator = JSON.parse(
+    run(
+      executable,
+      ["docs", "orchestrator"],
+      installDirectory,
+    ),
+  );
+  if (
+    orchestrator.ok !== true ||
+    orchestrator.code !== "OK" ||
+    !orchestrator.data?.text?.includes("You are the orchestrator")
+  ) {
+    throw new Error("Installed CLI cannot read its orchestrator contract");
   }
   const plugin = JSON.parse(
     await readFile(
@@ -113,12 +125,6 @@ try {
   if (plugin.version !== version) {
     throw new Error("Packaged CLI and plugin versions do not match");
   }
-  const executable = path.join(
-    installDirectory,
-    "node_modules",
-    ".bin",
-    "agent-pipeline",
-  );
   const integration = JSON.parse(
     run(
       executable,
@@ -138,7 +144,10 @@ try {
     integration.ok !== true ||
     integration.data?.runtime !== "copilot" ||
     integration.data?.scope !== "project" ||
-    integration.data?.dryRun !== true
+    integration.data?.dryRun !== true ||
+    !integration.data?.files?.some((file) =>
+      file.endsWith("agent-pipeline-orchestrator.agent.md"),
+    )
   ) {
     throw new Error(
       "Installed CLI cannot resolve its packaged Copilot integration",

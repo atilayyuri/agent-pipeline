@@ -79,6 +79,9 @@ describe("opt-in integration installation", () => {
     const hook = first.files.find((file) =>
       file.endsWith("agent-pipeline.json"),
     )!;
+    const agent = first.files.find((file) =>
+      file.endsWith("agent-pipeline-orchestrator.agent.md"),
+    )!;
     const config = JSON.parse(await readFile(hook, "utf8")) as {
       hooks: {
         preToolUse: Array<{ exec: string; args: string[] }>;
@@ -89,10 +92,18 @@ describe("opt-in integration installation", () => {
       path.join(bundleRoot, "integrations/copilot/hook.mjs"),
     );
     expect(config.hooks.sessionStart).toBeUndefined();
+    const agentText = await readFile(agent, "utf8");
+    expect(agentText).toContain("disable-model-invocation: true");
+    expect(agentText).toContain("user-invocable: true");
+    expect(agentText).toContain("model: gpt-5.6-terra");
+    expect(agentText).toContain("tools: [execute, read, search]");
+    expect(agentText).toContain("agent-pipeline docs orchestrator");
     expect((await installIntegration(options, { runner })).changed).toBe(false);
-    await unlink(hook);
+    await unlink(agent);
     expect((await installIntegration(options, { runner })).changed).toBe(true);
-    expect(await readFile(hook, "utf8")).toContain('"preToolUse"');
+    expect(await readFile(agent, "utf8")).toContain(
+      "disable-model-invocation: true",
+    );
     expect(runner.requests).toEqual([]);
   });
 
@@ -132,6 +143,21 @@ describe("opt-in integration installation", () => {
     expect(await readFile(hook, "utf8")).toBe('{"unrelated":true}');
   });
 
+  it("refuses to replace an unrelated Copilot orchestrator agent", async () => {
+    const options = { ...(await fixture()), runtime: "copilot" as const };
+    const runner = new FakeProcessRunner();
+    const agent = path.join(
+      options.home,
+      ".copilot/agents/agent-pipeline-orchestrator.agent.md",
+    );
+    await mkdir(path.dirname(agent), { recursive: true });
+    await writeFile(agent, "# unrelated agent\n");
+    await expect(installIntegration(options, { runner })).rejects.toMatchObject(
+      { outcome: { code: "CONFLICT" } },
+    );
+    expect(await readFile(agent, "utf8")).toBe("# unrelated agent\n");
+  });
+
   it("does not register or execute the CLI at session start", async () => {
     const options = { ...(await fixture()), runtime: "copilot" as const };
     const first = path.join(options.cwd, "first");
@@ -164,6 +190,12 @@ describe("opt-in integration installation", () => {
     });
     expect(installed.files).toContain(
       path.join(configHome, "hooks/agent-pipeline.json"),
+    );
+    expect(installed.files).toContain(
+      path.join(
+        configHome,
+        "agents/agent-pipeline-orchestrator.agent.md",
+      ),
     );
     await expect(
       lstat(path.join(options.home, ".copilot")),

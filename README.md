@@ -236,7 +236,7 @@ The accompanying dotfiles repository installs the private release at a pinned ta
 ~/.dotfiles/install-agent-pipeline.sh
 ```
 
-To also install the user-scoped Copilot integration, invoke it with `AGENT_PIPELINE_INSTALL_COPILOT=1`.
+To also install the user-scoped Copilot integration and its manual-only orchestrator agent, invoke it with `AGENT_PIPELINE_INSTALL_COPILOT=1`.
 The default installer does not modify Copilot hook configuration.
 
 The installer:
@@ -421,7 +421,37 @@ Do not enable autonomous merging until normal, control-plane, stale-evidence, fa
 
 ## Use the pipeline
 
-Start Claude Code from the target repository and use the front door:
+Ordinary Claude and Copilot sessions do not activate Agent Pipeline.
+From an onboarded target repository, explicitly start the conversational orchestrator.
+
+Claude:
+
+```bash
+claude --agent agent-pipeline:orchestrator
+```
+
+Copilot interactive:
+
+```text
+Run `copilot --effort high`, enter `/agent`, and select `agent-pipeline-orchestrator`.
+```
+
+Copilot non-interactive:
+
+```bash
+copilot --agent agent-pipeline-orchestrator --effort high --allow-all-tools \
+  --prompt "show me the pipeline state"
+```
+
+The Copilot profile uses `disable-model-invocation: true`.
+It is never inferred or selected automatically.
+Install it explicitly with:
+
+```bash
+agent-pipeline integration install --runtime copilot --scope user
+```
+
+Inside an explicitly selected Claude session, the front door remains available:
 
 ```text
 /agent-pipeline:front-door

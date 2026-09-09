@@ -243,6 +243,10 @@ agent-pipeline integration install --runtime claude --scope user --dry-run
 
 The installer manages its own files and refuses unrelated or modified destinations.
 Repeated installation preserves unrelated configuration and can repair a moved executable path.
+User integrations do not install session-start context.
+Starting Claude or Copilot never makes the current session a pipeline session, never inspects repository state, and never requires a Git remote.
+Pipeline behavior begins only when the operator explicitly invokes an Agent Pipeline skill, orchestrator, or CLI command.
+This remains true inside an onboarded repository, so simple questions and unrelated tasks stay ordinary sessions.
 Managed runtime assets resolve from the installed CLI distribution, never from the target repository's imitation plugin or `AGENTS.md`.
 Each stage pins `agent-pipeline` to the supervisor's exact CLI executable rather than an older global installation.
 Project-scope installations require explicit selection.

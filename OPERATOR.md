@@ -99,6 +99,10 @@ cd ~/work/project-a
 claude
 ```
 
+An ordinary session is not an Agent Pipeline session.
+The integration does not inspect repository state, demand a Git remote, or inject pipeline instructions at session start.
+Use the orchestrator or a pipeline skill only when you explicitly ask for pipeline work.
+
 **2. If the project has never been set up, say:**
 
 > "onboard this repository"

@@ -80,11 +80,15 @@ describe("opt-in integration installation", () => {
       file.endsWith("agent-pipeline.json"),
     )!;
     const config = JSON.parse(await readFile(hook, "utf8")) as {
-      hooks: { preToolUse: Array<{ exec: string; args: string[] }> };
+      hooks: {
+        preToolUse: Array<{ exec: string; args: string[] }>;
+        sessionStart?: unknown;
+      };
     };
     expect(config.hooks.preToolUse[0]?.args[0]).toBe(
       path.join(bundleRoot, "integrations/copilot/hook.mjs"),
     );
+    expect(config.hooks.sessionStart).toBeUndefined();
     expect((await installIntegration(options, { runner })).changed).toBe(false);
     await unlink(hook);
     expect((await installIntegration(options, { runner })).changed).toBe(true);
@@ -128,7 +132,7 @@ describe("opt-in integration installation", () => {
     expect(await readFile(hook, "utf8")).toBe('{"unrelated":true}');
   });
 
-  it("does not use a PATH name shadowed by a different executable", async () => {
+  it("does not register or execute the CLI at session start", async () => {
     const options = { ...(await fixture()), runtime: "copilot" as const };
     const first = path.join(options.cwd, "first");
     const second = path.join(options.cwd, "second");
@@ -147,8 +151,8 @@ describe("opt-in integration installation", () => {
       file.endsWith("agent-pipeline.json"),
     )!;
     const contents = await readFile(hook, "utf8");
-    expect(contents).toContain(options.cliPath);
-    expect(contents).not.toContain('"copilot",\n            "agent-pipeline"');
+    expect(contents).not.toContain(options.cliPath);
+    expect(contents).not.toContain("sessionStart");
   });
 
   it("honors an explicit Copilot configuration home without touching default hooks", async () => {
@@ -250,6 +254,17 @@ describe("opt-in integration installation", () => {
     expect(
       runner.requests.filter((request) => !request.args?.includes("list")),
     ).toHaveLength(2);
+    const hooks = JSON.parse(
+      await readFile(
+        path.join(
+          options.home,
+          ".config/agent-pipeline/integrations/claude/plugin/hooks/hooks.json",
+        ),
+        "utf8",
+      ),
+    ) as { hooks: Record<string, unknown> };
+    expect(hooks.hooks).not.toHaveProperty("SessionStart");
+    expect(hooks.hooks).toHaveProperty("PreToolUse");
     expect(
       runner.requests.every((request) => request.timeoutMs === 60_000),
     ).toBe(true);
@@ -259,7 +274,7 @@ describe("opt-in integration installation", () => {
     ).toHaveLength(2);
   });
 
-  it("runs both session context adapters against a benign real CLI fixture", async () => {
+  it("keeps legacy session context adapters silent without invoking the CLI", async () => {
     const options = await fixture();
     const runner = new NodeProcessRunner();
     for (const runtime of ["claude", "copilot"]) {
@@ -275,8 +290,7 @@ describe("opt-in integration installation", () => {
         timeoutMs: 5_000,
       });
       expect(output.exitCode).toBe(0);
-      expect(output.stdout).toContain("1 repository lanes");
-      expect(output.stdout).toContain("42");
+      expect(output.stdout).toBe("{}\n");
     }
   });
 

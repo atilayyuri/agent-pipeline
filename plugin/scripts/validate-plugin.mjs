@@ -583,7 +583,6 @@ function validateHooks() {
   }
 
   const expected = {
-    SessionStart: "session-context.mjs",
     SubagentStart: "subagent-context.mjs",
     PreToolUse: "enforce-bash.mjs",
   };

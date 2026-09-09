@@ -142,19 +142,6 @@ export async function installIntegration(
     scope === "user" ? "agent-pipeline-local" : "agent-pipeline-project";
   const pluginId = `agent-pipeline-managed@${marketplaceName}`;
   const node = await portableExecutable(process.execPath, "node", environment);
-  let cli: string[];
-  try {
-    cli = [
-      await portableExecutable(options.cliPath, "agent-pipeline", environment),
-    ];
-  } catch (error) {
-    if (
-      !(error instanceof Error && "code" in error && error.code === "EACCES") ||
-      !/\.[cm]?js$/.test(options.cliPath)
-    )
-      throw error;
-    cli = [node, await realpath(options.cliPath)];
-  }
   const assets = await realpath(
     path.join(
       await resolveRuntimeBundleRoot(options.bundleRoot),
@@ -162,8 +149,7 @@ export async function installIntegration(
     ),
   );
   const hookScript = path.join(assets, options.runtime, "hook.mjs");
-  const contextScript = path.join(assets, "copilot", "context.mjs");
-  await Promise.all([access(hookScript), access(contextScript)]);
+  await access(hookScript);
   const managed =
     scope === "user"
       ? path.join(
@@ -224,7 +210,7 @@ export async function installIntegration(
     );
   }
   const configurationDigest = digest(
-    json({ node, cli, assets, scope, runtime: options.runtime }),
+    json({ node, assets, scope, runtime: options.runtime }),
   );
   const revision =
     previous?.configurationDigest === configurationDigest
@@ -242,14 +228,6 @@ export async function installIntegration(
         hooks: {
           preToolUse: [
             { type: "command", exec: node, args: [hookScript], timeoutSec: 5 },
-          ],
-          sessionStart: [
-            {
-              type: "command",
-              exec: node,
-              args: [contextScript, "copilot", ...cli],
-              timeoutSec: 5,
-            },
           ],
         },
       }),
@@ -290,18 +268,6 @@ export async function installIntegration(
                   type: "command",
                   command: node,
                   args: [hookScript],
-                  timeout: 5,
-                },
-              ],
-            },
-          ],
-          SessionStart: [
-            {
-              hooks: [
-                {
-                  type: "command",
-                  command: node,
-                  args: [contextScript, "claude", ...cli],
                   timeout: 5,
                 },
               ],

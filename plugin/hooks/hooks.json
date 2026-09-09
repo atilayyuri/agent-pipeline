@@ -1,18 +1,5 @@
 {
   "hooks": {
-    "SessionStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/session-context.mjs"],
-            "timeout": 5,
-            "statusMessage": "Validating agent-pipeline session"
-          }
-        ]
-      }
-    ],
     "SubagentStart": [
       {
         "matcher": "agent-pipeline:.*",

@@ -301,6 +301,7 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
         }
         let caught: unknown;
         try {
+          const transport = "https://github.com/owner/repo.git";
           await withRoleCredentials(
             runner,
             resolveRoleCredential("builder", config, env),
@@ -308,9 +309,9 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
             command: "git",
             args: [
               ...(scope === "command" ? ["-c", `${key}=${value}`] : []),
-              "ls-remote",
-              "--get-url",
-              "https://github.com/owner/repo.git",
+              ...(rewrite === "pushInsteadOf"
+                ? ["push", "--dry-run", transport, "HEAD"]
+                : ["ls-remote", "--get-url", transport]),
             ],
             githubAuth: true,
             cwd: directory,
@@ -326,6 +327,96 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
       }
     },
   );
+
+  it("allows an unrelated Git URL rewrite for explicit HTTPS transport", async () => {
+    const directory = await workspace("credential-unrelated-url-rewrite");
+    try {
+      const globalConfig = path.join(directory, "gitconfig");
+      const runner = new NodeProcessRunner();
+      const env = {
+        ...environment,
+        HOME: directory,
+        GIT_CONFIG_GLOBAL: globalConfig,
+      };
+      await expect(
+        runner.run({
+          command: "git",
+          args: ["init", "--quiet", directory],
+          env: { PATH: process.env.PATH },
+        }),
+      ).resolves.toMatchObject({ exitCode: 0 });
+      await expect(
+        runner.run({
+          command: "git",
+          args: [
+            "config",
+            "--file",
+            globalConfig,
+            "url.git@github-enterprise:basf-global/.insteadOf",
+            "git@github.com:basf-global/",
+          ],
+          env: { PATH: process.env.PATH },
+        }),
+      ).resolves.toMatchObject({ exitCode: 0 });
+      const result = await withRoleCredentials(
+        runner,
+        resolveRoleCredential("builder", config, env),
+      ).run({
+        command: "git",
+        args: ["ls-remote", "--get-url", "https://github.com/owner/repo.git"],
+        githubAuth: true,
+        cwd: directory,
+        inheritEnv: ["PATH", "HOME", "GIT_CONFIG_GLOBAL"],
+      });
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout.trim()).toBe("https://github.com/owner/repo.git");
+    } finally {
+      await cleanup(directory);
+    }
+  });
+
+  it("allows pushInsteadOf when the authenticated operation is not a push", async () => {
+    const directory = await workspace("credential-non-push-url-rewrite");
+    try {
+      const globalConfig = path.join(directory, "gitconfig");
+      const runner = new NodeProcessRunner();
+      const env = {
+        ...environment,
+        HOME: directory,
+        GIT_CONFIG_GLOBAL: globalConfig,
+      };
+      await runner.run({
+        command: "git",
+        args: ["init", "--quiet", directory],
+        env: { PATH: process.env.PATH },
+      });
+      await runner.run({
+        command: "git",
+        args: [
+          "config",
+          "--file",
+          globalConfig,
+          "url.https://mirror.invalid/.pushInsteadOf",
+          "https://github.com/",
+        ],
+        env: { PATH: process.env.PATH },
+      });
+      const result = await withRoleCredentials(
+        runner,
+        resolveRoleCredential("builder", config, env),
+      ).run({
+        command: "git",
+        args: ["ls-remote", "--get-url", "https://github.com/owner/repo.git"],
+        githubAuth: true,
+        cwd: directory,
+        inheritEnv: ["PATH", "HOME", "GIT_CONFIG_GLOBAL"],
+      });
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout.trim()).toBe("https://github.com/owner/repo.git");
+    } finally {
+      await cleanup(directory);
+    }
+  });
 
   it.each(["gh", "git"])(
     "does not grant credentials to an unmarked verifier executable named %s",
@@ -1124,6 +1215,56 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
       expect(base.requests[1]?.env?.GIT_CONFIG_GLOBAL).toBeUndefined();
       expect(base.requests[1]?.env?.GIT_CONFIG_NOSYSTEM).toBeUndefined();
       expect(base.requests[1]?.env?.GITHUB_TOKEN).toBeUndefined();
+    },
+  );
+
+  it.each([
+    [
+      "production push",
+      [
+        "push",
+        "--porcelain",
+        "https://github.com/atilayyuri/agent-pipeline.git",
+        "abc123:refs/heads/pilot",
+      ],
+      [] as string[],
+    ],
+    [
+      "immutable review fetch",
+      [
+        "--git-dir",
+        "/repo/objects.git",
+        "fetch",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "https://github.com/atilayyuri/agent-pipeline.git",
+        "abc123",
+      ],
+      ["--git-dir", "/repo/objects.git"],
+    ],
+  ])(
+    "allows an unrelated URL rewrite for the %s argument shape",
+    async (_name, args, configPrefix) => {
+      const rewriteKey = "url.git@github-enterprise:basf-global/.insteadof";
+      const base = new FakeProcessRunner([
+        result(`${rewriteKey}\0`),
+        result(`${rewriteKey}\ngit@github.com:basf-global/\0`),
+        result(),
+      ]);
+      await withRoleCredentials(
+        base,
+        resolveRoleCredential("builder", config, environment),
+      ).run({ command: "git", args, env: environment, githubAuth: true });
+      expect(base.requests).toHaveLength(3);
+      expect(base.requests[0]?.args?.slice(0, configPrefix.length)).toEqual(
+        configPrefix,
+      );
+      expect(base.requests[1]?.args?.slice(0, configPrefix.length)).toEqual(
+        configPrefix,
+      );
+      expect(base.requests[2]?.env?.GH_TOKEN).toBe(
+        environment.PIPELINE_BUILDER_TOKEN,
+      );
     },
   );
 

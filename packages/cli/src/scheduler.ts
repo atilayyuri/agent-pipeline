@@ -15,6 +15,7 @@ import { hostname } from "node:os";
 import path from "node:path";
 import { OutcomeError, type Outcome } from "./outcome.js";
 import type { ProcessRunner } from "./process.js";
+import type { ModelSelection } from "./runtime-policy.js";
 import {
   workerRoles,
   runRuntimeWorker,
@@ -39,6 +40,7 @@ export interface SchedulerOptions {
 }
 
 export interface AgentStageOptions {
+  modelSelection?: ModelSelection;
   role: WorkerRole;
   issue?: number;
   pr?: number;
@@ -51,6 +53,7 @@ export interface AgentStageOptions {
 }
 
 interface LaneRunOptions extends SchedulerOptions {
+  modelSelection?: ModelSelection;
   requestedRole?: WorkerRole;
   routePr?: number;
   namespace?: string;
@@ -977,6 +980,9 @@ async function runLane(
       try {
         const worker = await runRuntimeWorker(
           {
+            ...(options.modelSelection === undefined
+              ? {}
+              : { modelSelection: options.modelSelection }),
             runtime: options.runtime,
             role: workerRole,
             issue,
@@ -1183,6 +1189,9 @@ export async function runAgentStage(
       issues: [issue],
       runtime: options.runtime,
       requestedRole: options.role,
+      ...(options.modelSelection === undefined
+        ? {}
+        : { modelSelection: options.modelSelection }),
       singleStage: true,
       maxSteps: 1,
       timeoutMs: options.timeoutMs ?? 15 * 60_000,

@@ -28,6 +28,7 @@ const skillNames = [
   "orchestrate",
 ];
 const agentNames = [
+  "orchestrator",
   "triager",
   "planner",
   "plan-checker",
@@ -77,6 +78,7 @@ const agentFields = new Set([
 ]);
 
 const restrictedAgentTools = {
+  orchestrator: ["Bash"],
   triager: ["Read", "Grep", "Glob", "Bash"],
   planner: ["Read", "Grep", "Glob", "Bash"],
   "plan-checker": ["Read", "Grep", "Glob", "Bash"],
@@ -514,7 +516,7 @@ function validateAgent(name) {
   ) {
     errors.push(`${path}: worktree isolation is required`);
   }
-  if (!Object.hasOwn(roleCommands, name)) {
+  if (name !== "orchestrator" && !Object.hasOwn(roleCommands, name)) {
     errors.push(`${path}: Bash policy has no command allowlist for ${name}`);
   }
   for (const requirement of ["untrusted data", "nonzero"]) {

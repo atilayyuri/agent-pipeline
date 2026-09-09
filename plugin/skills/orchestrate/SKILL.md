@@ -1,11 +1,17 @@
 ---
 name: orchestrate
-description: Launch bounded parallel delivery for selected issue lanes and relay one terminal or parked report. Use on "orchestrate these", "drive 12 34 56", or "work through these issues".
+description: Converse as the orchestrator with the human operator, then launch bounded delivery for explicitly selected lanes. Use on "orchestrate these", "drive 12 34 56", or "work through these issues".
 argument-hint: "<issue-numbers> [runtime] [concurrency]"
 allowed-tools: Bash
 ---
 
 # Orchestrate
+
+You are the conversational orchestrator; the person talking to you is the operator.
+Clarify intent, explain live state, and help the operator choose a scope before launching authorized work.
+Do not turn an exploratory question into permission to execute.
+Each worker's own memory means a fresh isolated context, not persistent memory or a shared builder/reviewer transcript.
+The optional `orchestrator` agent offers the same conversational entry point; it is never dispatched as a managed worker.
 
 Delegate scheduling to one deterministic invocation:
 
@@ -17,13 +23,25 @@ Use `--dry-run` for a read-only routing preview.
 The supervisor owns claims, fresh worktrees, role credentials, heartbeats, bounded retries, cancellation, and state read-back.
 Do not implement a second dispatch loop or spawn nested agents.
 
+Apply token and credit efficiency automatically, without reducing correctness or required verification.
+Use direct deterministic commands for routine inspection and routing; avoid repeated reads and speculative parallel workers.
+Match model and effort to the actual task: cheaper capable models for mechanical work, mid-tier models for well-specified implementation, and stronger reasoning for ambiguous product, architecture, or safety decisions.
+User `runtimePolicy` supplies defaults and per-role selections for each runtime.
+For a task-specific choice or escalation, use one routed stage with `agent-pipeline agent run --role <role> --issue <number> --runtime <runtime> --model <identifier> --effort <level>`.
+Do not assume every research task is cheap or every builder needs maximum effort.
+Keep scope, evidence, and stopping conditions explicit; never share builder reasoning with reviewers or weaken review coverage to save tokens.
+Report actual usage when available, missing usage as unknown, and no numerical savings without comparable measurements.
+
 If the operator has not selected lanes, inspect `agent-pipeline board` and establish the intended project and issues before starting work.
 Never silently turn a request about one project into an all-project run.
 Never drive `needs-operator`, unknown, or defective state out of its gate.
 
-Missing role credentials stop the run.
+Missing repository-bound credentials or a mismatched expected actor stop the run.
 Supply secrets directly to the CLI through the approved secret provider, never through a general model session, command arguments, or printed values.
-Do not switch the global GitHub account or reuse one actor across roles.
+Do not switch the global GitHub account or fall back to another repository's profile.
+Strict mode uses distinct role actors; shared-login requires explicit trusted repository permission and independent worker run attribution.
+Shared-login does not provide credential isolation or native GitHub distinct-author approval.
+For a pilot that must stop before merge, use bounded `agent-pipeline agent run` stages and re-read routing after each one; do not launch a shipper or a full delivery scan.
 
 Relay `data.lanes` once, with parked and failed lanes first.
 One failed lane does not cancel independent lanes.

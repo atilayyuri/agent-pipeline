@@ -28,13 +28,14 @@ describe("managed runtime processes", () => {
 writeFileSync('observed.json', JSON.stringify({
   args: process.argv.slice(2), role: process.env.AGENT_PIPELINE_ROLE,
   pid: process.pid,
+  runId: process.env.AGENT_PIPELINE_WORKER_RUN_ID,
   token: process.env.PIPELINE_REVIEWER_TOKEN,
   sibling: process.env.PIPELINE_BUILDER_TOKEN,
   ambient: process.env.GH_TOKEN,
   autoMemoryDisabled: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY,
   allowAll: process.env.COPILOT_ALLOW_ALL
 }));
-console.log(JSON.stringify({type:'result',usage:{input_tokens:12,output_tokens:4}}));`,
+console.log(JSON.stringify({type:'result',usage:{input_tokens:12,output_tokens:4,cache_read_input_tokens:100,cache_creation_input_tokens:20}}));`,
       );
       let workerPid: number | undefined;
       const result = await runRuntimeWorker(
@@ -48,6 +49,7 @@ console.log(JSON.stringify({type:'result',usage:{input_tokens:12,output_tokens:4
           laneNonce: "test-lane",
           stageDirectory: path.join(root, "stage"),
           timeoutMs: 5_000,
+          modelSelection: { model: "task-model" },
           onSpawn: (pid) => {
             workerPid = pid;
           },
@@ -55,10 +57,17 @@ console.log(JSON.stringify({type:'result',usage:{input_tokens:12,output_tokens:4
         {
           runner: new NodeProcessRunner(),
           bundleRoot,
+          runtimePolicy: {
+            [runtime]: {
+              defaults: { model: "default-model", effort: "medium" },
+              roles: { reviewer: { model: "review-model", effort: "high" } },
+            },
+          },
           workerEnvironment: () => ({
             PATH: process.env.PATH,
             PIPELINE_REVIEWER_TOKEN: "reviewer-test-token",
             COPILOT_ALLOW_ALL: "1",
+            AGENT_PIPELINE_WORKER_RUN_ID: "inherited-run-must-not-be-reused",
           }),
           executable: process.execPath,
           executableArgs: [script],
@@ -69,6 +78,12 @@ console.log(JSON.stringify({type:'result',usage:{input_tokens:12,output_tokens:4
         source: "runtime",
         inputTokens: 12,
         outputTokens: 4,
+        cacheReadInputTokens: 100,
+        cacheCreationInputTokens: 20,
+      });
+      expect(result.modelSelection).toEqual({
+        model: "task-model",
+        effort: "high",
       });
       expect(result.usage?.reportedCostUsd).toBeUndefined();
       const observed = JSON.parse(
@@ -81,9 +96,18 @@ console.log(JSON.stringify({type:'result',usage:{input_tokens:12,output_tokens:4
         autoMemoryDisabled: "1",
       });
       expect(observed).not.toHaveProperty("sibling");
+      expect(observed.runId).toMatch(/^[0-9a-f-]{36}$/);
+      expect(observed.runId).not.toBe("inherited-run-must-not-be-reused");
       expect(observed).not.toHaveProperty("ambient");
       expect(observed).not.toHaveProperty("allowAll");
       const args = observed.args as string[];
+      expect(args[args.indexOf("--model") + 1]).toBe("task-model");
+      expect(args[args.indexOf("--effort") + 1]).toBe("high");
+      const prompt = args[args.indexOf("-p") + 1]!;
+      expect(prompt.startsWith("Apply token and credit efficiency")).toBe(true);
+      expect(
+        prompt.indexOf("You are the reviewer worker for issue"),
+      ).toBeGreaterThan(prompt.indexOf("Missing usage is unknown"));
       expect(args).not.toContain("--resume");
       expect(args).not.toContain("--allow-all");
       expect(args).not.toContain("--yolo");
@@ -123,6 +147,33 @@ console.log(JSON.stringify({type:'result',usage:{input_tokens:12,output_tokens:4
       }
       expect(args.join(" ")).toContain("55");
       expect(args.join(" ")).not.toContain("reviewer-test-token");
+      const second = await runRuntimeWorker(
+        {
+          runtime,
+          role: "reviewer",
+          issue: 42,
+          cwd: root,
+          laneNonce: "second-lane",
+          stageDirectory: path.join(root, "second-stage"),
+          timeoutMs: 5_000,
+        },
+        {
+          runner: new NodeProcessRunner(),
+          bundleRoot,
+          workerEnvironment: () => ({ PATH: process.env.PATH }),
+          executable: process.execPath,
+          executableArgs: [script],
+        },
+      );
+      expect(second.exitCode).toBe(0);
+      const next = JSON.parse(
+        await readFile(path.join(root, "observed.json"), "utf8"),
+      ) as Record<string, unknown>;
+      expect(next.runId).not.toBe(observed.runId);
+      expect(next.pid).not.toBe(observed.pid);
+      const nextArgs = next.args as string[];
+      expect(nextArgs).not.toContain("--model");
+      expect(nextArgs).not.toContain("--effort");
     },
   );
 

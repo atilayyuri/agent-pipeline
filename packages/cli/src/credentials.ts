@@ -22,6 +22,7 @@ export interface RoleCredential {
   readonly role: CredentialRole;
   readonly actor: string;
   readonly tokenEnv: string;
+  readonly mode?: "strict" | "shared-login";
   readonly [credentialBrand]: true;
 }
 
@@ -77,6 +78,7 @@ const ambientTokenNames = [
 ] as const;
 
 const workerRequestEnvironmentNames = [
+  "AGENT_PIPELINE_WORKER_RUN_ID",
   "AGENT_PIPELINE_ISSUE",
   "AGENT_PIPELINE_PR",
   "AGENT_PIPELINE_LANE_NONCE",
@@ -156,6 +158,10 @@ export function resolveRoleCredential(
   role: CredentialRole,
   config: UserConfig | undefined,
   environment: Environment = process.env,
+  selection?: {
+    reference: { actor: string; tokenEnv: string };
+    mode: "shared-login";
+  },
 ): RoleCredential {
   if (config === undefined) {
     throw new OutcomeError(
@@ -170,7 +176,7 @@ export function resolveRoleCredential(
       "Invalid user credential configuration; validate the role actors and environment references",
     );
   }
-  const reference = parsed.data.credentials?.[role];
+  const reference = selection?.reference ?? parsed.data.credentials?.[role];
   if (reference === undefined) {
     throw new OutcomeError(
       "UNAUTHORIZED",
@@ -194,6 +200,7 @@ export function resolveRoleCredential(
   const references = Object.entries(parsed.data.credentials ?? {});
   for (const [otherRole, other] of references) {
     if (
+      selection === undefined &&
       otherRole !== role &&
       other !== undefined &&
       environment[other.tokenEnv] === token
@@ -206,6 +213,16 @@ export function resolveRoleCredential(
   }
   const tokenNames = new Set<string>([
     ...ambientTokenNames,
+    reference.tokenEnv,
+    ...Object.values(parsed.data.authProfiles ?? {}).flatMap((profile) =>
+      profile.mode === "shared-login"
+        ? profile.tokenEnv === undefined
+          ? []
+          : [profile.tokenEnv]
+        : Object.values(profile.credentials).flatMap((value) =>
+            value === undefined ? [] : [value.tokenEnv],
+          ),
+    ),
     ...references.flatMap(([, value]) =>
       value === undefined ? [] : [value.tokenEnv],
     ),
@@ -226,6 +243,7 @@ export function resolveRoleCredential(
     role,
     actor: normalizeHandle(reference.actor),
     tokenEnv: reference.tokenEnv,
+    ...(selection === undefined ? {} : { mode: selection.mode }),
   }) as RoleCredential;
   credentialSecrets.set(credential, {
     token,
@@ -240,6 +258,94 @@ export function resolveRoleCredential(
     ),
   });
   return credential;
+}
+
+export async function resolveRepositoryCredential(
+  role: CredentialRole,
+  config: UserConfig | undefined,
+  repository: string,
+  runner: ProcessRunner,
+  cwd: string,
+  environment: Environment = process.env,
+): Promise<RoleCredential> {
+  const project = config?.projects.find(
+    (project) => project.repository.toLowerCase() === repository.toLowerCase(),
+  );
+  if (project?.authProfile === undefined) {
+    if (config?.authProfiles !== undefined) {
+      throw new OutcomeError(
+        "UNAUTHORIZED",
+        "Bind this repository to an explicit authProfile; no cross-profile fallback is allowed",
+      );
+    }
+    return resolveRoleCredential(role, config, environment);
+  }
+  const profile = config?.authProfiles?.[project.authProfile];
+  if (profile === undefined || config === undefined) {
+    throw new OutcomeError(
+      "CONFIG_INVALID",
+      "Repository auth profile does not exist",
+    );
+  }
+  if (profile.mode === "strict") {
+    return resolveRoleCredential(
+      role,
+      { ...config, credentials: profile.credentials },
+      environment,
+    );
+  }
+  const tokenEnv = profile.tokenEnv ?? "PIPELINE_SELECTED_LOGIN_TOKEN";
+  let token = environment[tokenEnv];
+  if (profile.source === "gh-login") {
+    if (environment.AGENT_PIPELINE_ROLE !== undefined) {
+      if (token === undefined) {
+        throw new OutcomeError(
+          "UNAUTHORIZED",
+          "Managed worker is missing its selected repository credential",
+        );
+      }
+    } else {
+      try {
+        const result = await runner.run({
+          command: "gh",
+          args: [
+            "auth",
+            "token",
+            "--hostname",
+            "github.com",
+            "--user",
+            normalizeHandle(profile.actor),
+          ],
+          cwd,
+          env: {
+            ...selectEnvironment(environment, runtimeEnvironmentNames),
+            GH_PROMPT_DISABLED: "1",
+          },
+          inheritEnv: [],
+          timeoutMs: 10_000,
+          maxOutputBytes: 4096,
+        });
+        if (result.exitCode !== 0 || result.timedOut) {
+          throw new Error("unavailable");
+        }
+        token = result.stdout.trim();
+      } catch {
+        throw new OutcomeError(
+          "UNAUTHORIZED",
+          "Selected GitHub login is unavailable; authenticate the expected account without switching profiles",
+        );
+      }
+    }
+  }
+  return resolveRoleCredential(
+    role,
+    config,
+    { ...environment, [tokenEnv]: token },
+    {
+      mode: "shared-login",
+      reference: { actor: profile.actor, tokenEnv },
+    },
+  );
 }
 
 export function createWorkerEnvironment(

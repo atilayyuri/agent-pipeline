@@ -228,6 +228,22 @@
       },
       "additionalProperties": false
     },
+    "authentication": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "strict",
+            "shared-login"
+          ]
+        }
+      },
+      "required": [
+        "mode"
+      ],
+      "additionalProperties": false
+    },
     "issuePolicy": {
       "default": {
         "allowAgentClose": false,

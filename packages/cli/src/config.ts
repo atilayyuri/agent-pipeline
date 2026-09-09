@@ -69,6 +69,12 @@ export const PipelineConfigSchema = z
       })
       .strict(),
     roles: rolesSchema,
+    authentication: z
+      .object({
+        mode: z.enum(["strict", "shared-login"]),
+      })
+      .strict()
+      .optional(),
     issuePolicy: z
       .object({
         allowAgentClose: z.boolean().default(false),
@@ -195,7 +201,10 @@ export const PipelineConfigSchema = z
       }
     }
     const actorRoles = Object.values(config.roles).flat();
-    if (new Set(actorRoles).size !== actorRoles.length) {
+    if (
+      config.authentication?.mode !== "shared-login" &&
+      new Set(actorRoles).size !== actorRoles.length
+    ) {
       refinement.addIssue({
         code: "custom",
         path: ["roles"],
@@ -203,6 +212,7 @@ export const PipelineConfigSchema = z
       });
     }
     if (
+      config.authentication?.mode !== "shared-login" &&
       config.github.humanApprovers.some((actor) => actorRoles.includes(actor))
     ) {
       refinement.addIssue({

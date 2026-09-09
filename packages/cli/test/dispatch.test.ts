@@ -9,7 +9,10 @@ import { dispatchCommand } from "../src/dispatch.js";
 import { OutcomeError } from "../src/outcome.js";
 import type { ProcessRequest } from "../src/process.js";
 import { NodeProcessRunner } from "../src/process.js";
-import type { CredentialRole } from "../src/user-config.js";
+import {
+  parseUserConfigText,
+  type CredentialRole,
+} from "../src/user-config.js";
 import {
   cleanup,
   result,
@@ -189,6 +192,48 @@ async function fixture(bindings: CredentialRole[] = roles) {
 }
 
 describe("credential-aware command dispatch", () => {
+  it("refuses a shared profile when trusted policy is strict even if local policy opts in", async () => {
+    const f = await fixture();
+    await writeFile(
+      f.configFile,
+      JSON.stringify({
+        schemaVersion: 1,
+        orchestrator: "human",
+        projects: [{ repository: "owner/repo", authProfile: "shared" }],
+        authProfiles: {
+          shared: {
+            mode: "shared-login",
+            source: "token-env",
+            actor: "builder",
+            tokenEnv: "ROLE_BUILDER_TOKEN",
+          },
+        },
+      }),
+    );
+    await writeFile(
+      path.join(f.repo, ".agent-pipeline.yml"),
+      configToYaml(testConfig({ authentication: { mode: "shared-login" } })),
+    );
+    const runner = new RoutingRunner((request) =>
+      request.command === "git" ? f.basicGit(request) : f.github(request),
+    );
+    await expect(
+      f.invoke(["review", "scope", "--pr", "7"], runner),
+    ).rejects.toMatchObject({
+      outcome: {
+        code: "UNAUTHORIZED",
+        message:
+          "Trusted repository policy does not permit shared-login authentication",
+      },
+    });
+    expect(
+      runner.requests.some(
+        (request) =>
+          request.command === "claude" || request.args?.includes("POST"),
+      ),
+    ).toBe(false);
+  });
+
   it.each([
     ["operate", "run", "--issue", "9"],
     ["agent", "run", "--role", "reviewer", "--pr", "7"],
@@ -234,6 +279,18 @@ describe("credential-aware command dispatch", () => {
     ["operate", "recover", "--issue", "9", "--issue", "10"],
     ["agent", "run", "--role", "builder", "--issue", "9", "--pr", "7"],
     ["agent", "run", "--role", "operator", "--issue", "9"],
+    ["agent", "run", "--role", "builder", "--issue", "9", "--effort", "cheap"],
+    ["agent", "run", "--role", "builder", "--issue", "9", "--model"],
+    [
+      "agent",
+      "run",
+      "--role",
+      "builder",
+      "--issue",
+      "9",
+      "--model",
+      "two\nlines",
+    ],
     [
       "agent",
       "run",
@@ -670,6 +727,22 @@ describe("registered supervisor and installation commands", () => {
     "isolates worker credentials, redacts errors and forwards spawn/cancellation (abort=%s)",
     async (cancel) => {
       const f = await fixture(["triager", "builder", "reviewer"]);
+      const user = parseUserConfigText(
+        await readFile(f.configFile, "utf8"),
+        f.configFile,
+      );
+      await writeFile(
+        f.configFile,
+        JSON.stringify({
+          ...user,
+          runtimePolicy: {
+            claude: {
+              defaults: { model: "default-model", effort: "medium" },
+              roles: { triager: { effort: "high" } },
+            },
+          },
+        }),
+      );
       const controller = new AbortController();
       let worker: ProcessRequest | undefined;
       const runner = new RoutingRunner(async (request) => {
@@ -691,7 +764,16 @@ describe("registered supervisor and installation commands", () => {
         );
       });
       const outcome = await f.invoke(
-        ["agent", "run", "--role", "triager", "--issue", "9"],
+        [
+          "agent",
+          "run",
+          "--role",
+          "triager",
+          "--issue",
+          "9",
+          "--model",
+          "task-model",
+        ],
         runner,
         controller.signal,
       );
@@ -702,6 +784,9 @@ describe("registered supervisor and installation commands", () => {
       expect(worker?.env?.ROLE_TRIAGER_TOKEN).toBe(
         f.environment.ROLE_TRIAGER_TOKEN,
       );
+      const args = worker?.args ?? [];
+      expect(args[args.indexOf("--model") + 1]).toBe("task-model");
+      expect(args[args.indexOf("--effort") + 1]).toBe("high");
       expect(worker?.env?.ROLE_BUILDER_TOKEN).toBeUndefined();
       expect(worker?.env?.ROLE_REVIEWER_TOKEN).toBeUndefined();
       expect(worker?.env?.GH_TOKEN).toBeUndefined();

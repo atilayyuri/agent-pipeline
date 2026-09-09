@@ -9,6 +9,7 @@ export interface ProcessRequest {
   inheritEnv?: readonly string[];
   /** Explicit opt-in for deterministic GitHub API or Git transport authentication. */
   githubAuth?: boolean;
+  githubRepository?: string;
   input?: string;
   timeoutMs?: number;
   maxOutputBytes?: number;

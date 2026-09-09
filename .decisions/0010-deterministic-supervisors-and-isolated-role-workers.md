@@ -21,6 +21,9 @@ The operator selected the latter and authorized recording that ruling on their b
 
 ## Decision
 
+ADR [0011](0011-conversational-orchestrator-and-repository-auth-profiles.md) amends the credential requirement below for explicitly opted-in shared-login repositories and restores the conversational orchestrator above this supervisor.
+Strict role credentials remain the default.
+
 The CLI schedules independent lanes with an explicit concurrency bound, using GitHub claims as the ownership authority.
 It renews active claims, re-reads shared state between stages, isolates lane failures, and ends each invocation with terminal or parked outcomes rather than waiting indefinitely.
 Local execution records assist resumption but never prove ownership, review, approval, or deployment.

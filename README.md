@@ -20,7 +20,7 @@ The project is inspired by the MIT-licensed [kamp.us fabrika](https://github.com
 - A deterministic TypeScript CLI with typed JSON outcomes and fail-closed errors.
 - Claude Code and Copilot integrations with user-facing launchers and separate role-restricted workers.
 - A deterministic supervisor for bounded parallel lanes, fresh worker contexts, claim heartbeats, and explicit terminal or parked outcomes.
-- Explicit per-role GitHub credential references without changing global GitHub authentication.
+- Repository-bound authentication profiles with expected actors, opt-in shared-login, and legacy strict role credentials without switching global GitHub authentication.
 - **A cross-project board** that sorts every open lane into one phase and holds unreachable repositories strictly apart from empty ones.
 - Intake, triage, epic planning, build, independent review, CI healing, merge, deployment, and release gates.
 - SHA-bound verification evidence and review verdicts. A new commit invalidates both.
@@ -137,7 +137,10 @@ Two more pieces sit between "file an issue" and "walk away".
 
 **The CLI supervisor** owns dispatch instead of a model-driven nested-agent loop.
 It re-reads `operate next-state`, starts fresh role-scoped workers, maintains lane claims, and bounds concurrency and execution.
-Workers do not spawn other agents or inherit each other's transcripts or credentials.
+The human operator converses with an orchestrator, which launches the deterministic supervisor.
+Workers do not spawn other agents or inherit each other's transcripts.
+Own memory means isolated context, not persistent memory.
+Shared-login profiles require trusted repository opt-in and separate role/run attribution; strict profiles retain separate credentials.
 **Each lane ends terminal or parked**, and a parked or failed lane does not cancel independent lanes.
 The approved architecture and its limitations are recorded in [ADR 0010](.decisions/0010-deterministic-supervisors-and-isolated-role-workers.md).
 
@@ -248,7 +251,7 @@ The installer:
 Override the pinned release or checkout location only when testing a reviewed upgrade:
 
 ```bash
-AGENT_PIPELINE_REF=v0.2.0 \
+AGENT_PIPELINE_REF=v0.3.0 \
 AGENT_PIPELINE_HOME="$HOME/.local/share/agent-pipeline" \
 ~/.dotfiles/install-agent-pipeline.sh
 ```
@@ -261,7 +264,7 @@ Authenticate GitHub and clone the private repository:
 gh auth status
 gh repo clone atilayyuri/agent-pipeline ~/.local/share/agent-pipeline
 cd ~/.local/share/agent-pipeline
-git checkout --detach v0.2.0
+git checkout --detach v0.3.0
 ```
 
 Install and build the pinned source:
@@ -293,8 +296,8 @@ claude plugin list --json \
   | jq '.[] | select(.id == "agent-pipeline@ai-native-pipeline")'
 ```
 
-The expected CLI version for this release is `0.2.0`.
-The plugin record must report version `0.2.0` and `enabled: true`.
+The expected CLI version for this release is `0.3.0`.
+The plugin record must report version `0.3.0` and `enabled: true`.
 The CLI package includes its own documents, decision corpus, plugin, and integration resources, including when installed from a release tarball.
 For role credential setup, bounded execution, and opt-in Copilot/Claude hooks, see [managed runtime operations](docs/operations/managed-runtime.md).
 Installing without those credentials leaves managed execution blocked.
@@ -515,7 +518,10 @@ agent-pipeline handoff read --issue 123
 ### User-level configuration
 
 Unscoped manual commands can run per repository without this file.
-Managed workers require explicit role credential configuration.
+Managed workers require explicit repository authentication configuration.
+An existing expected GitHub CLI login can serve a shared-login profile only when trusted repository policy explicitly permits it.
+Strict role profiles remain the safe default.
+See [repository-bound profiles](docs/operations/managed-runtime.md#repository-bound-profiles) for setup and security limitations.
 The project registry supplies the cross-project board.
 
 `~/.config/agent-pipeline/config.yml` (override the directory with `AGENT_PIPELINE_CONFIG_HOME`, or use `XDG_CONFIG_HOME`):

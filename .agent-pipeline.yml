@@ -1,0 +1,76 @@
+schemaVersion: 1
+pipelineVersion: 0.3.0
+project:
+  name: agent-pipeline
+  defaultBranch: main
+  repository: atilayyuri/agent-pipeline
+authentication:
+  mode: shared-login
+commands:
+  validate:
+    run: [pnpm, validate]
+    timeoutSeconds: 900
+    required: true
+    when: always
+reviews:
+  namespaces:
+    - name: general
+      paths: ["**"]
+      required: true
+github:
+  requiredChecks:
+    - Required CI / Aggregate required checks
+    - Validate / Validate plugin and contracts
+  humanApprovers: [atilayyuri]
+roles:
+  triagers: [atilayyuri]
+  planners: [atilayyuri]
+  planCheckers: [atilayyuri]
+  builders: [atilayyuri]
+  reviewers: [atilayyuri]
+  ciHealers: [atilayyuri]
+  shippers: [atilayyuri]
+  deployers: []
+  releasers: []
+controlPlanePaths:
+  - .agent-pipeline.yml
+  - .github/**
+  - .decisions/**
+  - .claude-plugin/**
+  - AGENTS.md
+  - OPERATOR.md
+  - CLAUDE.md
+  - plugin/**
+  - integrations/**
+  - packages/cli/src/**
+  - packages/cli/scripts/**
+  - packages/cli/config.schema.json
+  - package.json
+  - packages/cli/package.json
+  - pnpm-lock.yaml
+  - pnpm-workspace.yaml
+highRiskPaths: []
+pullRequestPolicy:
+  requireIndependentReview: true
+  requireResolvedConversations: true
+trivialTier:
+  enabled: true
+  namespace: general
+  maxFiles: 3
+  maxLines: 40
+  neverTrivial: ["**/*.ts", "**/*.mjs"]
+merge:
+  strategy: squash
+  requireQueue: false
+ciHealing:
+  flakyChecks: []
+  optionalGatingChecks: []
+  maxReruns: 0
+deployment:
+  evidenceChecks: []
+  healthChecks: []
+  environment: production
+  trustedActors: []
+release:
+  requireHumanAuthorization: true
+  authorizationLabel: release:authorized

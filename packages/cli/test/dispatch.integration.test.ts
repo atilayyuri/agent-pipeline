@@ -85,6 +85,38 @@ async function fixture() {
 }
 
 describe("compiled dispatch process boundary", () => {
+  it("uses a strict repository profile's operator for roleless inspection", async () => {
+    const f = await fixture();
+    f.environment.PROFILE_OPERATOR_TOKEN = "compiled-profile-operator-secret";
+    await writeFile(
+      path.join(f.config, "config.yml"),
+      JSON.stringify({
+        schemaVersion: 1,
+        orchestrator: "human",
+        projects: [{ repository: "owner/repo", authProfile: "work" }],
+        authProfiles: {
+          work: {
+            mode: "strict",
+            credentials: {
+              operator: { actor: "human", tokenEnv: "PROFILE_OPERATOR_TOKEN" },
+            },
+          },
+        },
+      }),
+    );
+    expect(f.invoke("status", "9")).toMatchObject({
+      outcome: { code: "GITHUB_FAILURE" },
+    });
+    expect(
+      (await f.calls()).some(
+        (call) =>
+          call.command === "gh" &&
+          JSON.stringify(call.args) === '["api","user"]' &&
+          call.ambient === false,
+      ),
+    ).toBe(true);
+  });
+
   it.each([
     ["operate", "run", "--issue", "9"],
     ["agent", "run", "--role", "reviewer", "--pr", "7"],

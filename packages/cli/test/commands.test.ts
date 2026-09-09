@@ -117,6 +117,14 @@ function evidence(config: PipelineConfig) {
     issue: 9,
     actor: "builder",
     role: "builder" as const,
+    ...(config.authentication?.mode === "shared-login"
+      ? {
+          worker: {
+            role: "builder" as const,
+            runId: "33333333-3333-4333-8333-333333333333",
+          },
+        }
+      : {}),
     policySha: baseSha,
     configDigest: configDigest(config),
     commands: [
@@ -168,6 +176,9 @@ function shipRunner(
   const build = BuildRecordSchema.parse({
     version: 1,
     kind: "build-record",
+    ...(verification.worker === undefined
+      ? {}
+      : { worker: verification.worker }),
     issue: 9,
     sha: headSha,
     claimant: "builder",
@@ -183,7 +194,16 @@ function shipRunner(
     version: 2,
     kind: "review-verdict",
     sha: headSha,
-    actor: "reviewer",
+    actor:
+      config.authentication?.mode === "shared-login" ? "builder" : "reviewer",
+    ...(config.authentication?.mode === "shared-login"
+      ? {
+          worker: {
+            role: "reviewer",
+            runId: "44444444-4444-4444-8444-444444444444",
+          },
+        }
+      : {}),
     role: "reviewer",
     policySha: baseSha,
     configDigest: configDigest(config),
@@ -210,7 +230,7 @@ function shipRunner(
         id: 3,
         body: encodeArtifact("review-verdict", verdict),
         created_at: "2026-08-19T10:01:00.000Z",
-        user: { login: "reviewer" },
+        user: { login: verdict.actor },
       },
     ],
   ];
@@ -386,6 +406,15 @@ function shipRunner(
     }
     const commentMatch = /issues\/comments\/(\d+)/.exec(joined);
     if (commentMatch !== null) {
+      if (args.includes("PATCH")) {
+        const comment = mutableComments.find(
+          (comment) => comment.id === Number(commentMatch[1]),
+        );
+        if (comment !== undefined)
+          comment.body = (
+            JSON.parse(request.input ?? "{}") as { body: string }
+          ).body;
+      }
       return result(
         JSON.stringify(
           mutableComments.find(
@@ -423,6 +452,145 @@ function shipRunner(
 }
 
 describe("trusted evidence policy", () => {
+  it("does not let shared-login worker identity satisfy an independent human gate", async () => {
+    const cwd = await workspace("shared-login-human-gate");
+    directories.push(cwd);
+    const config = policyConfig({
+      authentication: { mode: "shared-login" },
+      controlPlanePaths: ["src/**"],
+    });
+    config.roles.reviewers = ["builder"];
+    config.github.humanApprovers = ["builder"];
+    const fixture = shipRunner(config);
+    const runner = new RoutingRunner(async (request) => {
+      if (
+        (request.args ?? []).some((arg) => arg.includes("/pulls/7/reviews"))
+      ) {
+        return result(
+          JSON.stringify([
+            [
+              {
+                id: 1,
+                user: { login: "builder" },
+                state: "APPROVED",
+                commit_id: headSha,
+                submitted_at: "2026-08-19T10:03:00.000Z",
+              },
+            ],
+          ]),
+        );
+      }
+      return await fixture.runner.run(request);
+    });
+    await expect(
+      executeCommand(["ship", "check", "--pr", "7"], { cwd, runner }),
+    ).rejects.toMatchObject({
+      outcome: {
+        code: "BLOCKED",
+        data: { eligibleHumanApprovers: [] },
+      },
+    });
+  });
+
+  it("accepts separate shared-login worker evidence and rejects missing or reused review run attribution", async () => {
+    const cwd = await workspace("shared-login-evidence");
+    directories.push(cwd);
+    const config = policyConfig({ authentication: { mode: "shared-login" } });
+    config.roles.reviewers = ["builder"];
+    const { runner, comments } = shipRunner(config, "builder");
+    const review = [
+      "review",
+      "post",
+      "--pr",
+      "7",
+      "--sha",
+      headSha,
+      "--namespace",
+      "source",
+      "--verdict",
+      "approve",
+      "--summary",
+      "Independent context review",
+      "--dry-run",
+    ];
+    await expect(executeCommand(review, { cwd, runner })).rejects.toMatchObject(
+      { outcome: { code: "UNAUTHORIZED" } },
+    );
+    await expect(
+      executeCommand(review, {
+        cwd,
+        runner,
+        environment: {
+          AGENT_PIPELINE_ROLE: "reviewer",
+          AGENT_PIPELINE_WORKER_RUN_ID: "33333333-3333-4333-8333-333333333333",
+        },
+      }),
+    ).rejects.toMatchObject({ outcome: { code: "UNAUTHORIZED" } });
+    const outcome = await executeCommand(review, {
+      cwd,
+      runner,
+      environment: {
+        AGENT_PIPELINE_ROLE: "reviewer",
+        AGENT_PIPELINE_WORKER_RUN_ID: "55555555-5555-4555-8555-555555555555",
+      },
+    });
+    expect(outcome.ok).toBe(true);
+    expect(
+      (await executeCommand(["ship", "check", "--pr", "7"], { cwd, runner }))
+        .ok,
+    ).toBe(true);
+    const forged = ReviewVerdictSchema.parse(
+      JSON.parse(comments[2]!.body.split("\n")[1]!),
+    );
+    forged.worker!.runId = "33333333-3333-4333-8333-333333333333";
+    comments[2]!.body = encodeArtifact("review-verdict", forged);
+    await expect(
+      executeCommand(["ship", "check", "--pr", "7"], { cwd, runner }),
+    ).rejects.toMatchObject({ outcome: { code: "BLOCKED" } });
+  });
+
+  it("upserts shared-login verdicts by role, run, and namespace without replacing another run", async () => {
+    const cwd = await workspace("shared-login-upsert");
+    directories.push(cwd);
+    const config = policyConfig({ authentication: { mode: "shared-login" } });
+    config.roles.reviewers = ["builder"];
+    const { runner, comments } = shipRunner(config, "builder");
+    const environment = {
+      AGENT_PIPELINE_ROLE: "reviewer",
+      AGENT_PIPELINE_WORKER_RUN_ID: "55555555-5555-4555-8555-555555555555",
+    };
+    const args = [
+      "review",
+      "post",
+      "--pr",
+      "7",
+      "--sha",
+      headSha,
+      "--namespace",
+      "source",
+      "--verdict",
+      "approve",
+      "--summary",
+    ];
+    await executeCommand([...args, "First verdict"], {
+      cwd,
+      runner,
+      environment,
+    });
+    await executeCommand([...args, "Updated verdict"], {
+      cwd,
+      runner,
+      environment,
+    });
+    expect(
+      comments.filter((comment) =>
+        comment.body.includes(environment.AGENT_PIPELINE_WORKER_RUN_ID),
+      ),
+    ).toHaveLength(1);
+    expect(comments.at(-1)!.body).toContain("Updated verdict");
+    expect(comments[2]!.body).toContain("44444444-4444-4444-8444-444444444444");
+  });
+
   it.each([
     { label: "status:ready-for-human" },
     { label: "status:parked" },

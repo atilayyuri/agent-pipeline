@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { inspect, isDeepStrictEqual } from "node:util";
 import { describe, expect, it } from "vitest";
@@ -6,6 +6,7 @@ import {
   createWorkerEnvironment,
   redactCredentialText,
   resolveRoleCredential,
+  resolveRepositoryCredential,
   validateRoleCredential,
   withRoleCredentials,
 } from "../src/credentials.js";
@@ -35,6 +36,229 @@ const config = UserConfigSchema.parse({
 });
 
 describe("role credential isolation", () => {
+  it("selects repository accounts across real subprocess boundaries without switching the active login", async () => {
+    const directory = await workspace("repository-auth-process");
+    try {
+      const executable = path.join(directory, "gh");
+      await writeFile(
+        executable,
+        `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args.join(' ') === 'auth token --hostname github.com --user personal') {
+  if (process.env.GH_TOKEN || process.env.GITHUB_TOKEN) process.exit(9);
+  console.log('dummy-personal-profile-token');
+} else if (args.join(' ') === 'api user') {
+  const login = process.env.GH_TOKEN === 'dummy-personal-profile-token' ? 'personal'
+    : process.env.GH_TOKEN === 'dummy-org-profile-token' ? 'organization' : 'unexpected';
+  console.log(JSON.stringify({login}));
+} else { process.exit(8); }
+`,
+      );
+      await chmod(executable, 0o755);
+      const runner = new NodeProcessRunner();
+      const config = UserConfigSchema.parse({
+        schemaVersion: 1,
+        orchestrator: "personal",
+        projects: [
+          { repository: "personal/repo", authProfile: "personal" },
+          { repository: "organization/repo", authProfile: "organization" },
+        ],
+        authProfiles: {
+          personal: {
+            mode: "shared-login",
+            source: "gh-login",
+            actor: "personal",
+          },
+          organization: {
+            mode: "shared-login",
+            source: "token-env",
+            actor: "organization",
+            tokenEnv: "ORG_TOKEN",
+          },
+        },
+      });
+      const env = {
+        ...environment,
+        PATH: directory,
+        HOME: directory,
+        ORG_TOKEN: "dummy-org-profile-token",
+      };
+      const [personal, organization] = await Promise.all([
+        resolveRepositoryCredential(
+          "builder",
+          config,
+          "personal/repo",
+          runner,
+          directory,
+          env,
+        ),
+        resolveRepositoryCredential(
+          "reviewer",
+          config,
+          "organization/repo",
+          runner,
+          directory,
+          env,
+        ),
+      ]);
+      await Promise.all([
+        validateRoleCredential(runner, personal, directory),
+        validateRoleCredential(runner, organization, directory),
+      ]);
+      expect(createWorkerEnvironment(personal)).not.toHaveProperty("ORG_TOKEN");
+      expect(createWorkerEnvironment(organization)).not.toHaveProperty(
+        "PIPELINE_SELECTED_LOGIN_TOKEN",
+      );
+      await expect(
+        resolveRepositoryCredential(
+          "builder",
+          config,
+          "unknown/repo",
+          runner,
+          directory,
+          env,
+        ),
+      ).rejects.toMatchObject({ outcome: { code: "UNAUTHORIZED" } });
+    } finally {
+      await cleanup(directory);
+    }
+  });
+
+  it("selects only a repository-bound expected login without ambient tokens or account switching", async () => {
+    const scoped = UserConfigSchema.parse({
+      schemaVersion: 1,
+      orchestrator: "human",
+      projects: [
+        { repository: "person/project", authProfile: "personal" },
+        { repository: "organization/project", authProfile: "organization" },
+      ],
+      authProfiles: {
+        personal: {
+          mode: "shared-login",
+          actor: "personal-actor",
+          source: "gh-login",
+        },
+        organization: {
+          mode: "shared-login",
+          actor: "organization-actor",
+          source: "token-env",
+          tokenEnv: "ORG_TOKEN",
+        },
+      },
+    });
+    const runner = new FakeProcessRunner([
+      result("dummy-personal-secret\n"),
+      result(JSON.stringify({ login: "personal-actor" })),
+    ]);
+    const credential = await resolveRepositoryCredential(
+      "builder",
+      scoped,
+      "person/project",
+      runner,
+      "/fixture",
+      {
+        ...environment,
+        ORG_TOKEN: "dummy-organization-secret",
+      },
+    );
+    expect(runner.requests[0]?.args).toEqual([
+      "auth",
+      "token",
+      "--hostname",
+      "github.com",
+      "--user",
+      "personal-actor",
+    ]);
+    expect(runner.requests[0]?.env).not.toHaveProperty("GH_TOKEN");
+    await validateRoleCredential(runner, credential, "/fixture");
+    expect(createWorkerEnvironment(credential)).toMatchObject({
+      PIPELINE_SELECTED_LOGIN_TOKEN: "dummy-personal-secret",
+    });
+    expect(createWorkerEnvironment(credential)).not.toHaveProperty("ORG_TOKEN");
+    expect(inspect(credential)).not.toContain("dummy-personal-secret");
+    const org = await resolveRepositoryCredential(
+      "reviewer",
+      scoped,
+      "organization/project",
+      runner,
+      "/fixture",
+      {
+        ...environment,
+        ORG_TOKEN: "dummy-organization-secret",
+      },
+    );
+    expect(org.actor).toBe("organization-actor");
+    expect(runner.requests).toHaveLength(2);
+    await expect(
+      resolveRepositoryCredential(
+        "builder",
+        scoped,
+        "other/project",
+        runner,
+        "/fixture",
+        environment,
+      ),
+    ).rejects.toMatchObject({ outcome: { code: "UNAUTHORIZED" } });
+    await expect(
+      resolveRepositoryCredential(
+        "builder",
+        scoped,
+        "organization/project",
+        runner,
+        "/fixture",
+        environment,
+      ),
+    ).rejects.toMatchObject({ outcome: { code: "UNAUTHORIZED" } });
+    expect(runner.requests).toHaveLength(2);
+  });
+
+  it("fails closed on a selected login mismatch and redacts captured tokens", async () => {
+    const scoped = UserConfigSchema.parse({
+      schemaVersion: 1,
+      orchestrator: "human",
+      projects: [{ repository: "person/project", authProfile: "personal" }],
+      authProfiles: {
+        personal: {
+          mode: "shared-login",
+          actor: "expected",
+          source: "gh-login",
+        },
+      },
+    });
+    const runner = new FakeProcessRunner([
+      result("dummy-captured-secret\n"),
+      result(JSON.stringify({ login: "wrong-account" })),
+    ]);
+    const credential = await resolveRepositoryCredential(
+      "builder",
+      scoped,
+      "person/project",
+      runner,
+      "/fixture",
+      environment,
+    );
+    await expect(
+      validateRoleCredential(runner, credential, "/fixture"),
+    ).rejects.toMatchObject({ outcome: { code: "UNAUTHORIZED" } });
+    expect(redactCredentialText("dummy-captured-secret", credential)).toBe(
+      "[REDACTED]",
+    );
+    const unavailable = new FakeProcessRunner([
+      { ...result("dummy-captured-secret"), exitCode: 1 },
+    ]);
+    await expect(
+      resolveRepositoryCredential(
+        "builder",
+        scoped,
+        "person/project",
+        unavailable,
+        "/fixture",
+        environment,
+      ),
+    ).rejects.toMatchObject({ outcome: { code: "UNAUTHORIZED" } });
+    expect(unavailable.requests).toHaveLength(1);
+  });
+
   it.each(
     ["insteadOf", "pushInsteadOf"].flatMap((rewrite) =>
       ["global", "local", "command"].map((scope) => ({ rewrite, scope })),

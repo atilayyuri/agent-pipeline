@@ -12,13 +12,15 @@ import { executeCommand } from "./commands.js";
 import {
   createWorkerEnvironment,
   redactCredentialError,
-  resolveRoleCredential,
+  resolveRepositoryCredential,
   validateRoleCredential,
   withRoleCredentials,
   type CredentialRole,
   type RoleCredential,
 } from "./credentials.js";
 import { GitAdapter } from "./git.js";
+import { GitHubAdapter } from "./github.js";
+import { resolveDefaultPolicy } from "./policy.js";
 import { installIntegration } from "./integrations.js";
 import { enforceManagedPolicy } from "./managed-policy.js";
 import { OutcomeError, success, type Outcome } from "./outcome.js";
@@ -34,6 +36,7 @@ import {
   type SchedulerDependencies,
 } from "./scheduler.js";
 import { loadUserConfig, pipelineRoles } from "./user-config.js";
+import { selectWorkerModel } from "./runtime-policy.js";
 
 type Environment = Readonly<Record<string, string | undefined>>;
 
@@ -279,41 +282,87 @@ export async function dispatchCommand(
   const install = group === "integration" && action === "install";
   const base = bindRunner(options.runner, environment, options.signal);
   let config: ReturnType<typeof loadUserConfig> | undefined;
-  const credentials = new Map<CredentialRole, RoleCredential>();
-  const validated = new Set<CredentialRole>();
+  const credentials = new Map<string, RoleCredential>();
+  const credentialRepositories = new WeakMap<RoleCredential, string>();
+  const validated = new Set<RoleCredential>();
   const loaded = () => (config ??= loadUserConfig(environment));
 
   const credential = async (
     role: CredentialRole | undefined,
     required: boolean,
+    targetRepository?: string,
   ): Promise<RoleCredential | undefined> => {
     const user = (await loaded())?.config;
+    const repo =
+      user?.authProfiles === undefined
+        ? ""
+        : (targetRepository ?? (await repository(base)));
+    const project = user?.projects.find(
+      (project) => project.repository.toLowerCase() === repo.toLowerCase(),
+    );
+    const profile =
+      project?.authProfile === undefined
+        ? undefined
+        : user?.authProfiles?.[project.authProfile];
     const selected =
       role ??
-      (user?.credentials?.orchestrator !== undefined
-        ? "orchestrator"
-        : user?.credentials?.operator !== undefined
-          ? "operator"
-          : undefined);
+      (user?.authProfiles !== undefined
+        ? profile?.mode === "strict" &&
+          profile.credentials.orchestrator !== undefined
+          ? "orchestrator"
+          : "operator"
+        : user?.credentials?.orchestrator !== undefined
+          ? "orchestrator"
+          : user?.credentials?.operator !== undefined
+            ? "operator"
+            : undefined);
     if (selected === undefined) return undefined;
-    if (!required && user?.credentials?.[selected] === undefined)
+    if (
+      !required &&
+      user?.credentials?.[selected] === undefined &&
+      user?.authProfiles === undefined
+    )
       return undefined;
-    const existing = credentials.get(selected);
+    const key = `${repo.toLowerCase()}:${selected}`;
+    const existing = credentials.get(key);
     if (existing !== undefined) return existing;
-    const resolved = resolveRoleCredential(selected, user, environment);
-    credentials.set(selected, resolved);
+    const resolved = await resolveRepositoryCredential(
+      selected,
+      user,
+      repo,
+      base,
+      options.cwd,
+      environment,
+    );
+    credentials.set(key, resolved);
+    credentialRepositories.set(resolved, repo);
     return resolved;
   };
 
   const validate = async (value: RoleCredential, signal?: AbortSignal) => {
-    if (validated.has(value.role)) return;
+    if (validated.has(value)) return;
     // A cancelled lane must not poison another lane's in-flight identity check.
     await validateRoleCredential(
       bindRunner(base, environment, signal),
       value,
       options.cwd,
     );
-    validated.add(value.role);
+    if (value.mode === "shared-login") {
+      const repo = credentialRepositories.get(value)!;
+      const adapter = new GitHubAdapter(
+        withRoleCredentials(base, value),
+        repo,
+        options.cwd,
+      );
+      const policy = await resolveDefaultPolicy(adapter);
+      if (policy.config.authentication?.mode !== "shared-login") {
+        throw new OutcomeError(
+          "UNAUTHORIZED",
+          "Trusted repository policy does not permit shared-login authentication",
+        );
+      }
+    }
+    validated.add(value);
   };
 
   const roleRunner = (
@@ -326,7 +375,11 @@ export async function dispatchCommand(
       const signal = signalFor(outerSignal, request.signal);
       if (signal?.aborted)
         throw new OutcomeError("COMMAND_FAILED", "Command was cancelled");
-      const resolved = await credential(role, required);
+      const resolved = await credential(
+        role,
+        required,
+        request.githubRepository,
+      );
       if (resolved === undefined)
         return await base.run({
           ...request,
@@ -377,9 +430,11 @@ export async function dispatchCommand(
     if (!localOnly) await credential(readRole ?? "builder", true);
     const runner = localOnly ? base : roleRunner(readRole ?? "builder", true);
     const repo = await repository(runner);
+    const runtimePolicy = (await loaded())?.config.runtimePolicy;
     return {
       cwd: options.cwd,
       repo,
+      ...(runtimePolicy === undefined ? {} : { runtimePolicy }),
       cliPath:
         options.cliPath ?? fileURLToPath(new URL("./bin.js", import.meta.url)),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
@@ -489,6 +544,8 @@ export async function dispatchCommand(
           "dry-run",
           "timeout-ms",
           "max-ai-credits",
+          "model",
+          "effort",
         ]);
         const role = requiredOption(parsed, "role");
         if (!(workerRoles as readonly string[]).includes(role))
@@ -516,6 +573,19 @@ export async function dispatchCommand(
           );
         }
         const runtime = runtimeOption(parsed);
+        const modelSelection = selectWorkerModel(
+          runtime,
+          role as WorkerRole,
+          undefined,
+          {
+            ...(parsed.options.has("model")
+              ? { model: requiredOption(parsed, "model") }
+              : {}),
+            ...(parsed.options.has("effort")
+              ? { effort: requiredOption(parsed, "effort") }
+              : {}),
+          },
+        );
         const dryRun = booleanOption(parsed, "dry-run");
         const timeoutMs = boundedInteger(parsed, "timeout-ms", 86_400_000);
         const maxAiCredits = creditLimit(parsed, runtime);
@@ -528,6 +598,7 @@ export async function dispatchCommand(
           {
             role: role as WorkerRole,
             runtime,
+            modelSelection,
             dryRun,
             ...(issue === undefined ? {} : { issue }),
             ...(pr === undefined ? {} : { pr }),

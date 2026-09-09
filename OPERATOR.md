@@ -46,10 +46,10 @@ That's it. You don't review code — an agent does that, and it has to be an age
 ## Who is actually doing the work
 
 When you start a session, that session is **yours**.
-When you hand work over, the deterministic CLI supervisor starts separate worker processes:
+You converse with the orchestrator, which launches the deterministic CLI supervisor to start separate worker processes:
 
 ```
-Your session                    you talk to this one
+Orchestrator                    you, the human operator, talk to this one
   -> CLI supervisor             bounded scheduling and claim renewal
        -> builder               fresh context, worktree, builder credential
        -> reviewer              fresh context, immutable diff, reviewer credential
@@ -57,7 +57,9 @@ Your session                    you talk to this one
 ```
 
 No extra terminal windows are required.
-These are fresh Claude or Copilot processes, not nested helpers sharing your GitHub authentication.
+These are fresh Claude or Copilot processes, not nested helpers sharing a transcript.
+Own memory means isolated context, not persistent memory.
+GitHub authentication follows the repository's explicitly selected profile and trusted policy.
 
 **Why the separation matters.** The reviewer cannot see the builder's reasoning, so it judges the code rather than the argument for the code. And the builder works in its own copy of the files, so it cannot disturb what you have open.
 
@@ -66,9 +68,15 @@ These are fresh Claude or Copilot processes, not nested helpers sharing your Git
 
 ### Credentials are a setup requirement
 
-Each autonomous role needs an explicitly configured GitHub actor and a secret environment-variable reference.
+Each repository binds to an authentication profile with an expected GitHub actor.
+Shared-login profiles can use that account's existing GitHub CLI login or an explicit token environment reference.
+They require trusted repository opt-in; strict profiles retain distinct credentials for every autonomous role.
 The CLI checks the authenticated identity and refuses missing credentials or an actor mismatch.
-It never switches your global `gh` account, reuses one identity across independent roles, or replaces Copilot's model-service authentication with a role token.
+It never switches your global `gh` account, silently falls back across repositories, or replaces Copilot's model-service authentication with a role token.
+Shared-login uses separate worker role/run evidence, not credential separation, and cannot satisfy GitHub's native distinct-author review requirement.
+If you are both the only configured human approver and the builder account, control-plane and high-risk PRs remain blocked.
+Those PRs need a real independent human approver; separate model contexts do not satisfy that gate.
+See [managed runtime setup](docs/operations/managed-runtime.md) for both modes and legacy compatibility.
 
 Supply those secrets directly to the supervisor through your approved secret provider.
 Do not put all role tokens into a general model session or paste token values into prompts, configuration files, or command arguments.

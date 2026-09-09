@@ -136,9 +136,44 @@ function requiredSha(value: string, name = "sha"): string {
       `${name} must be a full lowercase commit SHA`,
     );
   }
+
   return value;
 }
 
+function workerIdentity(
+  commandContext: CommandContext,
+  policy: TrustedPolicy,
+  role: "builder" | "reviewer" | "planner" | "plan-checker",
+): { worker?: { runId: string; role: typeof role } } {
+  if (policy.config.authentication?.mode !== "shared-login") return {};
+  const environment = commandContext.environment ?? process.env;
+  const runId = environment.AGENT_PIPELINE_WORKER_RUN_ID;
+  if (
+    environment.AGENT_PIPELINE_ROLE !== role ||
+    runId === undefined ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+      runId,
+    )
+  ) {
+    throw new OutcomeError(
+      "UNAUTHORIZED",
+      "Shared-login evidence requires a fresh managed worker role and run identity",
+    );
+  }
+  return { worker: { runId, role } };
+}
+
+function independentWorker(
+  left: { worker?: { runId: string; role: string } | undefined },
+  right: { worker?: { runId: string; role: string } | undefined },
+  role: "reviewer" | "plan-checker",
+): boolean {
+  return (
+    left.worker?.role === role &&
+    right.worker?.role === (role === "reviewer" ? "builder" : "planner") &&
+    left.worker.runId !== right.worker.runId
+  );
+}
 function requireRole(
   actor: string,
   actors: readonly string[],
@@ -402,6 +437,34 @@ async function postCommentRecover(
   body: string,
   actor: string,
 ): Promise<GitHubComment> {
+  for (const kind of ["review-verdict", "epic-plan", "plan-verdict"] as const) {
+    const artifact = decodeArtifact(body, kind);
+    if (artifact?.worker === undefined) continue;
+    const existing = (await githubAdapter.listIssueComments(number)).filter(
+      (comment) => {
+        if (comment.author !== actor) return false;
+        const previous = decodeArtifact(comment.body, kind);
+        return (
+          previous !== undefined &&
+          previous.worker?.runId === artifact.worker?.runId &&
+          previous?.worker?.role === artifact.worker?.role &&
+          (!("namespace" in artifact) ||
+            ("namespace" in previous &&
+              previous.namespace === artifact.namespace))
+        );
+      },
+    );
+    if (existing.length > 1) {
+      throw new OutcomeError(
+        "CONFLICT",
+        "Multiple artifacts exist for the same worker run",
+      );
+    }
+    if (existing[0] !== undefined) {
+      if (existing[0].body === body) return existing[0];
+      return await githubAdapter.updateComment(existing[0].id, body, actor);
+    }
+  }
   try {
     return await githubAdapter.postComment(number, body);
   } catch (error) {
@@ -441,6 +504,15 @@ async function verifiedBuild(
     );
   }
   const build = buildRecords[0]!.artifact;
+  if (
+    scope.policy.config.authentication?.mode === "shared-login" &&
+    build.worker?.role !== "builder"
+  ) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Shared-login build identity requires builder run attribution",
+    );
+  }
   requireRole(build.builder, scope.policy.config.roles.builders, "builder");
   requireRole(build.claimant, scope.policy.config.roles.builders, "builder");
   const issueComments = await githubAdapter.listIssueComments(build.issue);
@@ -483,6 +555,9 @@ async function verifiedBuild(
       evidence.policySha === scope.policy.commitSha &&
       evidence.configDigest === scope.policy.configDigest &&
       evidence.actor === comment.author &&
+      (scope.policy.config.authentication?.mode !== "shared-login" ||
+        (evidence.worker?.role === "builder" &&
+          evidence.worker.runId === build.worker?.runId)) &&
       evidence.actor === build.builder
     );
   });
@@ -995,7 +1070,9 @@ function currentEpicRecords(
       .filter(
         ({ artifact, comment }) =>
           artifact.checker === comment.author &&
-          artifact.checker !== plan.artifact.planner &&
+          (policy.config.authentication?.mode === "shared-login"
+            ? independentWorker(artifact, plan.artifact, "plan-checker")
+            : artifact.checker !== plan.artifact.planner) &&
           artifact.epic === issue &&
           artifact.planDigest === plan.artifact.planDigest,
       )
@@ -1146,6 +1223,7 @@ async function commandPlanEpicPropose(
   const artifact = EpicPlanSchema.parse({
     version: 1,
     kind: "epic-plan",
+    ...workerIdentity(commandContext, policy, "planner"),
     epic: issueNumber,
     planner: actor,
     plan,
@@ -1260,7 +1338,12 @@ async function commandCheckEpicPlan(
   if (latestPlan === undefined) {
     throw new OutcomeError("BLOCKED", "No trusted epic plan exists");
   }
-  if (latestPlan.artifact.planner === actor) {
+  const identity = workerIdentity(commandContext, policy, "plan-checker");
+  if (
+    policy.config.authentication?.mode === "shared-login"
+      ? !independentWorker(identity, latestPlan.artifact, "plan-checker")
+      : latestPlan.artifact.planner === actor
+  ) {
     throw new OutcomeError("UNAUTHORIZED", "Planner cannot check its own plan");
   }
   if (latestApproval?.artifact.decision !== "approve") {
@@ -1278,6 +1361,7 @@ async function commandCheckEpicPlan(
   const artifact = PlanVerdictSchema.parse({
     version: 1,
     kind: "plan-verdict",
+    ...identity,
     epic: issueNumber,
     planDigest: latestPlan.artifact.planDigest,
     checker: actor,
@@ -2055,6 +2139,7 @@ async function commandVerifyCommands(
   const unsigned = {
     version: 2 as const,
     kind: "verification" as const,
+    ...workerIdentity(commandContext, ready.policy, "builder"),
     sha: ready.sha,
     issue: issueNumber,
     actor: ready.actor,
@@ -2159,6 +2244,7 @@ async function commandVerifyWrite(
   const build = BuildRecordSchema.parse({
     version: 1,
     kind: "build-record",
+    ...workerIdentity(commandContext, scope.policy, "builder"),
     issue: evidence.issue,
     sha: evidence.sha,
     claimant: actor,
@@ -2170,6 +2256,16 @@ async function commandVerifyWrite(
     evidenceDigest: evidence.digest,
     createdAt: commandContext.clock.now().toISOString(),
   });
+  if (
+    scope.policy.config.authentication?.mode === "shared-login" &&
+    (evidence.worker?.role !== "builder" ||
+      evidence.worker.runId !== build.worker?.runId)
+  ) {
+    throw new OutcomeError(
+      "UNAUTHORIZED",
+      "Evidence belongs to a different builder run",
+    );
+  }
   const existingComments = await githubAdapter.listIssueComments(prNumber);
   const existingBuilds = trustedArtifacts(
     existingComments,
@@ -2292,6 +2388,7 @@ async function commandBuildOpenPr(
   const build = BuildRecordSchema.parse({
     version: 1,
     kind: "build-record",
+    ...workerIdentity(commandContext, ready.policy, "builder"),
     issue: issueNumber,
     sha: ready.sha,
     claimant: ready.actor,
@@ -2303,6 +2400,16 @@ async function commandBuildOpenPr(
     evidenceDigest: evidence.digest,
     createdAt: commandContext.clock.now().toISOString(),
   });
+  if (
+    ready.policy.config.authentication?.mode === "shared-login" &&
+    (evidence.worker?.role !== "builder" ||
+      evidence.worker.runId !== build.worker?.runId)
+  ) {
+    throw new OutcomeError(
+      "UNAUTHORIZED",
+      "Evidence belongs to a different builder run",
+    );
+  }
   const request = {
     head: ready.branch,
     base: ready.policy.refName,
@@ -2475,6 +2582,7 @@ async function commandReviewPrepare(
   requireRole(actor, scope.policy.config.roles.reviewers, "reviewer");
   const participants = await adapter.listPullRequestCommitActors(number);
   if (
+    scope.policy.config.authentication?.mode !== "shared-login" &&
     [
       scope.pr.author,
       verified.build.builder,
@@ -2542,7 +2650,12 @@ async function commandReviewPost(
     verified.evidenceComment.author,
     ...pushers,
   ]);
-  if (disallowed.has(actor)) {
+  const identity = workerIdentity(commandContext, scope.policy, "reviewer");
+  if (
+    scope.policy.config.authentication?.mode === "shared-login"
+      ? !independentWorker(identity, verified.build, "reviewer")
+      : disallowed.has(actor)
+  ) {
     throw new OutcomeError(
       "UNAUTHORIZED",
       "Reviewer participated in claim, build, evidence, PR authorship, or commits",
@@ -2558,6 +2671,7 @@ async function commandReviewPost(
   const parsedVerdict = ReviewVerdictSchema.safeParse({
     version: 2,
     kind: "review-verdict",
+    ...identity,
     sha: expectedSha,
     actor,
     role: "reviewer",
@@ -2943,7 +3057,9 @@ async function verifyShip(
     const verdict = latest.get(namespace);
     return (
       verdict?.artifact.verdict !== "approve" ||
-      disallowed.has(verdict.comment.author)
+      (scope.policy.config.authentication?.mode === "shared-login"
+        ? !independentWorker(verdict.artifact, verified.build, "reviewer")
+        : disallowed.has(verdict.comment.author))
     );
   });
   if (missingVerdicts.length > 0) {
@@ -2993,6 +3109,14 @@ async function verifyShip(
       throw new OutcomeError(
         "BLOCKED",
         "Control-plane or high-risk changes require current human approval",
+        {
+          eligibleHumanApprovers:
+            scope.policy.config.github.humanApprovers.filter(
+              (actor) => !disallowed.has(actor),
+            ),
+          requirement:
+            "A current native GitHub approval from a configured human who did not author, build, claim, or contribute commits to this PR. Shared-login worker verdicts do not replace this approval.",
+        },
       );
     }
   }

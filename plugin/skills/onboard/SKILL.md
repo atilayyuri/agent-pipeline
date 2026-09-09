@@ -9,7 +9,7 @@ allowed-tools: Bash Read Grep Glob
 
 Run `agent-pipeline onboard inspect` first.
 
-Present `data.proposedConfig` for human approval.
+Present both `data.proposedConfig` and `data.proposedAgents` for human approval.
 
 Only after explicit approval, run `agent-pipeline init $ARGUMENTS`, then `agent-pipeline config validate`.
 

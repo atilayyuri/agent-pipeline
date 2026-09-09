@@ -4,6 +4,7 @@ import path from "node:path";
 import YAML from "yaml";
 import { z } from "zod";
 import { OutcomeError } from "./outcome.js";
+import { RuntimePolicySchema } from "./runtime-policy.js";
 
 const handleSchema = z.string().regex(/^@?[A-Za-z0-9][A-Za-z0-9-]{0,38}$/);
 
@@ -63,6 +64,7 @@ const projectSchema = z
     repository: z.string().regex(/^[^/\s]+\/[^/\s]+$/),
     path: z.string().min(1).optional(),
     initiative: z.string().min(1).max(100).optional(),
+    authProfile: z.string().min(1).optional(),
   })
   .strict();
 
@@ -73,6 +75,28 @@ export const UserConfigSchema = z
     globalDecisions: z.string().min(1).optional(),
     projects: z.array(projectSchema).default([]),
     credentials: credentialsSchema.optional(),
+    runtimePolicy: RuntimePolicySchema.optional(),
+    authProfiles: z
+      .record(
+        z.string().min(1),
+        z.discriminatedUnion("mode", [
+          z
+            .object({
+              mode: z.literal("strict"),
+              credentials: credentialsSchema,
+            })
+            .strict(),
+          z
+            .object({
+              mode: z.literal("shared-login"),
+              actor: handleSchema,
+              source: z.enum(["gh-login", "token-env"]),
+              tokenEnv: credentialReferenceSchema.shape.tokenEnv.optional(),
+            })
+            .strict(),
+        ]),
+      )
+      .optional(),
   })
   .strict()
   .superRefine((value, refinement) => {
@@ -112,6 +136,60 @@ export const UserConfigSchema = z
       }
       actors.add(actor);
       bindings.add(credential.tokenEnv);
+    }
+    for (const [name, profile] of Object.entries(value.authProfiles ?? {})) {
+      if (profile.mode === "shared-login") {
+        if (
+          (profile.source === "token-env") !==
+          (profile.tokenEnv !== undefined)
+        ) {
+          refinement.addIssue({
+            code: "custom",
+            path: ["authProfiles", name],
+            message:
+              "token-env requires tokenEnv; gh-login must not specify tokenEnv",
+          });
+        }
+      } else {
+        const references = Object.values(profile.credentials).filter(
+          (value) => value !== undefined,
+        );
+        const handles = references.map((reference) =>
+          normalizeHandle(reference.actor).toLowerCase(),
+        );
+        const tokens = references.map((reference) => reference.tokenEnv);
+        if (
+          new Set(handles).size !== handles.length ||
+          new Set(tokens).size !== tokens.length ||
+          Object.entries(profile.credentials).some(
+            ([role, reference]) =>
+              role !== "operator" &&
+              role !== "orchestrator" &&
+              reference !== undefined &&
+              normalizeHandle(reference.actor).toLowerCase() ===
+                normalizeHandle(value.orchestrator).toLowerCase(),
+          )
+        ) {
+          refinement.addIssue({
+            code: "custom",
+            path: ["authProfiles", name],
+            message:
+              "Strict profiles require distinct role actors, token bindings, and operator identity",
+          });
+        }
+      }
+    }
+    for (const [index, project] of value.projects.entries()) {
+      if (
+        project.authProfile !== undefined &&
+        value.authProfiles?.[project.authProfile] === undefined
+      ) {
+        refinement.addIssue({
+          code: "custom",
+          path: ["projects", index, "authProfile"],
+          message: "Project references an unknown auth profile",
+        });
+      }
     }
   });
 

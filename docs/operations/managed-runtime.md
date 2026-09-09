@@ -9,7 +9,68 @@ Workers receive one role and no previous worker transcript.
 Plan proposals awaiting human approval and checked epics awaiting explicit child-issue materialization remain visibly operator-owned on the board.
 Materializing child issues and epic assembly are not implemented by this runtime.
 
-Configure credential references in `~/.config/agent-pipeline/config.yml`:
+The human is the operator, who converses with the `orchestrator` agent or `orchestrate` skill.
+The orchestrator launches the deterministic supervisor rather than becoming a builder or reviewer.
+Own memory means isolated worker context, not persistent memory.
+
+### Repository-bound profiles
+
+Configure explicit bindings in `~/.config/agent-pipeline/config.yml`:
+
+```yaml
+schemaVersion: 1
+orchestrator: your-github-handle
+projects:
+  - repository: your-github-handle/project
+    path: /absolute/path/to/project
+    authProfile: personal
+authProfiles:
+  personal:
+    mode: shared-login
+    actor: your-github-handle
+    source: gh-login
+```
+
+The legacy `orchestrator` configuration field names the human operator, not the conversational agent.
+`gh-login` captures the token for the pinned expected account inside the CLI process without switching the active GitHub account.
+It never prints the token or stores it in configuration or worker prompts.
+Alternatively use `source: token-env` with `tokenEnv: PROJECT_GITHUB_TOKEN` and supply that reference through your chosen secret provider.
+Do not paste the secret itself into YAML.
+
+Each project must name its profile once `authProfiles` is present.
+An unbound repository, missing selected token, unavailable selected login, or unexpected authenticated actor fails closed with no ambient, legacy, or cross-profile fallback.
+An organization repository uses the same explicit binding mechanism, with its own profile and expected authorized account.
+Ownership never automatically selects strict or shared-login mode.
+The multi-project board selects credentials per repository and reports unreachable profiles as blind spots.
+
+The trusted repository adapter must explicitly contain:
+
+```yaml
+authentication:
+  mode: shared-login
+```
+
+Its role allowlists must authorize the expected actor for each desired role.
+The same actor may occupy several roles only under this trusted opt-in.
+A user profile or modified worktree adapter cannot weaken strict policy on the trusted default/base branch.
+Shared-login evidence requires managed role and fresh run attribution, separate builder/reviewer contexts, and per-run verdict/proposal upserts.
+Run IDs and local ACLs are workflow attribution, not credential isolation, a security boundary, or native GitHub independent review.
+Native GitHub distinct-author approval and all human gates still require the actual independent human action.
+In particular, a single-account profile whose only `humanApprovers` entry is also the builder cannot ship control-plane or high-risk changes.
+Configure a real independent human approver for those changes; do not remove protected paths or invent another identity to get past the gate.
+`ship check` reports the eligible human approvers when this gate blocks, including an empty list when the configuration cannot satisfy it for that PR.
+The initial pipeline adapter is a bootstrap proposal until an operator reviews and lands it on the default branch.
+Before that, trusted-policy reads and managed claims cannot succeed, even if local `config validate` succeeds.
+
+For stronger isolation, bind a profile with `mode: strict` and a `credentials` map using the role references below.
+Each strict profile requires distinct role actors and bindings independent of the human operator.
+Include that profile's `credentials.operator` for roleless inspection such as `status` and `board`; the legacy `credentials.orchestrator` alias is also supported within the selected profile.
+A global credential entry is never substituted for a missing profile entry.
+No profile token substitutes for Claude or Copilot model-service authentication.
+
+### Legacy strict configuration
+
+Existing configurations without `authProfiles` remain supported:
 
 ```yaml
 schemaVersion: 1
@@ -43,7 +104,7 @@ projects:
 
 These are example names, not provisioned accounts or secrets.
 The project adapter's role allowlists must authorize the corresponding actors.
-Each role uses a distinct actor and environment binding, independent from the human orchestrator.
+Each role uses a distinct actor and environment binding, independent from the human operator.
 The CLI verifies the actual authenticated login and refuses missing or mismatched credentials.
 It does not switch global `gh` authentication.
 Scoped GitHub transport refuses effective Git `insteadOf` and `pushInsteadOf` URL rewrites, which could otherwise substitute stored credentials or a different destination.
@@ -62,6 +123,74 @@ Managed workers strip `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, and `GITHUB_TOKEN` bec
 The assigned role token reaches deterministic GitHub transport, not Copilot's model-service authentication.
 
 ## Running lanes
+
+### Task-aware model and effort selection
+
+Efficiency instructions are injected into every managed worker even when runtime custom instructions are disabled.
+The operator-facing orchestrator chooses by task complexity, not by a blanket rule that research or implementation is always cheap.
+For substantial bounded discovery, implementation, debugging, and tests, use GPT-5.6 Terra, Claude Sonnet 5, or an equivalent capable model with high reasoning.
+For ambiguous, complex, architectural, security, safety, or irreversible work, use GPT-5.6 Sol, Claude Opus 5, or an equivalent flagship with high reasoning.
+Gemini Flash models are refused for managed workers.
+Use deterministic scripts instead of a weaker model for mechanical inventories, links, citation checks, and formatting.
+Workers remain nonrecursive and report capability limitations rather than launching more agents or weakening required checks.
+
+Without user overrides, managed Claude workers select the `sonnet` alias at high effort and managed Copilot workers select `gpt-5.6-terra` at high effort.
+The Claude alias follows the account provider's current Sonnet mapping.
+Complexity cannot be inferred safely from role alone, so complex tasks require the orchestrator to choose or override a flagship explicitly.
+An unavailable default or override fails explicitly; the pipeline does not silently fall back to Gemini Flash.
+
+User configuration can pin each runtime's defaults and override them per role:
+
+```yaml
+runtimePolicy:
+  claude:
+    defaults: { model: sonnet, effort: high }
+    roles:
+      planner: { model: opus, effort: high }
+      plan-checker: { model: opus, effort: high }
+      reviewer: { model: sonnet, effort: high }
+  copilot:
+    defaults: { model: gpt-5.6-terra, effort: high }
+    roles:
+      planner: { model: gpt-5.6-sol, effort: high }
+      plan-checker: { model: gpt-5.6-sol, effort: high }
+```
+
+This is an example escalation policy, not a universal price ranking.
+Use model identifiers available to the selected runtime account.
+An omitted model or effort inherits the managed capable-model floor.
+Configured and task-specific effort accepts `high`, `xhigh`, or `max`; lower reasoning levels are refused for managed workers.
+The pipeline does not guess availability, silently substitute models, or change global runtime settings.
+Precedence is runtime defaults, role policy, then an explicit single-stage override:
+
+```bash
+agent-pipeline agent run --role builder --issue 12 --runtime claude --model opus --effort high
+```
+
+Use overrides to escalate complex work instead of making every stage expensive.
+`operate run` applies the configured per-role policy automatically; it deliberately has no one-model-for-all-stages override.
+Worker reports include the requested `modelSelection`, not a claim that the provider served that exact model.
+Unsupported model/effort combinations fail through the runtime rather than triggering a hidden fallback.
+
+### Prompt caching and honest measurement
+
+The installed runtime controls provider prompt caching, not Agent Pipeline.
+Claude Code [manages prompt caching automatically](https://code.claude.com/docs/en/prompt-caching).
+Model switches, changed tools, different working directories, TTL expiry, and provider behavior can prevent reuse.
+The pipeline puts stable efficiency instructions and the canonical role brief before issue IDs, paths, and lane nonces.
+This makes the pipeline-controlled prefix stable; it does not guarantee reuse across isolated worker processes or control the harness's system prefix and cache breakpoints.
+No shared transcripts, persisted reviewer memory, cache service, or synthetic cache-control flag is added.
+
+When the runtime reports them, worker usage preserves `inputTokens`, `outputTokens`, `cacheReadInputTokens`, `cacheCreationInputTokens`, and `reportedCostUsd` separately.
+Absent fields mean unknown, never zero.
+Copilot's raw usage report remains available through `reportFile`; fields with an unverified schema are not translated into invented comparable totals.
+Do not sum cache fields into input totals without the provider's accounting definition, or equate a runtime cost estimate with the invoice.
+Compare completed tasks with equivalent scope and quality using actual usage and billing before claiming savings.
+Prompt size reductions, lower effort, and configured cheaper models alone prove no numerical savings.
+
+Model/effort flags were checked against installed Claude Code 2.1.266 and Copilot CLI 1.0.83 help.
+Claude's current [model configuration](https://code.claude.com/docs/en/model-config) and [cost documentation](https://code.claude.com/docs/en/costs) describe provider-dependent aliases and runtime cost-estimate limits.
+Both CLIs expose model and effort selection; neither is given an invented application cache-control flag.
 
 From the target repository, with the required credentials injected:
 
@@ -84,6 +213,11 @@ The JSON report retains separate completed, parked, and dry-run lane outcomes.
 A successful report does not mean every issue merged.
 Pending CI, queued merge, human approval, missing credentials, no progress, exhausted bounds, and failed workers remain explicit.
 One lane's failure does not cancel independent lanes.
+
+For a pilot explicitly stopping before merge, invoke one bounded `agent run` stage at a time and inspect `operate next-state` between stages.
+Run the builder and then an independent reviewer only when routing permits them.
+Never invoke the shipper or a full `operate run` delivery scan for that pilot.
+Stop and report the actual blocker if service authentication, repository policy, or a human gate prevents progress.
 
 For interrupted local execution:
 
@@ -109,6 +243,10 @@ agent-pipeline integration install --runtime claude --scope user --dry-run
 
 The installer manages its own files and refuses unrelated or modified destinations.
 Repeated installation preserves unrelated configuration and can repair a moved executable path.
+User integrations do not install session-start context.
+Starting Claude or Copilot never makes the current session a pipeline session, never inspects repository state, and never requires a Git remote.
+Pipeline behavior begins only when the operator explicitly invokes an Agent Pipeline skill, orchestrator, or CLI command.
+This remains true inside an onboarded repository, so simple questions and unrelated tasks stay ordinary sessions.
 Managed runtime assets resolve from the installed CLI distribution, never from the target repository's imitation plugin or `AGENTS.md`.
 Each stage pins `agent-pipeline` to the supervisor's exact CLI executable rather than an older global installation.
 Project-scope installations require explicit selection.

@@ -4,7 +4,7 @@ description: Read-only repository triager for classifying, deduplicating, scopin
 tools: Read, Grep, Glob, Bash
 disallowedTools: Edit, Write, NotebookEdit, Agent
 model: sonnet
-effort: medium
+effort: high
 maxTurns: 12
 ---
 

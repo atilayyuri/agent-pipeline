@@ -44,6 +44,15 @@ Reload plugins when the install summary requests it.
 
 ## Entry points
 
+Start an explicit orchestrator session from the target repository:
+
+```sh
+claude --agent agent-pipeline:orchestrator
+```
+
+Starting Claude normally does not activate Agent Pipeline.
+
+Inside an ordinary Claude session, explicit skills remain available.
 Start with `/agent-pipeline:front-door`.
 
 Use `/agent-pipeline:onboard` when `.agent-pipeline.yml` is absent.

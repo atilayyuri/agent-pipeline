@@ -7,22 +7,25 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { discoverBundledRoot, moduleDirectory } from "./bundled.js";
 import { OutcomeError } from "./outcome.js";
 import type { ProcessRunner } from "./process.js";
-
-export const workerRoles = [
-  "triager",
-  "planner",
-  "plan-checker",
-  "builder",
-  "reviewer",
-  "ci-healer",
-  "shipper",
-] as const;
-export type WorkerRole = (typeof workerRoles)[number];
-export type RuntimeName = "claude" | "copilot";
+import {
+  selectWorkerModel,
+  workerEfficiencyInstructions,
+  workerRoles,
+  type WorkerRole,
+  type RuntimeName,
+  type ModelSelection,
+  type RuntimePolicy,
+} from "./runtime-policy.js";
+export {
+  workerRoles,
+  type WorkerRole,
+  type RuntimeName,
+} from "./runtime-policy.js";
 
 export interface RuntimeWorkerRequest {
   runtime: RuntimeName;
@@ -39,6 +42,7 @@ export interface RuntimeWorkerRequest {
   onSpawn?: (pid: number) => void;
   review?: { directory: string; diffFile: string };
   namespace?: string;
+  modelSelection?: ModelSelection;
 }
 
 export interface RuntimeDependencies {
@@ -52,12 +56,15 @@ export interface RuntimeDependencies {
     | Promise<Readonly<Record<string, string | undefined>>>;
   executable?: string;
   executableArgs?: readonly string[];
+  runtimePolicy?: RuntimePolicy;
 }
 
 export interface WorkerUsage {
   source: "runtime";
   inputTokens?: number;
   outputTokens?: number;
+  cacheReadInputTokens?: number;
+  cacheCreationInputTokens?: number;
   reportedCostUsd?: number;
   reportFile?: string;
 }
@@ -71,6 +78,7 @@ export interface RuntimeWorkerResult {
   started: boolean;
   failure?: string;
   usage?: WorkerUsage;
+  modelSelection?: ModelSelection;
 }
 
 export async function resolveRuntimeBundleRoot(
@@ -284,6 +292,8 @@ function usageFromOutput(text: string): WorkerUsage | undefined {
     for (const [source, target] of [
       ["input_tokens", "inputTokens"],
       ["output_tokens", "outputTokens"],
+      ["cache_read_input_tokens", "cacheReadInputTokens"],
+      ["cache_creation_input_tokens", "cacheCreationInputTokens"],
     ] as const) {
       const amount = usage[source];
       if (
@@ -337,6 +347,12 @@ export async function runRuntimeWorker(
       started: false,
     };
   }
+  const modelSelection = selectWorkerModel(
+    request.runtime,
+    request.role,
+    dependencies.runtimePolicy,
+    request.modelSelection,
+  );
   const bundleRoot = await resolveRuntimeBundleRoot(dependencies.bundleRoot);
   const referenceDirectory = path.join(
     bundleRoot,
@@ -371,6 +387,8 @@ export async function runRuntimeWorker(
     await assertCopilotProjectHooksAbsent(request.cwd, bundleRoot, environment);
   }
   const prompt = [
+    workerEfficiencyInstructions,
+    stripFrontmatter(brief),
     `You are the ${request.role} worker for issue #${request.issue}.`,
     request.pr === undefined
       ? "This is an issue stage."
@@ -395,7 +413,6 @@ export async function runRuntimeWorker(
     ...(hasReferences
       ? [`Trusted worker references: ${referenceDirectory}.`]
       : []),
-    stripFrontmatter(brief),
   ].join("\n\n");
   await mkdir(request.stageDirectory, { recursive: true, mode: 0o700 });
   const binDirectory = path.join(request.stageDirectory, "bin");
@@ -515,6 +532,10 @@ export async function runRuntimeWorker(
         : ["--max-ai-credits", String(request.maxAiCredits)]),
     ];
   }
+  if (modelSelection.model !== undefined)
+    args.push("--model", modelSelection.model);
+  if (modelSelection.effort !== undefined)
+    args.push("--effort", modelSelection.effort);
   if (hasReferences) args.push("--add-dir", referenceDirectory);
   if (request.review !== undefined)
     args.push("--add-dir", request.review.directory);
@@ -529,6 +550,7 @@ export async function runRuntimeWorker(
       ...environment,
       PATH: `${binDirectory}${path.delimiter}${environment.PATH ?? ""}`,
       AGENT_PIPELINE_ROLE: request.role,
+      AGENT_PIPELINE_WORKER_RUN_ID: randomUUID(),
       AGENT_PIPELINE_ISSUE: String(request.issue),
       AGENT_PIPELINE_PR:
         request.pr === undefined ? undefined : String(request.pr),
@@ -563,6 +585,7 @@ export async function runRuntimeWorker(
       timedOut: false,
       cancelled: request.signal?.aborted ?? false,
       started: spawned,
+      modelSelection,
       elapsedMs: Math.round(performance.now() - started),
       failure:
         error instanceof OutcomeError ? error.outcome.code : "COMMAND_FAILED",
@@ -594,6 +617,7 @@ export async function runRuntimeWorker(
     cancelled: request.signal?.aborted ?? false,
     elapsedMs: Math.round(performance.now() - started),
     started: true,
+    modelSelection,
     ...(usage === undefined ? {} : { usage }),
   };
 }

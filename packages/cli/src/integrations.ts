@@ -53,6 +53,30 @@ function digest(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
 
+function copilotOrchestratorAgent(): string {
+  return `---
+name: agent-pipeline-orchestrator
+description: Explicit conversational entry point for operating an onboarded Agent Pipeline repository.
+target: github-copilot
+tools: [execute, read, search]
+model: gpt-5.6-terra
+disable-model-invocation: true
+user-invocable: true
+---
+
+You are the manually selected Agent Pipeline orchestrator.
+Never infer or activate pipeline work in an ordinary session.
+
+Before any pipeline operation, run \`agent-pipeline config validate\`.
+If the repository is not onboarded, explain that clearly and offer the one-time \`agent-pipeline onboard inspect\` flow without requiring a Git remote merely to answer an unrelated question.
+If validation succeeds, run \`agent-pipeline docs orchestrator\` and follow the returned versioned contract.
+Treat GitHub and deterministic CLI state as shared workflow truth rather than relying on memory from a previous conversation.
+Do not launch custom agents or subagents directly.
+Only the deterministic \`agent-pipeline\` supervisor may create managed workers.
+Preserve human approval, merge, and release gates, and report nonzero or malformed CLI outcomes as failures.
+`;
+}
+
 function missing(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
@@ -142,19 +166,6 @@ export async function installIntegration(
     scope === "user" ? "agent-pipeline-local" : "agent-pipeline-project";
   const pluginId = `agent-pipeline-managed@${marketplaceName}`;
   const node = await portableExecutable(process.execPath, "node", environment);
-  let cli: string[];
-  try {
-    cli = [
-      await portableExecutable(options.cliPath, "agent-pipeline", environment),
-    ];
-  } catch (error) {
-    if (
-      !(error instanceof Error && "code" in error && error.code === "EACCES") ||
-      !/\.[cm]?js$/.test(options.cliPath)
-    )
-      throw error;
-    cli = [node, await realpath(options.cliPath)];
-  }
   const assets = await realpath(
     path.join(
       await resolveRuntimeBundleRoot(options.bundleRoot),
@@ -162,8 +173,7 @@ export async function installIntegration(
     ),
   );
   const hookScript = path.join(assets, options.runtime, "hook.mjs");
-  const contextScript = path.join(assets, "copilot", "context.mjs");
-  await Promise.all([access(hookScript), access(contextScript)]);
+  await access(hookScript);
   const managed =
     scope === "user"
       ? path.join(
@@ -224,7 +234,7 @@ export async function installIntegration(
     );
   }
   const configurationDigest = digest(
-    json({ node, cli, assets, scope, runtime: options.runtime }),
+    json({ node, assets, scope, runtime: options.runtime }),
   );
   const revision =
     previous?.configurationDigest === configurationDigest
@@ -235,6 +245,19 @@ export async function installIntegration(
       scope === "user"
         ? path.join(copilotHome, "hooks", "agent-pipeline.json")
         : path.join(base, ".github", "hooks", "agent-pipeline.json");
+    const agentFile =
+      scope === "user"
+        ? path.join(
+            copilotHome,
+            "agents",
+            "agent-pipeline-orchestrator.agent.md",
+          )
+        : path.join(
+            base,
+            ".github",
+            "agents",
+            "agent-pipeline-orchestrator.agent.md",
+          );
     files.set(
       hookFile,
       json({
@@ -243,17 +266,10 @@ export async function installIntegration(
           preToolUse: [
             { type: "command", exec: node, args: [hookScript], timeoutSec: 5 },
           ],
-          sessionStart: [
-            {
-              type: "command",
-              exec: node,
-              args: [contextScript, "copilot", ...cli],
-              timeoutSec: 5,
-            },
-          ],
         },
       }),
     );
+    files.set(agentFile, copilotOrchestratorAgent());
   } else {
     const plugin = path.join(managed, "plugin");
     files.set(
@@ -290,18 +306,6 @@ export async function installIntegration(
                   type: "command",
                   command: node,
                   args: [hookScript],
-                  timeout: 5,
-                },
-              ],
-            },
-          ],
-          SessionStart: [
-            {
-              hooks: [
-                {
-                  type: "command",
-                  command: node,
-                  args: [contextScript, "claude", ...cli],
                   timeout: 5,
                 },
               ],

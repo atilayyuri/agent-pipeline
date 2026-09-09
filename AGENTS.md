@@ -81,6 +81,7 @@ Each stage is a separate agent with its own context. One stage owns each questio
 | `reviewer` | The verdict | Merging |
 | `ci-healer` | Restarting genuinely flaky checks | Fixing real test failures |
 | `shipper` | Merging. The only one. | Anything else |
+| `orchestrator` | Conversing with the human operator and launching the CLI supervisor | Building, reviewing, or replacing human gates |
 | CLI supervisor | Scheduling and launching isolated role workers | Replacing their gates or making human decisions |
 
 Two consequences worth stating outright:
@@ -89,14 +90,40 @@ Two consequences worth stating outright:
 
 **The CLI supervisor starts workers; workers never spawn agents.**
 User-facing launcher skills are not worker briefs and must not be preloaded into workers.
-Every worker has one explicitly configured GitHub identity, and a missing credential or actor mismatch stops execution.
-Separate conversations using the same credential are not independent actors.
+Every worker has a repository-bound expected GitHub identity, and a missing credential or actor mismatch stops execution.
+Strict mode uses independent GitHub actors.
+Shared-login requires explicit trusted repository permission and fresh role/run evidence; separate contexts are not credential isolation or native GitHub independent review.
+Own memory means isolated context, not persistent memory.
 
 The managed CLI applies role command ACLs independently of runtime hooks.
 Hooks and tool permissions are defense in depth, not an operating-system sandbox, and hook timeouts can fail open.
 Do not claim that these controls make untrusted repository code safe to execute on the operator's host.
 
 ---
+
+## Automatic token and credit efficiency
+
+Apply these rules without waiting for a reminder, without compromising correctness, security, reliability, or required verification.
+Start with the narrowest useful scope and read only relevant files, symbols, logs, and external sources.
+Prefer deterministic CLI commands and permitted scripts for inventories, links, citation checks, structured extraction, and formatting.
+Batch independent reads, reuse verified evidence, and avoid overlapping investigation or repeated delegation.
+Use direct tools for small tasks rather than launching another model.
+
+The orchestrator matches model capability and reasoning effort to the actual task, not just its role name.
+For substantial bounded discovery, implementation, debugging, and tests, use GPT-5.6 Terra, Claude Sonnet 5, or an equivalent capable model with high reasoning.
+For ambiguous, complex, architectural, security, safety, or irreversible work, use GPT-5.6 Sol, Claude Opus 5, or an equivalent flagship with high reasoning.
+Never use Gemini Flash for substantial managed work.
+Use deterministic scripts instead of a weaker model for purely mechanical inventories, links, citation checks, and formatting.
+If a selected model is unavailable or inadequate, stop for explicit escalation rather than silently falling back to Gemini Flash.
+Configure per-runtime role selections in user `runtimePolicy`; use `agent run --model ... --effort ...` for a task-specific override.
+Do not silently downgrade a difficult task, weaken gates, or repeatedly retry an inadequate model.
+Workers cannot delegate or change their own assigned model.
+
+Give each worker a precise scope, constraints, expected evidence, and stopping conditions.
+Use parallel workers only for independent work that materially reduces elapsed time.
+Use targeted validation before full suites and preserve essential facts when compacting.
+Never pass builder reasoning to reviewers to save tokens.
+Report measured usage honestly: absent usage is unknown, and shorter prompts or cache-friendly ordering are not proof of billed savings.
 
 ## Surface the fork, don't resolve it
 

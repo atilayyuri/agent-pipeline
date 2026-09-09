@@ -213,6 +213,7 @@ export class GitHubAdapter {
     const result = await this.runner.run({
       command: "gh",
       githubAuth: true,
+      githubRepository: this.repository,
       args,
       cwd: this.cwd,
       inheritEnv: [
@@ -1081,6 +1082,49 @@ export class GitHubAdapter {
     if ((await this.getIssue(number)).state.toLowerCase() !== "closed") {
       throw new OutcomeError("UNKNOWN", "Issue close failed read-back");
     }
+  }
+
+  async updateComment(
+    id: number,
+    body: string,
+    actor: string,
+  ): Promise<GitHubComment> {
+    const current = this.parse(
+      commentSchema,
+      await this.gh(["api", `repos/${this.repository}/issues/comments/${id}`]),
+      "comment",
+    );
+    if (current.user.login !== actor) {
+      throw new OutcomeError(
+        "UNAUTHORIZED",
+        "Cannot replace another actor's artifact",
+      );
+    }
+    await this.ghWrite(
+      [
+        "api",
+        "--method",
+        "PATCH",
+        `repos/${this.repository}/issues/comments/${id}`,
+        "--input",
+        "-",
+      ],
+      { body },
+    );
+    const readBack = this.parse(
+      commentSchema,
+      await this.gh(["api", `repos/${this.repository}/issues/comments/${id}`]),
+      "comment read-back",
+    );
+    if (readBack.body !== body || readBack.user.login !== actor) {
+      throw new OutcomeError("UNKNOWN", "Comment replacement failed read-back");
+    }
+    return {
+      id: readBack.id,
+      body: readBack.body,
+      createdAt: readBack.created_at,
+      author: readBack.user.login,
+    };
   }
 
   async postComment(number: number, body: string): Promise<GitHubComment> {

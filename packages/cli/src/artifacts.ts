@@ -7,6 +7,12 @@ const digestSchema = z.string().regex(/^[0-9a-f]{64}$/);
 const actorSchema = z.string().min(1);
 const uuidSchema = z.string().uuid();
 const timestampSchema = z.string().datetime({ offset: true });
+const workerIdentitySchema = z
+  .object({
+    runId: uuidSchema,
+    role: z.enum(["builder", "reviewer", "planner", "plan-checker"]),
+  })
+  .strict();
 
 const evidenceCommandSchema = z
   .object({
@@ -22,6 +28,7 @@ export const VerificationEvidenceSchema = z
   .object({
     version: z.literal(2),
     kind: z.literal("verification"),
+    worker: workerIdentitySchema.optional(),
     sha: shaSchema,
     issue: z.number().int().positive(),
     actor: actorSchema,
@@ -40,6 +47,7 @@ export const ReviewVerdictSchema = z
   .object({
     version: z.literal(2),
     kind: z.literal("review-verdict"),
+    worker: workerIdentitySchema.optional(),
     sha: shaSchema,
     actor: actorSchema,
     role: z.literal("reviewer"),
@@ -76,6 +84,7 @@ export const BuildRecordSchema = z
   .object({
     version: z.literal(1),
     kind: z.literal("build-record"),
+    worker: workerIdentitySchema.optional(),
     issue: z.number().int().positive(),
     sha: shaSchema,
     claimant: actorSchema,
@@ -110,6 +119,7 @@ export const EpicPlanSchema = z
   .object({
     version: z.literal(1),
     kind: z.literal("epic-plan"),
+    worker: workerIdentitySchema.optional(),
     epic: z.number().int().positive(),
     planner: actorSchema,
     plan: z.unknown(),
@@ -135,6 +145,7 @@ export const PlanVerdictSchema = z
   .object({
     version: z.literal(1),
     kind: z.literal("plan-verdict"),
+    worker: workerIdentitySchema.optional(),
     epic: z.number().int().positive(),
     planDigest: digestSchema,
     checker: actorSchema,

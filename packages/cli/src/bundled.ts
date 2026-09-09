@@ -11,6 +11,7 @@ import { OutcomeError } from "./outcome.js";
  */
 export const bundledDocs = {
   agents: "AGENTS.md",
+  orchestrator: "plugin/agents/orchestrator.md",
   operator: "OPERATOR.md",
   roadmap: "ROADMAP.md",
   readme: "README.md",

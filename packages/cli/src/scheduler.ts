@@ -15,7 +15,10 @@ import { hostname } from "node:os";
 import path from "node:path";
 import { OutcomeError, type Outcome } from "./outcome.js";
 import type { ProcessRunner } from "./process.js";
-import type { ModelSelection } from "./runtime-policy.js";
+import {
+  COPILOT_MIN_AI_CREDITS,
+  type ModelSelection,
+} from "./runtime-policy.js";
 import {
   workerRoles,
   runRuntimeWorker,
@@ -1132,7 +1135,9 @@ export async function runAgentStage(
     (options.timeoutMs !== undefined &&
       (!positive(options.timeoutMs) || options.timeoutMs > 24 * 60 * 60_000)) ||
     (options.maxAiCredits !== undefined &&
-      (!Number.isFinite(options.maxAiCredits) || options.maxAiCredits <= 0)) ||
+      (options.runtime !== "copilot" ||
+        !Number.isFinite(options.maxAiCredits) ||
+        options.maxAiCredits < COPILOT_MIN_AI_CREDITS)) ||
     (dependencies.claimRenewalMs !== undefined &&
       !positive(dependencies.claimRenewalMs)) ||
     (options.namespace !== undefined &&
@@ -1253,7 +1258,9 @@ export async function operateRun(
     (options.workerTimeoutMs !== undefined &&
       !positive(options.workerTimeoutMs)) ||
     (options.maxAiCredits !== undefined &&
-      (!Number.isFinite(options.maxAiCredits) || options.maxAiCredits <= 0)) ||
+      (options.runtime !== "copilot" ||
+        !Number.isFinite(options.maxAiCredits) ||
+        options.maxAiCredits < COPILOT_MIN_AI_CREDITS)) ||
     (dependencies.claimRenewalMs !== undefined &&
       !positive(dependencies.claimRenewalMs))
   ) {

@@ -13,6 +13,7 @@ import { discoverBundledRoot, moduleDirectory } from "./bundled.js";
 import { OutcomeError } from "./outcome.js";
 import type { ProcessRunner } from "./process.js";
 import {
+  COPILOT_MIN_AI_CREDITS,
   selectWorkerModel,
   workerEfficiencyInstructions,
   workerRoles,
@@ -328,7 +329,9 @@ export async function runRuntimeWorker(
     !Number.isSafeInteger(request.timeoutMs) ||
     request.timeoutMs < 1 ||
     (request.maxAiCredits !== undefined &&
-      (!Number.isFinite(request.maxAiCredits) || request.maxAiCredits <= 0)) ||
+      (request.runtime !== "copilot" ||
+        !Number.isFinite(request.maxAiCredits) ||
+        request.maxAiCredits < COPILOT_MIN_AI_CREDITS)) ||
     (request.namespace !== undefined &&
       (request.role !== "reviewer" ||
         request.namespace.trim() === "" ||
@@ -447,7 +450,9 @@ export async function runRuntimeWorker(
       "--tools",
       readOnly ? "Bash,Read,Grep,Glob" : "Bash,Read,Grep,Glob,Edit,Write",
       "--allowedTools",
-      "Bash(agent-pipeline *),Read,Grep,Glob",
+      readOnly
+        ? "Bash(agent-pipeline *),Read,Grep,Glob"
+        : "Bash(agent-pipeline *),Read,Grep,Glob,Edit,Write",
       "--disallowedTools",
       "Agent,Task,WebFetch,WebSearch,NotebookEdit",
     ];
@@ -484,8 +489,9 @@ export async function runRuntimeWorker(
       plugin,
       readOnly
         ? "--available-tools=bash,view,grep,glob"
-        : "--available-tools=bash,view,grep,glob,edit,create,apply_patch",
+        : "--available-tools=bash,view,grep,glob,apply_patch",
       "--allow-tool=shell(agent-pipeline:*)",
+      ...(readOnly ? [] : ["--allow-tool=write"]),
       "--deny-tool=task",
       "--deny-tool=url",
       ...[

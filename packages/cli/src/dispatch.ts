@@ -36,7 +36,10 @@ import {
   type SchedulerDependencies,
 } from "./scheduler.js";
 import { loadUserConfig, pipelineRoles } from "./user-config.js";
-import { parseWorkerModelOverride } from "./runtime-policy.js";
+import {
+  COPILOT_MIN_AI_CREDITS,
+  parseWorkerModelOverride,
+} from "./runtime-policy.js";
 
 type Environment = Readonly<Record<string, string | undefined>>;
 
@@ -242,6 +245,12 @@ function creditLimit(
     throw new OutcomeError(
       "INVALID_INPUT",
       "--max-ai-credits requires --runtime copilot and limits each worker, not the whole scan",
+    );
+  }
+  if (number < COPILOT_MIN_AI_CREDITS) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      `--max-ai-credits must be at least ${COPILOT_MIN_AI_CREDITS} for Copilot`,
     );
   }
   return number;

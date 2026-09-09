@@ -1,6 +1,6 @@
 {
   "name": "@ai-native-pipeline/cli",
-  "version": "0.3.0",
+  "version": "0.3.2",
   "description": "Deterministic workflow engine for the AI-native development pipeline",
   "license": "UNLICENSED",
   "type": "module",

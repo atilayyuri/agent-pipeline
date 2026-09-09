@@ -126,29 +126,37 @@ The assigned role token reaches deterministic GitHub transport, not Copilot's mo
 
 ### Start the orchestrator explicitly
 
-These are three separate operator actions:
+These are three separate operator actions.
 
-1. **Install the runtime once per user.** Install the `agent-pipeline` CLI and the selected runtime integration. Installation only makes the runtime available; it does not inspect a repository or start pipeline work. For Copilot, install the manual-only orchestrator agent with `agent-pipeline integration install --runtime copilot --scope user`.
-2. **Onboard each repository once.** From a clean target worktree, use `agent-pipeline onboard inspect`, obtain human approval for its proposal, then initialize and validate the adapter. A repository without a valid `.agent-pipeline.yml` is not onboarded.
-3. **Start the orchestrator for each pipeline session.** Change to an onboarded target worktree and explicitly select the orchestrator:
+### Install the runtime once per user
 
-   ```bash
-   claude --agent agent-pipeline:orchestrator
-   ```
+Install the `agent-pipeline` CLI and the selected runtime integration. Installation only makes the runtime available; it does not inspect a repository or start pipeline work. For Copilot, install the manual-only orchestrator agent with `agent-pipeline integration install --runtime copilot --scope user`.
 
-   For Copilot interactive use, start Copilot and select the installed agent:
+### Onboard each repository once
 
-   ```text
-   copilot --effort high
-   /agent
-   ```
+From a clean target worktree, use `agent-pipeline onboard inspect`, obtain human approval for its proposal, then initialize and validate the adapter. A repository without a valid `.agent-pipeline.yml` is not onboarded.
 
-   Then select `agent-pipeline-orchestrator`. For non-interactive Copilot use, the tool permission is required:
+### Start the orchestrator for each pipeline session
 
-   ```bash
-   copilot --agent agent-pipeline-orchestrator --effort high --allow-all-tools \
-     --prompt "show me the pipeline state"
-   ```
+Change to an onboarded target worktree and explicitly select the orchestrator:
+
+```bash
+claude --agent agent-pipeline:orchestrator
+```
+
+For Copilot interactive use, start Copilot and select the installed agent:
+
+```text
+copilot --effort high
+/agent
+```
+
+Then select `agent-pipeline-orchestrator`. For non-interactive Copilot use, the tool permission is required:
+
+```bash
+copilot --agent agent-pipeline-orchestrator --effort high --allow-all-tools \
+  --prompt "show me the pipeline state"
+```
 
 Starting Claude or Copilot normally remains an ordinary session outside Agent Pipeline. It does not inspect repository state or dispatch work. A later orchestrator session reconstructs shared workflow state from GitHub and deterministic `agent-pipeline` CLI state; it does not depend on memory from an earlier chat.
 

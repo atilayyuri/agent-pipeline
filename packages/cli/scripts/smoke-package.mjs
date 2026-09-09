@@ -83,21 +83,13 @@ try {
     throw new Error(`Installed CLI returned unexpected version: ${version}`);
   }
   const documents = JSON.parse(
-    run(
-      executable,
-      ["docs", "agents"],
-      installDirectory,
-    ),
+    run(executable, ["docs", "agents"], installDirectory),
   );
   if (documents.ok !== true || documents.code !== "OK") {
     throw new Error("Installed CLI cannot read its own agent contract");
   }
   const orchestrator = JSON.parse(
-    run(
-      executable,
-      ["docs", "orchestrator"],
-      installDirectory,
-    ),
+    run(executable, ["docs", "orchestrator"], installDirectory),
   );
   if (
     orchestrator.ok !== true ||

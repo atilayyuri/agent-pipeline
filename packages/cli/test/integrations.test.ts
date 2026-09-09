@@ -192,10 +192,7 @@ describe("opt-in integration installation", () => {
       path.join(configHome, "hooks/agent-pipeline.json"),
     );
     expect(installed.files).toContain(
-      path.join(
-        configHome,
-        "agents/agent-pipeline-orchestrator.agent.md",
-      ),
+      path.join(configHome, "agents/agent-pipeline-orchestrator.agent.md"),
     );
     await expect(
       lstat(path.join(options.home, ".copilot")),

@@ -219,7 +219,12 @@ writeFileSync('arguments.json', JSON.stringify(process.argv.slice(2)));`,
         expect(allowed).toContain("Edit");
         expect(allowed).toContain("Write");
       } else {
+        expect(args).toContain(
+          "--available-tools=bash,view,grep,glob,apply_patch",
+        );
         expect(args).toContain("--allow-tool=write");
+        expect(args.join(",")).not.toContain(",edit,");
+        expect(args.join(",")).not.toContain(",create,");
       }
     },
   );

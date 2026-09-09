@@ -626,66 +626,106 @@ async function scopedTransportRequest(
     0,
     gitCommandIndex(request.args ?? []),
   );
-  const probe: ProcessRequest = {
-    command: request.command,
-    args: [
-      ...prefix,
-      "config",
-      "--null",
-      "--name-only",
-      "--get-regexp",
-      gitAuthenticationKeyPattern,
-    ],
-    ...(request.cwd === undefined ? {} : { cwd: request.cwd }),
-    ...(request.env === undefined ? {} : { env: request.env }),
-    ...(request.inheritEnv === undefined
-      ? {}
-      : { inheritEnv: request.inheritEnv }),
-    ...(request.signal === undefined ? {} : { signal: request.signal }),
-    timeoutMs: Math.min(request.timeoutMs ?? 30_000, 30_000),
-    maxOutputBytes: 256 * 1024,
+  const inspectConfig = async (args: readonly string[]): Promise<string[]> => {
+    const remaining =
+      request.timeoutMs === undefined
+        ? 30_000
+        : Math.ceil(request.timeoutMs - (performance.now() - started));
+    if (remaining <= 0) {
+      throw new OutcomeError(
+        "TRANSIENT",
+        "Git transport deadline expired while inspecting authentication configuration",
+      );
+    }
+    const probe: ProcessRequest = {
+      command: request.command,
+      args: [...prefix, "config", "--null", ...args],
+      ...(request.cwd === undefined ? {} : { cwd: request.cwd }),
+      ...(request.env === undefined ? {} : { env: request.env }),
+      ...(request.inheritEnv === undefined
+        ? {}
+        : { inheritEnv: request.inheritEnv }),
+      ...(request.signal === undefined ? {} : { signal: request.signal }),
+      timeoutMs: Math.min(remaining, 30_000),
+      maxOutputBytes: 256 * 1024,
+    };
+    const result = await runner.run(scopedRequest(probe, credential));
+    if (
+      result.timedOut ||
+      result.signal !== null ||
+      (result.exitCode !== 0 && result.exitCode !== 1) ||
+      result.stderr !== "" ||
+      (result.exitCode === 1 && result.stdout !== "")
+    ) {
+      throw new OutcomeError(
+        "GIT_FAILURE",
+        "Could not inspect Git authentication configuration; check repository permissions and Git configuration",
+        {
+          exitCode: result.exitCode,
+          timedOut: result.timedOut,
+          signal: result.signal,
+        },
+      );
+    }
+    if (result.stdout === "") return [];
+    const records = result.stdout.split("\0");
+    if (records.pop() !== "") {
+      throw new OutcomeError(
+        "MALFORMED",
+        "Git returned invalid authentication metadata",
+      );
+    }
+    return records;
   };
-  const result = await runner.run(scopedRequest(probe, credential));
-  if (
-    result.timedOut ||
-    result.signal !== null ||
-    (result.exitCode !== 0 && result.exitCode !== 1) ||
-    result.stderr !== "" ||
-    (result.exitCode === 1 && result.stdout !== "")
-  ) {
-    throw new OutcomeError(
-      "GIT_FAILURE",
-      "Could not inspect Git authentication configuration; check repository permissions and Git configuration",
-      {
-        exitCode: result.exitCode,
-        timedOut: result.timedOut,
-        signal: result.signal,
-      },
-    );
-  }
-  const keys = result.stdout === "" ? [] : result.stdout.split("\0");
-  if (keys.length > 0 && keys.pop() !== "") {
-    throw new OutcomeError(
-      "MALFORMED",
-      "Git returned invalid authentication-key metadata",
-    );
-  }
+  const keys = await inspectConfig([
+    "--name-only",
+    "--get-regexp",
+    gitAuthenticationKeyPattern,
+  ]);
   const keyPattern =
     /^(?:credential(?:\..*)?\.helper|http(?:\..*)?\.extraheader)$/i;
   for (const key of keys) {
-    if (/^url\..*\.(?:insteadof|pushinsteadof)$/i.test(key)) {
-      throw new OutcomeError(
-        "UNAUTHORIZED",
-        "Scoped GitHub transport refuses Git URL rewrites; remove insteadOf and pushInsteadOf rules from the effective Git configuration",
-      );
-    }
-    if (!keyPattern.test(key)) {
+    if (
+      !keyPattern.test(key) &&
+      !/^url\..*\.(?:insteadof|pushinsteadof)$/i.test(key)
+    ) {
       throw new OutcomeError(
         "MALFORMED",
         "Git returned invalid authentication-key metadata",
       );
     }
-    assertCredentialFreeKey(key, credential);
+    if (keyPattern.test(key)) assertCredentialFreeKey(key, credential);
+  }
+  const transportUrls = (request.args ?? []).filter((argument) =>
+    /^(?:https?:\/\/|ssh:\/\/|git@)/i.test(argument),
+  );
+  const push = gitSubcommand(request.args ?? []) === "push";
+  const rewrites = keys.some((key) => /^url\./i.test(key))
+    ? await inspectConfig([
+        "--get-regexp",
+        "^url\\..*\\.(insteadof|pushinsteadof)$",
+      ])
+    : [];
+  for (const rewrite of rewrites) {
+    const separator = rewrite.indexOf("\n");
+    if (separator <= 0) {
+      throw new OutcomeError(
+        "MALFORMED",
+        "Git returned invalid URL-rewrite metadata",
+      );
+    }
+    const key = rewrite.slice(0, separator);
+    const match = rewrite.slice(separator + 1);
+    const applies =
+      (/\.insteadof$/i.test(key) || push) &&
+      (transportUrls.length === 0 ||
+        transportUrls.some((url) => url.startsWith(match)));
+    if (applies) {
+      throw new OutcomeError(
+        "UNAUTHORIZED",
+        "Scoped GitHub transport refuses a Git URL rewrite that applies to its destination",
+      );
+    }
   }
   const remaining =
     request.timeoutMs === undefined

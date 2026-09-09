@@ -251,7 +251,7 @@ The installer:
 Override the pinned release or checkout location only when testing a reviewed upgrade:
 
 ```bash
-AGENT_PIPELINE_REF=v0.3.1 \
+AGENT_PIPELINE_REF=v0.3.2 \
 AGENT_PIPELINE_HOME="$HOME/.local/share/agent-pipeline" \
 ~/.dotfiles/install-agent-pipeline.sh
 ```
@@ -264,7 +264,7 @@ Authenticate GitHub and clone the private repository:
 gh auth status
 gh repo clone atilayyuri/agent-pipeline ~/.local/share/agent-pipeline
 cd ~/.local/share/agent-pipeline
-git checkout --detach v0.3.1
+git checkout --detach v0.3.2
 ```
 
 Install and build the pinned source:
@@ -296,8 +296,8 @@ claude plugin list --json \
   | jq '.[] | select(.id == "agent-pipeline@ai-native-pipeline")'
 ```
 
-The expected CLI version for this release is `0.3.1`.
-The plugin record must report version `0.3.1` and `enabled: true`.
+The expected CLI version for this release is `0.3.2`.
+The plugin record must report version `0.3.2` and `enabled: true`.
 The CLI package includes its own documents, decision corpus, plugin, and integration resources, including when installed from a release tarball.
 For role credential setup, bounded execution, and opt-in Copilot/Claude hooks, see [managed runtime operations](docs/operations/managed-runtime.md).
 Installing without those credentials leaves managed execution blocked.

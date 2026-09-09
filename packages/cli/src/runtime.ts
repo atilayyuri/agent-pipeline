@@ -489,7 +489,7 @@ export async function runRuntimeWorker(
       plugin,
       readOnly
         ? "--available-tools=bash,view,grep,glob"
-        : "--available-tools=bash,view,grep,glob,edit,create,apply_patch",
+        : "--available-tools=bash,view,grep,glob,apply_patch",
       "--allow-tool=shell(agent-pipeline:*)",
       ...(readOnly ? [] : ["--allow-tool=write"]),
       "--deny-tool=task",

@@ -261,6 +261,18 @@ describe("credential-aware command dispatch", () => {
     ["operate", "run", "--issue", "9", "--worker-timeout-ms", "0"],
     ["operate", "run", "--issue", "9", "--max-ai-credits", "Infinity"],
     ["operate", "run", "--issue", "9", "--max-ai-credits", "1"],
+    [
+      "agent",
+      "run",
+      "--role",
+      "builder",
+      "--issue",
+      "9",
+      "--runtime",
+      "copilot",
+      "--max-ai-credits",
+      "29",
+    ],
     ["operate", "run", "--issue", "9007199254740992"],
     ["operate", "run", "--issue", "9", "--runtime", "codex"],
     [
@@ -666,7 +678,7 @@ describe("registered supervisor and installation commands", () => {
           "--runtime",
           "copilot",
           "--max-ai-credits",
-          "1.5",
+          "30",
           "--dry-run",
         ],
         runner,
@@ -674,7 +686,7 @@ describe("registered supervisor and installation commands", () => {
     ).toMatchObject({
       ok: true,
       data: {
-        creditBudget: { scope: "per-worker", maxAiCredits: 1.5 },
+        creditBudget: { scope: "per-worker", maxAiCredits: 30 },
         workerCount: 0,
       },
     });

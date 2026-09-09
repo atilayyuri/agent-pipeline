@@ -13,6 +13,8 @@ export const workerRoles = [
 export type WorkerRole = (typeof workerRoles)[number];
 export type RuntimeName = "claude" | "copilot";
 
+export const COPILOT_MIN_AI_CREDITS = 30;
+
 export const ModelSelectionSchema = z
   .object({
     model: z

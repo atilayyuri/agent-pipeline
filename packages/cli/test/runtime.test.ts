@@ -138,6 +138,8 @@ console.log(JSON.stringify({type:'result',usage:{input_tokens:12,output_tokens:4
         expect(args).not.toContain("--allow-all-tools");
       }
       if (runtime === "claude") {
+        expect(args[args.indexOf("--allowedTools") + 1]).not.toContain("Edit");
+        expect(args[args.indexOf("--allowedTools") + 1]).not.toContain("Write");
         expect(JSON.parse(args[args.indexOf("--settings") + 1]!)).toMatchObject(
           {
             autoMemoryEnabled: false,
@@ -178,6 +180,73 @@ console.log(JSON.stringify({type:'result',usage:{input_tokens:12,output_tokens:4
       expect(nextArgs[nextArgs.indexOf("--effort") + 1]).toBe("high");
     },
   );
+
+  it.each(["claude", "copilot"] as const)(
+    "grants write permission only to a managed %s builder",
+    async (runtime) => {
+      const root = await workspace(`runtime-builder-${runtime}`);
+      directories.push(root);
+      const script = path.join(root, "worker.mjs");
+      await writeFile(
+        script,
+        `import {writeFileSync} from 'node:fs';
+writeFileSync('arguments.json', JSON.stringify(process.argv.slice(2)));`,
+      );
+      const result = await runRuntimeWorker(
+        {
+          runtime,
+          role: "builder",
+          issue: 42,
+          cwd: root,
+          laneNonce: "builder-lane",
+          stageDirectory: path.join(root, "stage"),
+          timeoutMs: 5_000,
+        },
+        {
+          runner: new NodeProcessRunner(),
+          bundleRoot,
+          workerEnvironment: () => ({ PATH: process.env.PATH }),
+          executable: process.execPath,
+          executableArgs: [script],
+        },
+      );
+      expect(result.exitCode).toBe(0);
+      const args = JSON.parse(
+        await readFile(path.join(root, "arguments.json"), "utf8"),
+      ) as string[];
+      if (runtime === "claude") {
+        const allowed = args[args.indexOf("--allowedTools") + 1]!;
+        expect(allowed).toContain("Edit");
+        expect(allowed).toContain("Write");
+      } else {
+        expect(args).toContain("--allow-tool=write");
+      }
+    },
+  );
+
+  it("rejects a Copilot credit limit below the runtime minimum", async () => {
+    const root = await workspace("runtime-credit-floor");
+    directories.push(root);
+    await expect(
+      runRuntimeWorker(
+        {
+          runtime: "copilot",
+          role: "builder",
+          issue: 42,
+          cwd: root,
+          laneNonce: "builder-lane",
+          stageDirectory: path.join(root, "stage"),
+          timeoutMs: 5_000,
+          maxAiCredits: 29,
+        },
+        {
+          runner: new NodeProcessRunner(),
+          bundleRoot,
+          workerEnvironment: () => ({ PATH: process.env.PATH }),
+        },
+      ),
+    ).rejects.toMatchObject({ outcome: { code: "INVALID_INPUT" } });
+  });
 
   it("discovers assets from the CLI module rather than the target repository", async () => {
     const root = await workspace("runtime-untrusted-assets");

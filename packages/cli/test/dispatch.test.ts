@@ -737,8 +737,8 @@ describe("registered supervisor and installation commands", () => {
           ...user,
           runtimePolicy: {
             claude: {
-              defaults: { model: "default-model", effort: "medium" },
-              roles: { triager: { effort: "high" } },
+              defaults: { model: "default-model", effort: "high" },
+              roles: { triager: { effort: "xhigh" } },
             },
           },
         }),
@@ -786,7 +786,7 @@ describe("registered supervisor and installation commands", () => {
       );
       const args = worker?.args ?? [];
       expect(args[args.indexOf("--model") + 1]).toBe("task-model");
-      expect(args[args.indexOf("--effort") + 1]).toBe("high");
+      expect(args[args.indexOf("--effort") + 1]).toBe("xhigh");
       expect(worker?.env?.ROLE_BUILDER_TOKEN).toBeUndefined();
       expect(worker?.env?.ROLE_REVIEWER_TOKEN).toBeUndefined();
       expect(worker?.env?.GH_TOKEN).toBeUndefined();

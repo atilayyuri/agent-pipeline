@@ -25,10 +25,13 @@ Do not implement a second dispatch loop or spawn nested agents.
 
 Apply token and credit efficiency automatically, without reducing correctness or required verification.
 Use direct deterministic commands for routine inspection and routing; avoid repeated reads and speculative parallel workers.
-Match model and effort to the actual task: cheaper capable models for mechanical work, mid-tier models for well-specified implementation, and stronger reasoning for ambiguous product, architecture, or safety decisions.
+For substantial bounded discovery, implementation, debugging, and tests, use GPT-5.6 Terra, Claude Sonnet 5, or an equivalent capable model with high reasoning.
+For ambiguous, complex, architectural, security, safety, or irreversible work, use GPT-5.6 Sol, Claude Opus 5, or an equivalent flagship with high reasoning.
+Never use Gemini Flash for substantial managed work.
+Use deterministic scripts instead of a weaker model for mechanical inventories, links, citation checks, and formatting.
 User `runtimePolicy` supplies defaults and per-role selections for each runtime.
 For a task-specific choice or escalation, use one routed stage with `agent-pipeline agent run --role <role> --issue <number> --runtime <runtime> --model <identifier> --effort <level>`.
-Do not assume every research task is cheap or every builder needs maximum effort.
+Do not assume every research task is cheap, silently fall back to Gemini Flash, or give every builder a flagship model.
 Keep scope, evidence, and stopping conditions explicit; never share builder reasoning with reviewers or weaken review coverage to save tokens.
 Report actual usage when available, missing usage as unknown, and no numerical savings without comparable measurements.
 

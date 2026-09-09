@@ -128,25 +128,39 @@ The assigned role token reaches deterministic GitHub transport, not Copilot's mo
 
 Efficiency instructions are injected into every managed worker even when runtime custom instructions are disabled.
 The operator-facing orchestrator chooses by task complexity, not by a blanket rule that research or implementation is always cheap.
-Prefer deterministic pipeline commands for routing and evidence, cheaper capable models for mechanical work, mid-tier models for well-specified implementation, and stronger reasoning for ambiguous product, safety, or architecture decisions.
+For substantial bounded discovery, implementation, debugging, and tests, use GPT-5.6 Terra, Claude Sonnet 5, or an equivalent capable model with high reasoning.
+For ambiguous, complex, architectural, security, safety, or irreversible work, use GPT-5.6 Sol, Claude Opus 5, or an equivalent flagship with high reasoning.
+Gemini Flash models are refused for managed workers.
+Use deterministic scripts instead of a weaker model for mechanical inventories, links, citation checks, and formatting.
 Workers remain nonrecursive and report capability limitations rather than launching more agents or weakening required checks.
+
+Without user overrides, managed Claude workers select the `sonnet` alias at high effort and managed Copilot workers select `gpt-5.6-terra` at high effort.
+The Claude alias follows the account provider's current Sonnet mapping.
+Complexity cannot be inferred safely from role alone, so complex tasks require the orchestrator to choose or override a flagship explicitly.
+An unavailable default or override fails explicitly; the pipeline does not silently fall back to Gemini Flash.
 
 User configuration can pin each runtime's defaults and override them per role:
 
 ```yaml
 runtimePolicy:
   claude:
-    defaults: { model: sonnet, effort: medium }
+    defaults: { model: sonnet, effort: high }
     roles:
       planner: { model: opus, effort: high }
       plan-checker: { model: opus, effort: high }
       reviewer: { model: sonnet, effort: high }
-      shipper: { model: haiku, effort: low }
+  copilot:
+    defaults: { model: gpt-5.6-terra, effort: high }
+    roles:
+      planner: { model: gpt-5.6-sol, effort: high }
+      plan-checker: { model: gpt-5.6-sol, effort: high }
 ```
 
-This is an example policy, not a universal price ranking or an installed default.
-Configure `copilot` with the same shape using model identifiers available to the selected Copilot account.
-An omitted model or effort preserves that runtime's selection; the pipeline does not guess availability, silently substitute models, or change global runtime settings.
+This is an example escalation policy, not a universal price ranking.
+Use model identifiers available to the selected runtime account.
+An omitted model or effort inherits the managed capable-model floor.
+Configured and task-specific effort accepts `high`, `xhigh`, or `max`; lower reasoning levels are refused for managed workers.
+The pipeline does not guess availability, silently substitute models, or change global runtime settings.
 Precedence is runtime defaults, role policy, then an explicit single-stage override:
 
 ```bash

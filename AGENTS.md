@@ -110,7 +110,11 @@ Batch independent reads, reuse verified evidence, and avoid overlapping investig
 Use direct tools for small tasks rather than launching another model.
 
 The orchestrator matches model capability and reasoning effort to the actual task, not just its role name.
-Use cheaper capable models and low effort for mechanical work, a mid-tier model for well-specified implementation, and stronger reasoning for ambiguous product, architecture, safety, or cross-cutting debugging decisions.
+For substantial bounded discovery, implementation, debugging, and tests, use GPT-5.6 Terra, Claude Sonnet 5, or an equivalent capable model with high reasoning.
+For ambiguous, complex, architectural, security, safety, or irreversible work, use GPT-5.6 Sol, Claude Opus 5, or an equivalent flagship with high reasoning.
+Never use Gemini Flash for substantial managed work.
+Use deterministic scripts instead of a weaker model for purely mechanical inventories, links, citation checks, and formatting.
+If a selected model is unavailable or inadequate, stop for explicit escalation rather than silently falling back to Gemini Flash.
 Configure per-runtime role selections in user `runtimePolicy`; use `agent run --model ... --effort ...` for a task-specific override.
 Do not silently downgrade a difficult task, weaken gates, or repeatedly retry an inadequate model.
 Workers cannot delegate or change their own assigned model.

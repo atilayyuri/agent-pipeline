@@ -36,7 +36,7 @@ import {
   type SchedulerDependencies,
 } from "./scheduler.js";
 import { loadUserConfig, pipelineRoles } from "./user-config.js";
-import { selectWorkerModel } from "./runtime-policy.js";
+import { parseWorkerModelOverride } from "./runtime-policy.js";
 
 type Environment = Readonly<Record<string, string | undefined>>;
 
@@ -573,19 +573,14 @@ export async function dispatchCommand(
           );
         }
         const runtime = runtimeOption(parsed);
-        const modelSelection = selectWorkerModel(
-          runtime,
-          role as WorkerRole,
-          undefined,
-          {
-            ...(parsed.options.has("model")
-              ? { model: requiredOption(parsed, "model") }
-              : {}),
-            ...(parsed.options.has("effort")
-              ? { effort: requiredOption(parsed, "effort") }
-              : {}),
-          },
-        );
+        const modelSelection = parseWorkerModelOverride({
+          ...(parsed.options.has("model")
+            ? { model: requiredOption(parsed, "model") }
+            : {}),
+          ...(parsed.options.has("effort")
+            ? { effort: requiredOption(parsed, "effort") }
+            : {}),
+        });
         const dryRun = booleanOption(parsed, "dry-run");
         const timeoutMs = boundedInteger(parsed, "timeout-ms", 86_400_000);
         const maxAiCredits = creditLimit(parsed, runtime);

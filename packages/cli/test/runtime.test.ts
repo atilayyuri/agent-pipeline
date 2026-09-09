@@ -59,7 +59,7 @@ console.log(JSON.stringify({type:'result',usage:{input_tokens:12,output_tokens:4
           bundleRoot,
           runtimePolicy: {
             [runtime]: {
-              defaults: { model: "default-model", effort: "medium" },
+              defaults: { model: "default-model", effort: "high" },
               roles: { reviewer: { model: "review-model", effort: "high" } },
             },
           },
@@ -172,8 +172,10 @@ console.log(JSON.stringify({type:'result',usage:{input_tokens:12,output_tokens:4
       expect(next.runId).not.toBe(observed.runId);
       expect(next.pid).not.toBe(observed.pid);
       const nextArgs = next.args as string[];
-      expect(nextArgs).not.toContain("--model");
-      expect(nextArgs).not.toContain("--effort");
+      expect(nextArgs[nextArgs.indexOf("--model") + 1]).toBe(
+        runtime === "claude" ? "sonnet" : "gpt-5.6-terra",
+      );
+      expect(nextArgs[nextArgs.indexOf("--effort") + 1]).toBe("high");
     },
   );
 

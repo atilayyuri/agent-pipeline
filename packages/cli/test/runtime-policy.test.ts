@@ -1,39 +1,67 @@
 import { describe, expect, it } from "vitest";
-import { selectWorkerModel } from "../src/runtime-policy.js";
+import {
+  parseWorkerModelOverride,
+  selectWorkerModel,
+} from "../src/runtime-policy.js";
 import { UserConfigSchema } from "../src/user-config.js";
 
 describe("task-aware runtime policy", () => {
   const policy = {
     claude: {
-      defaults: { model: "sonnet", effort: "medium" as const },
-      roles: { reviewer: { effort: "high" as const } },
+      defaults: { model: "sonnet", effort: "high" as const },
+      roles: { reviewer: { effort: "xhigh" as const } },
     },
   };
 
-  it("preserves runtime defaults unless explicitly configured", () => {
-    expect(selectWorkerModel("claude", "builder")).toEqual({});
-    expect(selectWorkerModel("copilot", "builder", policy)).toEqual({});
+  it("defaults bounded managed work to capable high-reasoning models", () => {
+    expect(selectWorkerModel("claude", "builder")).toEqual({
+      model: "sonnet",
+      effort: "high",
+    });
+    expect(selectWorkerModel("copilot", "builder", policy)).toEqual({
+      model: "gpt-5.6-terra",
+      effort: "high",
+    });
   });
 
   it("merges runtime, role, and task selections in precedence order", () => {
     expect(selectWorkerModel("claude", "builder", policy)).toEqual({
       model: "sonnet",
-      effort: "medium",
+      effort: "high",
     });
+
     expect(selectWorkerModel("claude", "reviewer", policy)).toEqual({
       model: "sonnet",
-      effort: "high",
+      effort: "xhigh",
     });
     expect(
       selectWorkerModel("claude", "reviewer", policy, { model: "opus" }),
-    ).toEqual({ model: "opus", effort: "high" });
+    ).toEqual({ model: "opus", effort: "xhigh" });
+  });
+
+  it("keeps omitted task fields absent until policy selection", () => {
+    expect(parseWorkerModelOverride({ model: "opus" })).toEqual({
+      model: "opus",
+    });
+    expect(
+      selectWorkerModel(
+        "claude",
+        "reviewer",
+        policy,
+        parseWorkerModelOverride({ model: "opus" }),
+      ),
+    ).toEqual({ model: "opus", effort: "xhigh" });
   });
 
   it.each([
     { model: "" },
     { model: "--allow-all" },
+    { model: "gemini-3.8-flash" },
+    { model: "GEMINI_FLASH" },
     { model: "model\n--allow-all" },
     { effort: "cheap" },
+    { effort: "medium" },
+    { effort: "low" },
     { fallback: "silent" },
   ])("rejects malformed explicit selections: %j", (selection) => {
     expect(() =>

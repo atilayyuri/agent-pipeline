@@ -35,13 +35,22 @@ export function normalizeToolInput(input, environment = process.env) {
   ) {
     throw new Error("Ambiguous managed hook formats");
   }
-  let args = input.toolArgs ?? input.tool_input;
-  if (typeof args === "string") args = JSON.parse(args);
-  if (!object(args)) throw new Error("Malformed managed tool arguments");
   const name = input.toolName ?? input.tool_name;
   if (typeof name !== "string" || name.length === 0) {
     throw new Error("Malformed managed tool name");
   }
+  let args = input.toolArgs ?? input.tool_input;
+  if (typeof args === "string") {
+    try {
+      const parsed = JSON.parse(args);
+      args =
+        name === "apply_patch" && !object(parsed) ? { input: args } : parsed;
+    } catch (error) {
+      if (name !== "apply_patch") throw error;
+      args = { input: args };
+    }
+  }
+  if (!object(args)) throw new Error("Malformed managed tool arguments");
   if (
     input.hook_event_name !== undefined &&
     input.hook_event_name !== "PreToolUse"

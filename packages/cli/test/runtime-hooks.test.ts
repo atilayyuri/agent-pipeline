@@ -200,6 +200,51 @@ describe.each(["claude", "copilot"] as const)(
 );
 
 describe("official Copilot tool normalization", () => {
+  it("accepts the observed free-form apply_patch payload", async () => {
+    const patch =
+      "*** Begin Patch\n*** Add File: src/fixture.ts\n+export {};\n*** End Patch\n";
+    const result = await runner.run({
+      command: process.execPath,
+      args: [path.join(root, "integrations/copilot/hook.mjs")],
+      input: JSON.stringify({
+        toolName: "apply_patch",
+        toolArgs: patch,
+      }),
+      env: {
+        AGENT_PIPELINE_ROLE: "builder",
+        AGENT_PIPELINE_WORKTREE: root,
+      },
+      timeoutMs: 3_000,
+    });
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      permissionDecision: "allow",
+    });
+  });
+
+  it("keeps free-form apply_patch payloads denied for non-builders", async () => {
+    const patch =
+      "*** Begin Patch\n*** Add File: src/fixture.ts\n+export {};\n*** End Patch\n";
+    const result = await runner.run({
+      command: process.execPath,
+      args: [path.join(root, "integrations/copilot/hook.mjs")],
+      input: JSON.stringify({
+        toolName: "apply_patch",
+        toolArgs: patch,
+      }),
+      env: {
+        AGENT_PIPELINE_ROLE: "reviewer",
+        AGENT_PIPELINE_WORKTREE: root,
+      },
+      timeoutMs: 3_000,
+    });
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      permissionDecision: "deny",
+    });
+    expect(result.stdout).not.toContain("export {}");
+  });
+
   it.each([
     [
       "powershell",

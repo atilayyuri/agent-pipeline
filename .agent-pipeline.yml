@@ -23,13 +23,13 @@ github:
     - Validate / Validate plugin and contracts
   humanApprovers: [atilayyuri]
 roles:
-  triagers: [atilayyuri]
-  planners: [atilayyuri]
-  planCheckers: [atilayyuri]
-  builders: [atilayyuri]
-  reviewers: [atilayyuri]
-  ciHealers: [atilayyuri]
-  shippers: [atilayyuri]
+  triagers: [atilayyuri-agent-pipeline]
+  planners: [atilayyuri-agent-pipeline]
+  planCheckers: [atilayyuri-agent-pipeline]
+  builders: [atilayyuri-agent-pipeline]
+  reviewers: [atilayyuri-agent-pipeline]
+  ciHealers: [atilayyuri-agent-pipeline]
+  shippers: [atilayyuri-agent-pipeline]
   deployers: []
   releasers: []
 controlPlanePaths:

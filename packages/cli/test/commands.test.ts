@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   BuildRecordSchema,
@@ -21,7 +21,7 @@ import {
   configToYaml,
   type PipelineConfig,
 } from "../src/config.js";
-import type { ProcessRequest } from "../src/process.js";
+import { NodeProcessRunner, type ProcessRequest } from "../src/process.js";
 import { reviewRubric } from "../src/review-rubric.js";
 import {
   cleanup,
@@ -30,8 +30,6 @@ import {
   testConfig,
   workspace,
 } from "./helpers.js";
-import { NodeProcessRunner } from "../src/process.js";
-
 const directories: string[] = [];
 const baseSha = "b".repeat(40);
 const headSha = "a".repeat(40);
@@ -473,12 +471,7 @@ describe("managed dirty builder continuation", () => {
     await git(["init", "--quiet", "--initial-branch=main"]);
     await git(["config", "user.name", "Fixture"]);
     await git(["config", "user.email", "fixture@example.invalid"]);
-    await git([
-      "remote",
-      "add",
-      "origin",
-      "https://github.com/owner/repo.git",
-    ]);
+    await git(["remote", "add", "origin", "https://github.com/owner/repo.git"]);
     await writeFile(
       path.join(root, ".agent-pipeline.yml"),
       configToYaml(config),
@@ -488,7 +481,10 @@ describe("managed dirty builder continuation", () => {
     const base = await git(["rev-parse", "HEAD"]);
     await git(["switch", "--quiet", "--create", branch]);
     await mkdir(path.join(root, "src"));
-    await writeFile(path.join(root, "src", "resumed.ts"), "export const resumed = true;\n");
+    await writeFile(
+      path.join(root, "src", "resumed.ts"),
+      "export const resumed = true;\n",
+    );
     const claim = ClaimRecordSchema.parse({
       version: 2,
       kind: "claim",
@@ -498,7 +494,7 @@ describe("managed dirty builder continuation", () => {
       laneNonce,
       tokenNonce,
       createdAt: "2026-09-10T16:00:00.000Z",
-      expiresAt: "2026-09-10T17:00:00.000Z",
+      expiresAt: "2026-09-10T16:15:00.000Z",
       policySha: base,
       configDigest: configDigest(config),
     });
@@ -587,14 +583,7 @@ describe("managed dirty builder continuation", () => {
       command(["build", "sync", "--issue", "25", "--lane-nonce", laneNonce]),
     ).resolves.toMatchObject({ data: { branch, idempotent: true } });
     await expect(
-      command([
-        "build",
-        "prepare",
-        "--issue",
-        "25",
-        "--lane-nonce",
-        laneNonce,
-      ]),
+      command(["build", "prepare", "--issue", "25", "--lane-nonce", laneNonce]),
     ).resolves.toMatchObject({ data: { branch, sha: base } });
     await expect(
       command([

@@ -677,6 +677,7 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
         AGENT_PIPELINE_ISSUE: "42",
         AGENT_PIPELINE_LANE_NONCE: "lane-nonce",
         AGENT_PIPELINE_WORKTREE: "/worktrees/lane",
+        AGENT_PIPELINE_MANAGED_DIRTY_RESUME: "1",
         AGENT_PIPELINE_BUNDLE_ROOT: "/bundle",
       },
       inheritEnv: ["GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN"],
@@ -686,6 +687,7 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
       AGENT_PIPELINE_ISSUE: "42",
       AGENT_PIPELINE_LANE_NONCE: "lane-nonce",
       AGENT_PIPELINE_WORKTREE: "/worktrees/lane",
+      AGENT_PIPELINE_MANAGED_DIRTY_RESUME: "1",
       AGENT_PIPELINE_BUNDLE_ROOT: "/bundle",
       PIPELINE_BUILDER_TOKEN: environment.PIPELINE_BUILDER_TOKEN,
     });

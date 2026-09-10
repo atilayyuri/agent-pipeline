@@ -27,6 +27,7 @@ async function fixture(
     delay?: number;
     fail?: number;
     noProgress?: number;
+    progressAfter?: number;
     review?: boolean;
     barrier?: number;
   } = {},
@@ -65,7 +66,12 @@ const record = (event) => appendFileSync(${JSON.stringify(log)}, JSON.stringify(
 })+'\\n');
 record('start');
 const begin = () => setTimeout(() => {
-  if(issue!==${options.noProgress ?? -1}) writeFileSync(${JSON.stringify(path.join(root, ".git"))}+'/'+issue+'-'+role, 'done');
+  const attempts = readFileSync(${JSON.stringify(log)}, 'utf8')
+    .trim()
+    .split('\\n')
+    .map(JSON.parse)
+    .filter(event => event.event === 'start' && event.issue === issue).length;
+  if(issue!==${options.noProgress ?? -1} || attempts > ${options.progressAfter ?? Number.MAX_SAFE_INTEGER}) writeFileSync(${JSON.stringify(path.join(root, ".git"))}+'/'+issue+'-'+role, 'done');
   record('end');
   process.exit(issue===${options.fail ?? -1}?1:0);
 },${options.delay ?? 120});
@@ -361,35 +367,35 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     expect(result.workerCount).toBe(1);
   });
 
-  it(
-    "rereads a resumed lane and preserves dirty edits for its matching builder",
-    async () => {
-      const { dependencies } = await fixture({ noProgress: 1 });
-      const first = await operateRun(
-        { issues: [1], runtime: "claude" },
-        dependencies,
-      );
-      const second = await operateRun(
-        { issues: [1], runtime: "claude" },
-        dependencies,
-      );
-      expect(second.lanes[0]?.worktrees).toEqual(first.lanes[0]?.worktrees);
-      const worktree = first.lanes[0]!.worktrees[0]!;
-      await writeFile(
-        path.join(worktree, "tracked.txt"),
-        "preserve interrupted edits\n",
-      );
-      const third = await operateRun(
-        { issues: [1], runtime: "claude" },
-        dependencies,
-      );
-      expect(third.lanes[0]?.status).toBe("completed");
-      expect(third.workerCount).toBe(1);
-      expect(await readFile(path.join(worktree, "tracked.txt"), "utf8")).toBe(
-        "preserve interrupted edits\n",
-      );
-    },
-  );
+  it("rereads a resumed lane and preserves dirty edits for its matching builder", async () => {
+    const { dependencies } = await fixture({
+      noProgress: 1,
+      progressAfter: 2,
+    });
+    const first = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    const second = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    expect(second.lanes[0]?.worktrees).toEqual(first.lanes[0]?.worktrees);
+    const worktree = first.lanes[0]!.worktrees[0]!;
+    await writeFile(
+      path.join(worktree, "tracked.txt"),
+      "preserve interrupted edits\n",
+    );
+    const third = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    expect(third.lanes[0]?.status).toBe("completed");
+    expect(third.workerCount).toBe(1);
+    expect(await readFile(path.join(worktree, "tracked.txt"), "utf8")).toBe(
+      "preserve interrupted edits\n",
+    );
+  });
 
   it("prevents duplicate workers across concurrent manager invocations", async () => {
     const { dependencies } = await fixture({ delay: 300 });

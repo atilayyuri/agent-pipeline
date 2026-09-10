@@ -12,6 +12,11 @@ commands:
     timeoutSeconds: 900
     required: true
     when: always
+worktreeSetup:
+  run: [pnpm, install, --frozen-lockfile, --ignore-scripts]
+  timeoutSeconds: 900
+  allowNetwork: true
+  allowLifecycleScripts: false
 reviews:
   namespaces:
     - name: general

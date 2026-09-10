@@ -2104,6 +2104,70 @@ async function commandBuildPrepare(
       : integerOption(parsed, "pr"),
     "resume",
   );
+  const setup = ready.policy.config.worktreeSetup;
+  if (setup === undefined) {
+    return success("Build preparation checks passed", {
+      issue: ready.issue.number,
+      actor: ready.actor,
+      branch: ready.branch,
+      sha: ready.sha,
+      policySha: ready.policy.commitSha,
+      configDigest: ready.policy.configDigest,
+      setup: { state: "not-configured" },
+      untrustedContract: {
+        title: ready.issue.title,
+        body: ready.issue.body,
+      },
+    });
+  }
+  const marker = await commandContext.git.statePath(
+    "worktree-setup",
+    `${ready.policy.commitSha}-${ready.sha}-${ready.policy.configDigest}.json`,
+  );
+  let prepared = false;
+  try {
+    const recorded = JSON.parse(await readFile(marker, "utf8")) as unknown;
+    prepared =
+      recorded !== null &&
+      typeof recorded === "object" &&
+      (recorded as Record<string, unknown>).sha === ready.sha &&
+      (recorded as Record<string, unknown>).policySha === ready.policy.commitSha &&
+      (recorded as Record<string, unknown>).configDigest ===
+        ready.policy.configDigest;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  if (!prepared) {
+    const result = await commandContext.runner.run({
+      command: setup.run[0]!,
+      args: setup.run.slice(1),
+      cwd: commandContext.cwd,
+      inheritEnv: SAFE_COMMAND_ENV,
+      timeoutMs: setup.timeoutSeconds * 1_000,
+      maxOutputBytes: 8 * 1024 * 1024,
+    });
+    if (result.timedOut || result.exitCode !== 0) {
+      throw new OutcomeError("COMMAND_FAILED", "Worktree setup command failed", {
+        exitCode: result.exitCode,
+        timedOut: result.timedOut,
+        outputDigest: digest(`${result.stdout}\0${result.stderr}`),
+      });
+    }
+    await commandContext.git.assertClean();
+    if ((await commandContext.git.headSha()) !== ready.sha) {
+      throw new OutcomeError("STALE", "Worktree setup changed the prepared head");
+    }
+    await mkdir(path.dirname(marker), { recursive: true });
+    await writeFile(
+      marker,
+      `${JSON.stringify({
+        sha: ready.sha,
+        policySha: ready.policy.commitSha,
+        configDigest: ready.policy.configDigest,
+      })}\n`,
+      { encoding: "utf8", mode: 0o600 },
+    );
+  }
   return success("Build preparation checks passed", {
     issue: ready.issue.number,
     actor: ready.actor,
@@ -2111,6 +2175,11 @@ async function commandBuildPrepare(
     sha: ready.sha,
     policySha: ready.policy.commitSha,
     configDigest: ready.policy.configDigest,
+    setup: {
+      state: prepared ? "reused" : "completed",
+      allowNetwork: setup.allowNetwork,
+      allowLifecycleScripts: setup.allowLifecycleScripts,
+    },
     untrustedContract: {
       title: ready.issue.title,
       body: ready.issue.body,

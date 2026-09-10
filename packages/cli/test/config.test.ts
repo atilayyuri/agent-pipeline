@@ -43,6 +43,26 @@ describe("configuration", () => {
     ).toThrow(/actor may hold only one/i);
   });
 
+  it("requires an explicit network and lifecycle-script policy for setup", () => {
+    const config = testConfig();
+    expect(() =>
+      PipelineConfigSchema.parse({
+        ...config,
+        worktreeSetup: { run: ["tool", "setup"] },
+      }),
+    ).toThrow();
+    expect(
+      PipelineConfigSchema.parse({
+        ...config,
+        worktreeSetup: {
+          run: ["tool", "setup"],
+          allowNetwork: false,
+          allowLifecycleScripts: false,
+        },
+      }).worktreeSetup,
+    ).toMatchObject({ run: ["tool", "setup"], timeoutSeconds: 900 });
+  });
+
   it("exports both runtime and package JSON Schema", async () => {
     const file = JSON.parse(
       await readFile("config.schema.json", "utf8"),

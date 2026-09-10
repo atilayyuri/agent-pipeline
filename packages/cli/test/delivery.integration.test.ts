@@ -299,6 +299,50 @@ ${fail && name === "pre-merge-commit" ? "process.exit(1);" : ""}
 }
 
 describe("real CLI local delivery", () => {
+  it("prepares a fresh worktree before validation and reuses matching setup", async () => {
+    const f = await fixture({
+      commands: {
+        test: {
+          run: [
+            process.execPath,
+            "-e",
+            "if (!require('node:fs').existsSync('node_modules/.prepared')) process.exit(1)",
+          ],
+          required: true,
+          timeoutSeconds: 30,
+          when: "always",
+          paths: ["**"],
+        },
+      },
+      worktreeSetup: {
+        run: [
+          process.execPath,
+          "-e",
+          "require('node:fs').mkdirSync('node_modules',{recursive:true});require('node:fs').writeFileSync('node_modules/.prepared','ready')",
+        ],
+        timeoutSeconds: 30,
+        allowNetwork: false,
+        allowLifecycleScripts: false,
+      },
+    });
+    await writeFile(path.join(f.repo, ".gitignore"), "node_modules/\n");
+    f.git("add", ".gitignore");
+    f.git("commit", "--quiet", "-m", "Ignore prepared dependencies");
+
+    expect(
+      f.cli("verify", "commands", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({ code: "COMMAND_FAILED" });
+    expect(
+      f.cli("build", "prepare", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({ ok: true, data: { setup: { state: "completed" } } });
+    expect(
+      f.cli("verify", "commands", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({ ok: true });
+    expect(
+      f.cli("build", "prepare", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({ ok: true, data: { setup: { state: "reused" } } });
+  }, 30_000);
+
   it("preserves ignored local files rather than overwriting them during base synchronization", async () => {
     const f = await fixture(
       {},

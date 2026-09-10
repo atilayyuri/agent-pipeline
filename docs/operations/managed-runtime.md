@@ -124,6 +124,42 @@ The assigned role token reaches deterministic GitHub transport, not Copilot's mo
 
 ## Running lanes
 
+### Start the orchestrator explicitly
+
+These are three separate operator actions.
+
+### Install the runtime once per user
+
+Install the `agent-pipeline` CLI and the selected runtime integration. Installation only makes the runtime available; it does not inspect a repository or start pipeline work. For Copilot, install the manual-only orchestrator agent with `agent-pipeline integration install --runtime copilot --scope user`.
+
+### Onboard each repository once
+
+From a clean target worktree, use `agent-pipeline onboard inspect`, obtain human approval for its proposal, then initialize and validate the adapter. A repository without a valid `.agent-pipeline.yml` is not onboarded.
+
+### Start the orchestrator for each pipeline session
+
+Change to an onboarded target worktree and explicitly select the orchestrator:
+
+```bash
+claude --agent agent-pipeline:orchestrator
+```
+
+For Copilot interactive use, start Copilot and select the installed agent:
+
+```text
+copilot --effort high
+/agent
+```
+
+Then select `agent-pipeline-orchestrator`. For non-interactive Copilot use, the tool permission is required:
+
+```bash
+copilot --agent agent-pipeline-orchestrator --effort high --allow-all-tools \
+  --prompt "show me the pipeline state"
+```
+
+Starting Claude or Copilot normally remains an ordinary session outside Agent Pipeline. It does not inspect repository state or dispatch work. A later orchestrator session reconstructs shared workflow state from GitHub and deterministic `agent-pipeline` CLI state; it does not depend on memory from an earlier chat.
+
 ### Task-aware model and effort selection
 
 Efficiency instructions are injected into every managed worker even when runtime custom instructions are disabled.

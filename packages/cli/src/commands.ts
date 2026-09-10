@@ -2131,7 +2131,8 @@ async function commandBuildPrepare(
       recorded !== null &&
       typeof recorded === "object" &&
       (recorded as Record<string, unknown>).sha === ready.sha &&
-      (recorded as Record<string, unknown>).policySha === ready.policy.commitSha &&
+      (recorded as Record<string, unknown>).policySha ===
+        ready.policy.commitSha &&
       (recorded as Record<string, unknown>).configDigest ===
         ready.policy.configDigest;
   } catch (error) {
@@ -2147,15 +2148,22 @@ async function commandBuildPrepare(
       maxOutputBytes: 8 * 1024 * 1024,
     });
     if (result.timedOut || result.exitCode !== 0) {
-      throw new OutcomeError("COMMAND_FAILED", "Worktree setup command failed", {
-        exitCode: result.exitCode,
-        timedOut: result.timedOut,
-        outputDigest: digest(`${result.stdout}\0${result.stderr}`),
-      });
+      throw new OutcomeError(
+        "COMMAND_FAILED",
+        "Worktree setup command failed",
+        {
+          exitCode: result.exitCode,
+          timedOut: result.timedOut,
+          outputDigest: digest(`${result.stdout}\0${result.stderr}`),
+        },
+      );
     }
     await commandContext.git.assertClean();
     if ((await commandContext.git.headSha()) !== ready.sha) {
-      throw new OutcomeError("STALE", "Worktree setup changed the prepared head");
+      throw new OutcomeError(
+        "STALE",
+        "Worktree setup changed the prepared head",
+      );
     }
     await mkdir(path.dirname(marker), { recursive: true });
     await writeFile(

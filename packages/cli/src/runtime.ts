@@ -45,7 +45,8 @@ export interface RuntimeWorkerRequest {
   namespace?: string;
   modelSelection?: ModelSelection;
   managedDirtyResume?: {
-    capabilityPath: string;
+    endpoint: string;
+    token: string;
     workerRunId: string;
   };
 }
@@ -343,7 +344,8 @@ export async function runRuntimeWorker(
         /[\r\n\0]/.test(request.namespace))) ||
     (request.managedDirtyResume !== undefined &&
       (request.role !== "builder" ||
-        !path.isAbsolute(request.managedDirtyResume.capabilityPath) ||
+        request.managedDirtyResume.endpoint.trim() === "" ||
+        request.managedDirtyResume.token.trim() === "" ||
         !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(
           request.managedDirtyResume.workerRunId,
         )))
@@ -573,11 +575,13 @@ export async function runRuntimeWorker(
         request.pr === undefined ? undefined : String(request.pr),
       AGENT_PIPELINE_LANE_NONCE: request.laneNonce,
       AGENT_PIPELINE_WORKTREE: request.cwd,
+      AGENT_PIPELINE_STAGE_DIRECTORY: request.stageDirectory,
       AGENT_PIPELINE_MANAGED_DIRTY_RESUME: request.managedDirtyResume
         ? "1"
         : undefined,
-      AGENT_PIPELINE_DIRTY_RESUME_CAPABILITY:
-        request.managedDirtyResume?.capabilityPath,
+      AGENT_PIPELINE_DIRTY_RESUME_ENDPOINT:
+        request.managedDirtyResume?.endpoint,
+      AGENT_PIPELINE_DIRTY_RESUME_TOKEN: request.managedDirtyResume?.token,
       AGENT_PIPELINE_BUNDLE_ROOT: bundleRoot,
       AGENT_PIPELINE_REVIEW_DIRECTORY: request.review?.directory,
       AGENT_PIPELINE_REVIEW_DIFF: request.review?.diffFile,

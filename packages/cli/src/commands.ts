@@ -97,7 +97,7 @@ import {
 } from "./policy.js";
 import { OutcomeError, success, type Outcome } from "./outcome.js";
 import type { ProcessRunner } from "./process.js";
-import { verifyManagedDirtyResumeCapability } from "./managed-dirty-resume.js";
+import { authorizeManagedDirtyResume } from "./managed-dirty-resume.js";
 
 export interface CommandEnvironment {
   cwd: string;
@@ -1748,7 +1748,8 @@ async function assertBuildReady(
     const environment = commandContext.environment ?? process.env;
     const root = await commandContext.git.root();
     const workerRunId = environment.AGENT_PIPELINE_WORKER_RUN_ID;
-    const capabilityPath = environment.AGENT_PIPELINE_DIRTY_RESUME_CAPABILITY;
+    const endpoint = environment.AGENT_PIPELINE_DIRTY_RESUME_ENDPOINT;
+    const token = environment.AGENT_PIPELINE_DIRTY_RESUME_TOKEN;
     if (
       environment.AGENT_PIPELINE_MANAGED_DIRTY_RESUME !== "1" ||
       environment.AGENT_PIPELINE_ROLE !== "builder" ||
@@ -1760,81 +1761,24 @@ async function assertBuildReady(
         path.resolve(root) ||
       workerRunId === undefined ||
       !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(workerRunId) ||
-      capabilityPath === undefined ||
-      !path.isAbsolute(capabilityPath)
+      environment.AGENT_PIPELINE_STAGE_DIRECTORY === undefined ||
+      !path.isAbsolute(environment.AGENT_PIPELINE_STAGE_DIRECTORY) ||
+      endpoint === undefined ||
+      token === undefined
     ) {
       throw new OutcomeError(
         "DIRTY",
         "Dirty worktrees may resume only through their matching managed builder stage",
       );
     }
-    const common = path.resolve(await commandContext.git.commonDirectory());
-    const stages = path.join(common, "agent-pipeline", "stages");
-    const relativeCapability = path.relative(stages, capabilityPath);
-    const stageDirectory = path.dirname(capabilityPath);
-    const lockFile = path.join(
-      common,
-      "agent-pipeline",
-      "locks",
-      String(issueNumber),
-      "owner.json",
-    );
     const invalidCapability = () =>
       new OutcomeError(
         "DIRTY",
         "Dirty worktrees may resume only through their matching managed builder stage",
       );
     if (
-      relativeCapability.startsWith("..") ||
-      path.isAbsolute(relativeCapability) ||
-      relativeCapability.split(path.sep).length !== 2 ||
-      path.basename(capabilityPath) !== "dirty-resume-capability.json"
-    ) {
-      throw invalidCapability();
-    }
-    const readManagedJson = async (file: string): Promise<unknown> => {
-      let info;
-      try {
-        info = await lstat(file);
-      } catch {
-        throw invalidCapability();
-      }
-      if (!info.isFile() || info.isSymbolicLink()) throw invalidCapability();
-      try {
-        return JSON.parse(await readFile(file, "utf8")) as unknown;
-      } catch {
-        throw invalidCapability();
-      }
-    };
-    const owner = await readManagedJson(lockFile);
-    if (owner === null || typeof owner !== "object" || Array.isArray(owner)) {
-      throw invalidCapability();
-    }
-    const lock = owner as Record<string, unknown>;
-    if (
-      lock.version !== 1 ||
-      lock.issue !== issueNumber ||
-      lock.hostname !== hostname() ||
-      lock.workerState !== "active" ||
-      typeof lock.id !== "string" ||
-      typeof lock.pid !== "number" ||
-      !Number.isSafeInteger(lock.pid) ||
-      lock.pid < 1 ||
-      typeof lock.dirtyResumePublicKey !== "string" ||
-      lock.activeStageDirectory !== stageDirectory ||
-      lock.activeWorkerRunId !== workerRunId
-    ) {
-      throw invalidCapability();
-    }
-    try {
-      process.kill(lock.pid, 0);
-    } catch {
-      throw invalidCapability();
-    }
-    if (
-      !verifyManagedDirtyResumeCapability(
-        await readManagedJson(capabilityPath),
-        lock.dirtyResumePublicKey,
+      !(await authorizeManagedDirtyResume(
+        { endpoint, token },
         {
           version: 1,
           issue: issueNumber,
@@ -1842,10 +1786,10 @@ async function assertBuildReady(
           worktree: path.resolve(root),
           role: "builder",
           workerRunId,
-          lockId: lock.id,
-          stageDirectory,
+          stageDirectory:
+            environment.AGENT_PIPELINE_STAGE_DIRECTORY ?? "",
         },
-      )
+      ))
     ) {
       throw invalidCapability();
     }

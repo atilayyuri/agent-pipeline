@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { mkdir, writeFile } from "node:fs/promises";
+import { generateKeyPairSync, sign } from "node:crypto";
 import { hostname } from "node:os";
 import path from "node:path";
 import {
@@ -25,8 +26,7 @@ import {
 import { NodeProcessRunner, type ProcessRequest } from "../src/process.js";
 import { reviewRubric } from "../src/review-rubric.js";
 import {
-  createManagedDirtyResumeSigner,
-  issueManagedDirtyResumeCapability,
+  startManagedDirtyResumeBroker,
 } from "../src/managed-dirty-resume.js";
 import {
   cleanup,
@@ -608,7 +608,17 @@ describe("managed dirty builder continuation", () => {
       mkdir(stageDirectory, { recursive: true }),
       mkdir(lockDirectory, { recursive: true }),
     ]);
-    const signer = createManagedDirtyResumeSigner();
+    const signer = generateKeyPairSync("ed25519");
+    const forgedClaims = {
+      version: 1,
+      issue: 25,
+      laneNonce,
+      worktree: root,
+      role: "builder",
+      workerRunId,
+      lockId,
+      stageDirectory,
+    };
     const capabilityPath = path.join(
       stageDirectory,
       "dirty-resume-capability.json",
@@ -622,32 +632,54 @@ describe("managed dirty builder continuation", () => {
         hostname: hostname(),
         issue: 25,
         workerState: "active",
-        dirtyResumePublicKey: signer.publicKey,
+        dirtyResumePublicKey: signer.publicKey
+          .export({ type: "spki", format: "pem" })
+          .toString(),
         activeStageDirectory: stageDirectory,
         activeWorkerRunId: workerRunId,
       }),
     );
     await writeFile(
       capabilityPath,
-      JSON.stringify(
-        issueManagedDirtyResumeCapability(
-          {
-            version: 1,
-            issue: 25,
-            laneNonce,
-            worktree: root,
-            role: "builder",
-            workerRunId,
-            lockId,
-            stageDirectory,
-          },
+      JSON.stringify({
+        claims: forgedClaims,
+        signature: sign(
+          null,
+          Buffer.from(JSON.stringify(forgedClaims)),
           signer.privateKey,
-        ),
-      ),
+        ).toString("base64"),
+      }),
     );
-    const environment = {
+    const forgedEnvironment = {
       ...spoofedEnvironment,
       AGENT_PIPELINE_DIRTY_RESUME_CAPABILITY: capabilityPath,
+    };
+    await expect(
+      executeCommand(
+        ["build", "sync", "--issue", "25", "--lane-nonce", laneNonce],
+        {
+          cwd: root,
+          runner,
+          environment: forgedEnvironment,
+          clock: { now: () => new Date("2026-09-10T16:10:00.000Z") },
+        },
+      ),
+    ).rejects.toMatchObject({ outcome: { code: "DIRTY" } });
+
+    const broker = await startManagedDirtyResumeBroker({
+      version: 1,
+      issue: 25,
+      laneNonce,
+      worktree: root,
+      role: "builder",
+      workerRunId,
+      stageDirectory,
+    });
+    const environment = {
+      ...spoofedEnvironment,
+      AGENT_PIPELINE_STAGE_DIRECTORY: stageDirectory,
+      AGENT_PIPELINE_DIRTY_RESUME_ENDPOINT: broker.authorization.endpoint,
+      AGENT_PIPELINE_DIRTY_RESUME_TOKEN: broker.authorization.token,
     };
     const command = async (args: string[]) =>
       await executeCommand(args, {
@@ -691,6 +723,7 @@ describe("managed dirty builder continuation", () => {
     await expect(
       command(["build", "push", "--issue", "25", "--lane-nonce", laneNonce]),
     ).resolves.toMatchObject({ data: { branch } });
+    await broker.close();
   });
 });
 

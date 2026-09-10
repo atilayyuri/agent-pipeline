@@ -411,7 +411,7 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
   });
 
   it("does not launch a dirty worker when preparation preflight fails", async () => {
-    const { dependencies, log } = await fixture({
+    const { dependencies, log, calls } = await fixture({
       noProgress: 1,
       progressAfter: 2,
     });
@@ -437,6 +437,15 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     expect(
       (await readFile(log, "utf8")).match(/"event":"start"/g)?.length,
     ).toBe(startsBefore);
+    const renewalsAfterFailure = calls.filter(
+      (call) => call.argv[0] === "claim" && call.argv[1] === "renew",
+    ).length;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(
+      calls.filter(
+        (call) => call.argv[0] === "claim" && call.argv[1] === "renew",
+      ),
+    ).toHaveLength(renewalsAfterFailure);
   });
 
   it("prevents duplicate workers across concurrent manager invocations", async () => {

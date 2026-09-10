@@ -971,53 +971,55 @@ async function runLane(
       const workerRunId = randomUUID();
       const laneNonce = metadata.nonce;
       let preparedIssueContract: { title: string; body: string } | undefined;
-      if (managedDirtyResume) {
-        const worktree = await realpath(cwd);
-        const preflight = async (action: "sync" | "prepare") =>
-          await withManagedDirtyResumeScope(
-            {
-              action,
-              issue,
-              laneNonce,
-              worktree,
-              role: "builder",
-              workerRunId,
-              stageDirectory,
-              signal,
-            },
-            async () =>
-              await dependencies.execute(
-                [
-                  "build",
-                  action,
-                  "--issue",
-                  String(issue),
-                  "--lane-nonce",
-                  laneNonce,
-                  ...(route.pr === undefined ? [] : ["--pr", String(route.pr)]),
-                ],
-                { cwd, role: "builder", signal },
-              ),
-          );
-        checked(await preflight("sync"));
-        const prepared = checked(await preflight("prepare"));
-        if (
-          !object(prepared) ||
-          !object(prepared.untrustedContract) ||
-          typeof prepared.untrustedContract.title !== "string" ||
-          typeof prepared.untrustedContract.body !== "string"
-        ) {
-          throw new OutcomeError(
-            "MALFORMED",
-            "Build preparation returned no matching issue contract",
-          );
-        }
-        preparedIssueContract = {
-          title: prepared.untrustedContract.title,
-          body: prepared.untrustedContract.body,
-        };
-      }
       try {
+        if (managedDirtyResume) {
+          const worktree = await realpath(cwd);
+          const preflight = async (action: "sync" | "prepare") =>
+            await withManagedDirtyResumeScope(
+              {
+                action,
+                issue,
+                laneNonce,
+                worktree,
+                role: "builder",
+                workerRunId,
+                stageDirectory,
+                signal,
+              },
+              async () =>
+                await dependencies.execute(
+                  [
+                    "build",
+                    action,
+                    "--issue",
+                    String(issue),
+                    "--lane-nonce",
+                    laneNonce,
+                    ...(route.pr === undefined
+                      ? []
+                      : ["--pr", String(route.pr)]),
+                  ],
+                  { cwd, role: "builder", signal },
+                ),
+            );
+          checked(await preflight("sync"));
+          const prepared = checked(await preflight("prepare"));
+          if (
+            !object(prepared) ||
+            !object(prepared.untrustedContract) ||
+            typeof prepared.untrustedContract.title !== "string" ||
+            typeof prepared.untrustedContract.body !== "string"
+          ) {
+            throw new OutcomeError(
+              "MALFORMED",
+              "Build preparation returned no matching issue contract",
+            );
+          }
+          preparedIssueContract = {
+            title: prepared.untrustedContract.title,
+            body: prepared.untrustedContract.body,
+          };
+        }
         await writeFile(
           path.join(owned.directory, "owner.json"),
           JSON.stringify({

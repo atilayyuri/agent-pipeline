@@ -464,7 +464,7 @@ describe("managed dirty builder continuation", () => {
       issue: 25,
       laneNonce: "11111111-1111-4111-8111-111111111111",
       worktree: "/worktree",
-      role: "builder",
+      role: "builder" as const,
       workerRunId: "33333333-3333-4333-8333-333333333333",
       stageDirectory: "/stage",
       signal: controller.signal,
@@ -477,31 +477,30 @@ describe("managed dirty builder continuation", () => {
       role: "builder" as const,
     };
     let retained: (() => boolean) | undefined;
-    await withManagedDirtyResumeScope(
-      { ...base, action: "sync" },
-      async () => {
-        expect(authorizeManagedDirtyResume(expected)).toBe(true);
-        expect(
-          authorizeManagedDirtyResume({ ...expected, action: "prepare" }),
-        ).toBe(false);
-        expect(
-          authorizeManagedDirtyResume({ ...expected, issue: 26 }),
-        ).toBe(false);
-        expect(
-          authorizeManagedDirtyResume({ ...expected, laneNonce: "other" }),
-        ).toBe(false);
-        expect(
-          authorizeManagedDirtyResume({ ...expected, worktree: "/other" }),
-        ).toBe(false);
-        retained = () => authorizeManagedDirtyResume(expected);
-      },
-    );
+    await withManagedDirtyResumeScope({ ...base, action: "sync" }, () => {
+      expect(authorizeManagedDirtyResume(expected)).toBe(true);
+      expect(
+        authorizeManagedDirtyResume({ ...expected, action: "prepare" }),
+      ).toBe(false);
+      expect(authorizeManagedDirtyResume({ ...expected, issue: 26 })).toBe(
+        false,
+      );
+      expect(
+        authorizeManagedDirtyResume({ ...expected, laneNonce: "other" }),
+      ).toBe(false);
+      expect(
+        authorizeManagedDirtyResume({ ...expected, worktree: "/other" }),
+      ).toBe(false);
+      retained = () => authorizeManagedDirtyResume(expected);
+      return Promise.resolve();
+    });
     expect(authorizeManagedDirtyResume(expected)).toBe(false);
     expect(retained!()).toBe(false);
     controller.abort();
-    await withManagedDirtyResumeScope(
-      { ...base, action: "sync" },
-      async () => expect(authorizeManagedDirtyResume(expected)).toBe(false),
+    await withManagedDirtyResumeScope({ ...base, action: "sync" }, () =>
+      Promise.resolve(
+        expect(authorizeManagedDirtyResume(expected)).toBe(false),
+      ),
     );
     const concurrent = await Promise.all([
       withManagedDirtyResumeScope(
@@ -510,11 +509,11 @@ describe("managed dirty builder continuation", () => {
           action: "sync",
           signal: new AbortController().signal,
         },
-        async () => authorizeManagedDirtyResume(expected),
+        () => Promise.resolve(authorizeManagedDirtyResume(expected)),
       ),
       withManagedDirtyResumeScope(
         { ...base, action: "prepare", signal: new AbortController().signal },
-        async () => authorizeManagedDirtyResume(expected),
+        () => Promise.resolve(authorizeManagedDirtyResume(expected)),
       ),
     ]);
     expect(concurrent).toEqual([true, false]);
@@ -678,7 +677,7 @@ describe("managed dirty builder continuation", () => {
       issue: 25,
       laneNonce,
       worktree: root,
-      role: "builder",
+      role: "builder" as const,
       workerRunId,
       lockId,
       stageDirectory,
@@ -751,7 +750,7 @@ describe("managed dirty builder continuation", () => {
       issue: 25,
       laneNonce,
       worktree: root,
-      role: "builder",
+      role: "builder" as const,
       workerRunId,
       stageDirectory,
       signal: new AbortController().signal,

@@ -969,9 +969,8 @@ async function runLane(
             );
       const workerRecord = path.join(owned.directory, "worker.json");
       const workerRunId = randomUUID();
-      let preparedIssueContract:
-        | { title: string; body: string }
-        | undefined;
+      const laneNonce = metadata.nonce;
+      let preparedIssueContract: { title: string; body: string } | undefined;
       if (managedDirtyResume) {
         const worktree = await realpath(cwd);
         const preflight = async (action: "sync" | "prepare") =>
@@ -979,7 +978,7 @@ async function runLane(
             {
               action,
               issue,
-              laneNonce: metadata.nonce,
+              laneNonce,
               worktree,
               role: "builder",
               workerRunId,
@@ -994,10 +993,8 @@ async function runLane(
                   "--issue",
                   String(issue),
                   "--lane-nonce",
-                  metadata!.nonce,
-                  ...(route.pr === undefined
-                    ? []
-                    : ["--pr", String(route.pr)]),
+                  laneNonce,
+                  ...(route.pr === undefined ? [] : ["--pr", String(route.pr)]),
                 ],
                 { cwd, role: "builder", signal },
               ),

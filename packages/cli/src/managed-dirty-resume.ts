@@ -50,9 +50,7 @@ export function authorizeManagedDirtyResume(
     claims.laneNonce === expected.laneNonce &&
     claims.worktree === expected.worktree &&
     claims.role === expected.role &&
-    /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(
-      claims.workerRunId,
-    ) &&
+    /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(claims.workerRunId) &&
     claims.stageDirectory !== "" &&
     claims.worktree !== "" &&
     path.isAbsolute(claims.stageDirectory) &&

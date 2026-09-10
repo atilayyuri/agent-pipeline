@@ -29,6 +29,7 @@ afterEach(async () => {
 async function fixture(
   overrides: Partial<PipelineConfig> = {},
   entrypoint = bin,
+  acquireClaim = true,
 ) {
   const root = await workspace("real-delivery");
   directories.push(root);
@@ -171,15 +172,17 @@ process.exit(result.status ?? 1);
   };
   const cliAt = (cwd: string, ...args: string[]) => runCli(cwd, args);
   const cli = (...args: string[]) => cliAt(repo, ...args);
-  const acquired = cli(
-    "claim",
-    "acquire",
-    "--issue",
-    "9",
-    "--lane-nonce",
-    nonce,
-  );
-  expect(acquired, JSON.stringify(acquired)).toMatchObject({ ok: true });
+  if (acquireClaim) {
+    const acquired = cli(
+      "claim",
+      "acquire",
+      "--issue",
+      "9",
+      "--lane-nonce",
+      nonce,
+    );
+    expect(acquired, JSON.stringify(acquired)).toMatchObject({ ok: true });
+  }
   return {
     root,
     home,
@@ -484,6 +487,167 @@ describe("real CLI local delivery", () => {
       ),
     ).toMatchObject({ ok: false, code: "DIRTY" });
   }, 60_000);
+
+  it("resumes an edit-only stage through real scheduler preflight and publishes verified delivery", async () => {
+    const f = await fixture(
+      {},
+      path.resolve("test/fixtures/dispatch-main.mjs"),
+      false,
+    );
+    const workerLog = path.join(f.home, "managed-worker.jsonl");
+    const worker = path.join(f.root, "bin", "copilot");
+    await writeFile(
+      worker,
+      `#!/usr/bin/env node
+import {appendFileSync,readFileSync,writeFileSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
+import path from 'node:path';
+const authority = Object.keys(process.env).filter((name) =>
+  name === 'AGENT_PIPELINE_MANAGED_DIRTY_RESUME' ||
+  name.startsWith('AGENT_PIPELINE_DIRTY_RESUME_'));
+const target = path.join(process.cwd(), 'src/main.txt');
+const first = readFileSync(target, 'utf8') === 'base\\n';
+appendFileSync(${JSON.stringify(workerLog)}, JSON.stringify({first, authority})+'\\n');
+if (first) {
+  writeFileSync(target, 'managed continuation\\n');
+  process.stdout.write('{"result":"edit-only"}\\n');
+  process.exit(0);
+}
+const invoke = (...args) => {
+  const result = spawnSync('agent-pipeline', args, {
+    cwd: process.cwd(), env: process.env, encoding: 'utf8'
+  });
+  let outcome;
+  try {
+    outcome = JSON.parse(result.stdout);
+  } catch {
+    throw new Error('Invalid CLI output: '+result.stdout+'\\n'+result.stderr);
+  }
+  if (result.status !== 0 || !outcome.ok) {
+    throw new Error('CLI failed: '+JSON.stringify(outcome));
+  }
+  return outcome;
+};
+const issue = process.env.AGENT_PIPELINE_ISSUE;
+const lane = process.env.AGENT_PIPELINE_LANE_NONCE;
+invoke('build','commit','--issue',issue,'--lane-nonce',lane,
+  '--paths','src/main.txt','--message','Resume managed builder work');
+const evidence = invoke('verify','commands','--issue',issue,'--lane-nonce',lane);
+invoke('build','push','--issue',issue,'--lane-nonce',lane);
+invoke('build','open-pr','--issue',issue,'--lane-nonce',lane,
+  '--evidence',evidence.data.output,'--title','Resume managed builder work',
+  '--body','Publishes retained scoped work.','--deviations','None.');
+process.stdout.write('{"result":"published"}\\n');
+`,
+    );
+    await chmod(worker, 0o755);
+
+    const runStage = () =>
+      f.runCli(f.repo, [
+        "agent",
+        "run",
+        "--role",
+        "builder",
+        "--issue",
+        "9",
+        "--runtime",
+        "copilot",
+      ]);
+    expect(runStage()).toMatchObject({
+      ok: true,
+      data: { workerCount: 1 },
+    });
+
+    const metadata = JSON.parse(
+      await readFile(
+        path.join(f.repo, ".git/agent-pipeline/lanes/9.json"),
+        "utf8",
+      ),
+    ) as { branch: string; nonce: string; worktree: string };
+    expect(await readFile(path.join(metadata.worktree, "src/main.txt"), "utf8"))
+      .toBe("managed continuation\n");
+    expect(
+      f.cliAt(
+        metadata.worktree,
+        "claim",
+        "acquire",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        metadata.nonce,
+      ),
+    ).toMatchObject({ ok: true });
+    expect(
+      f.cliAt(
+        metadata.worktree,
+        "build",
+        "sync",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        metadata.nonce,
+      ),
+    ).toMatchObject({ ok: false, code: "DIRTY" });
+
+    expect(runStage()).toMatchObject({
+      ok: true,
+      data: { workerCount: 1 },
+    });
+    const state = JSON.parse(await readFile(f.statePath, "utf8")) as {
+      actor: string;
+      prs: Record<
+        string,
+        { body: string; headSha: string; state: string; title: string }
+      >;
+      comments: Record<
+        string,
+        Array<{ body: string; user: { login: string } }>
+      >;
+    };
+    const pr = state.prs["7"]!;
+    const verificationComment = state.comments["7"]!.find((comment) =>
+      comment.body.includes("agent-pipeline:verification:"),
+    )!;
+    const build = decodeArtifact(pr.body, "build-record");
+    const evidence = decodeArtifact(
+      verificationComment.body,
+      "verification",
+    );
+    const head = f.git("-C", metadata.worktree, "rev-parse", "HEAD");
+    expect(pr).toMatchObject({
+      headSha: head,
+      state: "open",
+      title: "Resume managed builder work",
+    });
+    expect(state.actor).toBe("builder");
+    expect(verificationComment.user.login).toBe("builder");
+    expect(build).toMatchObject({
+      issue: 9,
+      sha: head,
+      builder: "builder",
+      claimant: "builder",
+      laneNonce: metadata.nonce,
+      evidenceDigest: evidence?.digest,
+    });
+    expect(evidence).toMatchObject({ issue: 9, sha: head, actor: "builder" });
+    expect(
+      f.git("ls-remote", f.remote, `refs/heads/${metadata.branch}`).split(
+        /\s+/,
+      )[0],
+    ).toBe(head);
+    expect(f.git("-C", metadata.worktree, "status", "--porcelain")).toBe("");
+    const workerRuns = (await readFile(workerLog, "utf8"))
+      .trim()
+      .split("\n")
+      .map(
+        (line) =>
+          JSON.parse(line) as { first: boolean; authority: string[] },
+      );
+    expect(workerRuns).toEqual([
+      { first: true, authority: [] },
+      { first: false, authority: [] },
+    ]);
+  }, 120_000);
 
   it("honors a rejecting merge hook and restores only its own uncommitted merge", async () => {
     const f = await fixture(

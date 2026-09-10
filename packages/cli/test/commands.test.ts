@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { mkdir, writeFile } from "node:fs/promises";
 import { generateKeyPairSync, sign } from "node:crypto";
+import { createServer } from "node:net";
 import { hostname } from "node:os";
 import path from "node:path";
 import {
@@ -494,6 +495,16 @@ describe("managed dirty builder continuation", () => {
       retained = () => authorizeManagedDirtyResume(expected);
       return Promise.resolve();
     });
+    const wrongRoleScope = {
+      ...base,
+      action: "sync",
+      role: "reviewer",
+    } as unknown as ManagedDirtyResumeScope;
+    await withManagedDirtyResumeScope(wrongRoleScope, () =>
+      Promise.resolve(
+        expect(authorizeManagedDirtyResume(expected)).toBe(false),
+      ),
+    );
     expect(authorizeManagedDirtyResume(expected)).toBe(false);
     expect(retained!()).toBe(false);
     controller.abort();
@@ -729,10 +740,23 @@ describe("managed dirty builder continuation", () => {
       ),
     ).rejects.toMatchObject({ outcome: { code: "DIRTY" } });
 
+    let fakeBrokerConnections = 0;
+    const fakeBroker = createServer((socket) => {
+      fakeBrokerConnections += 1;
+      socket.end('{"authorized":true}\n');
+    });
+    await new Promise<void>((resolve, reject) => {
+      fakeBroker.once("error", reject);
+      fakeBroker.listen(0, "127.0.0.1", resolve);
+    });
+    const fakeBrokerAddress = fakeBroker.address();
+    if (fakeBrokerAddress === null || typeof fakeBrokerAddress === "string") {
+      throw new Error("Fake broker did not bind to TCP");
+    }
     const environment = {
       ...spoofedEnvironment,
       AGENT_PIPELINE_STAGE_DIRECTORY: stageDirectory,
-      AGENT_PIPELINE_DIRTY_RESUME_ENDPOINT: "127.0.0.1:65535",
+      AGENT_PIPELINE_DIRTY_RESUME_ENDPOINT: `127.0.0.1:${fakeBrokerAddress.port}`,
       AGENT_PIPELINE_DIRTY_RESUME_TOKEN: "attacker-controlled-token",
     };
     const command = async (args: string[]) =>
@@ -742,9 +766,19 @@ describe("managed dirty builder continuation", () => {
         environment,
         clock: { now: () => new Date("2026-09-10T16:10:00.000Z") },
       });
-    await expect(
-      command(["build", "sync", "--issue", "25", "--lane-nonce", laneNonce]),
-    ).rejects.toMatchObject({ outcome: { code: "DIRTY" } });
+    try {
+      await expect(
+        command(["build", "sync", "--issue", "25", "--lane-nonce", laneNonce]),
+      ).rejects.toMatchObject({ outcome: { code: "DIRTY" } });
+      expect(fakeBrokerConnections).toBe(0);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        fakeBroker.close((error) => {
+          if (error === undefined) resolve();
+          else reject(error);
+        });
+      });
+    }
 
     const scope = {
       issue: 25,

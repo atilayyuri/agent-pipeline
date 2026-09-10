@@ -1057,6 +1057,15 @@ async function runLane(
       }
       route = beforeWorker;
       if (lease !== undefined) lease = beforeWorker;
+      if (lease !== undefined) {
+        const resumed = await laneWorktree(dependencies, context, route);
+        if (resumed.nonce !== metadata.nonce) {
+          throw new OutcomeError(
+            "CONFLICT",
+            "Managed builder lane ownership changed after claim acquisition",
+          );
+        }
+      }
       const controller = new AbortController();
       const signal = AbortSignal.any([controller.signal, laneSignal]);
       let renewalFailed = false;

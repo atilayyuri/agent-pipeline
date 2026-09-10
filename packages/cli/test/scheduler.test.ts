@@ -494,6 +494,39 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     );
   });
 
+  it("rechecks dirty builder identity after acquiring its claim", async () => {
+    const { dependencies } = await fixture({ noProgress: 1 });
+    const first = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    const worktree = first.lanes[0]!.worktrees[0]!;
+    await writeFile(path.join(worktree, "tracked.txt"), "unfinished\n");
+    const execute = dependencies.execute;
+    dependencies.execute = async (argv, scope) => {
+      const outcome = await execute(argv, scope);
+      if (argv[0] === "claim" && argv[1] === "acquire") {
+        const renamed = await runner.run({
+          command: "git",
+          args: ["branch", "--move", "compromised"],
+          cwd: scope.cwd,
+        });
+        if (renamed.exitCode !== 0) throw new Error(renamed.stderr);
+      }
+      return outcome;
+    };
+
+    const resumed = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    expect(resumed.lanes[0]?.reason).toBe("CONFLICT");
+    expect(resumed.workerCount).toBe(0);
+    expect(await readFile(path.join(worktree, "tracked.txt"), "utf8")).toBe(
+      "unfinished\n",
+    );
+  });
+
   it("prevents duplicate workers across concurrent manager invocations", async () => {
     const { dependencies } = await fixture({ delay: 300 });
     const results = await Promise.all([

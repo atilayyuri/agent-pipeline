@@ -168,6 +168,15 @@ if (${options.barrier ?? 0} > 1) {
           diffFile,
         });
       }
+      if (argv[0] === "build" && argv[1] === "prepare") {
+        return success("prepared", {
+          issue,
+          untrustedContract: { title: "Fixture issue", body: "Fixture body" },
+        });
+      }
+      if (argv[0] === "build" && argv[1] === "sync") {
+        return success("synchronized", { issue });
+      }
       return success("checked");
     },
   };
@@ -367,8 +376,8 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     expect(result.workerCount).toBe(1);
   });
 
-  it("rereads a resumed lane and preserves dirty edits for its matching builder", async () => {
-    const { dependencies } = await fixture({
+  it("preflights a resumed dirty lane before launching its matching builder", async () => {
+    const { dependencies, calls } = await fixture({
       noProgress: 1,
       progressAfter: 2,
     });
@@ -392,9 +401,42 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     );
     expect(third.lanes[0]?.status).toBe("completed");
     expect(third.workerCount).toBe(1);
+    const preflights = calls
+      .filter((call) => call.argv[0] === "build")
+      .map((call) => call.argv[1]);
+    expect(preflights).toEqual(["sync", "prepare"]);
     expect(await readFile(path.join(worktree, "tracked.txt"), "utf8")).toBe(
       "preserve interrupted edits\n",
     );
+  });
+
+  it("does not launch a dirty worker when preparation preflight fails", async () => {
+    const { dependencies, log } = await fixture({
+      noProgress: 1,
+      progressAfter: 2,
+    });
+    const first = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    const worktree = first.lanes[0]!.worktrees[0]!;
+    await writeFile(path.join(worktree, "tracked.txt"), "dirty\n");
+    const execute = dependencies.execute;
+    dependencies.execute = (argv, scope) =>
+      argv[0] === "build" && argv[1] === "prepare"
+        ? Promise.reject(new OutcomeError("BLOCKED", "preflight failed"))
+        : execute(argv, scope);
+    const startsBefore = (await readFile(log, "utf8")).match(
+      /"event":"start"/g,
+    )?.length;
+    const result = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    expect(result.lanes[0]?.reason).toBe("BLOCKED");
+    expect(
+      (await readFile(log, "utf8")).match(/"event":"start"/g)?.length,
+    ).toBe(startsBefore);
   });
 
   it("prevents duplicate workers across concurrent manager invocations", async () => {

@@ -25,7 +25,11 @@ import {
 } from "../src/config.js";
 import { NodeProcessRunner, type ProcessRequest } from "../src/process.js";
 import { reviewRubric } from "../src/review-rubric.js";
-import { startManagedDirtyResumeBroker } from "../src/managed-dirty-resume.js";
+import {
+  authorizeManagedDirtyResume,
+  withManagedDirtyResumeScope,
+  type ManagedDirtyResumeScope,
+} from "../src/managed-dirty-resume.js";
 import {
   cleanup,
   result,
@@ -454,6 +458,68 @@ function shipRunner(
 }
 
 describe("managed dirty builder continuation", () => {
+  it("isolates action scopes and revokes retained asynchronous contexts", async () => {
+    const controller = new AbortController();
+    const base: Omit<ManagedDirtyResumeScope, "action"> = {
+      issue: 25,
+      laneNonce: "11111111-1111-4111-8111-111111111111",
+      worktree: "/worktree",
+      role: "builder",
+      workerRunId: "33333333-3333-4333-8333-333333333333",
+      stageDirectory: "/stage",
+      signal: controller.signal,
+    };
+    const expected = {
+      action: "sync" as const,
+      issue: 25,
+      laneNonce: base.laneNonce,
+      worktree: base.worktree,
+      role: "builder" as const,
+    };
+    let retained: (() => boolean) | undefined;
+    await withManagedDirtyResumeScope(
+      { ...base, action: "sync" },
+      async () => {
+        expect(authorizeManagedDirtyResume(expected)).toBe(true);
+        expect(
+          authorizeManagedDirtyResume({ ...expected, action: "prepare" }),
+        ).toBe(false);
+        expect(
+          authorizeManagedDirtyResume({ ...expected, issue: 26 }),
+        ).toBe(false);
+        expect(
+          authorizeManagedDirtyResume({ ...expected, laneNonce: "other" }),
+        ).toBe(false);
+        expect(
+          authorizeManagedDirtyResume({ ...expected, worktree: "/other" }),
+        ).toBe(false);
+        retained = () => authorizeManagedDirtyResume(expected);
+      },
+    );
+    expect(authorizeManagedDirtyResume(expected)).toBe(false);
+    expect(retained!()).toBe(false);
+    controller.abort();
+    await withManagedDirtyResumeScope(
+      { ...base, action: "sync" },
+      async () => expect(authorizeManagedDirtyResume(expected)).toBe(false),
+    );
+    const concurrent = await Promise.all([
+      withManagedDirtyResumeScope(
+        {
+          ...base,
+          action: "sync",
+          signal: new AbortController().signal,
+        },
+        async () => authorizeManagedDirtyResume(expected),
+      ),
+      withManagedDirtyResumeScope(
+        { ...base, action: "prepare", signal: new AbortController().signal },
+        async () => authorizeManagedDirtyResume(expected),
+      ),
+    ]);
+    expect(concurrent).toEqual([true, false]);
+  });
+
   it("resumes a matching dirty lane through sync, preparation, commit, verification, and publication", async () => {
     const root = await workspace("managed-dirty-builder");
     directories.push(root);
@@ -664,20 +730,11 @@ describe("managed dirty builder continuation", () => {
       ),
     ).rejects.toMatchObject({ outcome: { code: "DIRTY" } });
 
-    const broker = await startManagedDirtyResumeBroker({
-      version: 1,
-      issue: 25,
-      laneNonce,
-      worktree: root,
-      role: "builder",
-      workerRunId,
-      stageDirectory,
-    });
     const environment = {
       ...spoofedEnvironment,
       AGENT_PIPELINE_STAGE_DIRECTORY: stageDirectory,
-      AGENT_PIPELINE_DIRTY_RESUME_ENDPOINT: broker.authorization.endpoint,
-      AGENT_PIPELINE_DIRTY_RESUME_TOKEN: broker.authorization.token,
+      AGENT_PIPELINE_DIRTY_RESUME_ENDPOINT: "127.0.0.1:65535",
+      AGENT_PIPELINE_DIRTY_RESUME_TOKEN: "attacker-controlled-token",
     };
     const command = async (args: string[]) =>
       await executeCommand(args, {
@@ -686,12 +743,47 @@ describe("managed dirty builder continuation", () => {
         environment,
         clock: { now: () => new Date("2026-09-10T16:10:00.000Z") },
       });
-
     await expect(
       command(["build", "sync", "--issue", "25", "--lane-nonce", laneNonce]),
+    ).rejects.toMatchObject({ outcome: { code: "DIRTY" } });
+
+    const scope = {
+      issue: 25,
+      laneNonce,
+      worktree: root,
+      role: "builder",
+      workerRunId,
+      stageDirectory,
+      signal: new AbortController().signal,
+    };
+
+    await expect(
+      withManagedDirtyResumeScope(
+        { ...scope, action: "sync" },
+        async () =>
+          await command([
+            "build",
+            "sync",
+            "--issue",
+            "25",
+            "--lane-nonce",
+            laneNonce,
+          ]),
+      ),
     ).resolves.toMatchObject({ data: { branch, idempotent: true } });
     await expect(
-      command(["build", "prepare", "--issue", "25", "--lane-nonce", laneNonce]),
+      withManagedDirtyResumeScope(
+        { ...scope, action: "prepare" },
+        async () =>
+          await command([
+            "build",
+            "prepare",
+            "--issue",
+            "25",
+            "--lane-nonce",
+            laneNonce,
+          ]),
+      ),
     ).resolves.toMatchObject({ data: { branch, sha: base } });
     await expect(
       command([
@@ -721,7 +813,6 @@ describe("managed dirty builder continuation", () => {
     await expect(
       command(["build", "push", "--issue", "25", "--lane-nonce", laneNonce]),
     ).resolves.toMatchObject({ data: { branch } });
-    await broker.close();
   });
 });
 

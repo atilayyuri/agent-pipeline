@@ -1,5 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { access, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import {
+  access,
+  mkdir,
+  readFile,
+  readdir,
+  realpath,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import {
   BuildRecordSchema,
@@ -1737,52 +1744,20 @@ async function assertBuildReady(
     (mode === "sync" || mode === "resume") &&
     !(await commandContext.git.isClean())
   ) {
-    const environment = commandContext.environment ?? process.env;
     const root = await commandContext.git.root();
-    const workerRunId = environment.AGENT_PIPELINE_WORKER_RUN_ID;
-    const endpoint = environment.AGENT_PIPELINE_DIRTY_RESUME_ENDPOINT;
-    const token = environment.AGENT_PIPELINE_DIRTY_RESUME_TOKEN;
     if (
-      environment.AGENT_PIPELINE_MANAGED_DIRTY_RESUME !== "1" ||
-      environment.AGENT_PIPELINE_ROLE !== "builder" ||
-      environment.AGENT_PIPELINE_ISSUE !== String(issueNumber) ||
-      environment.AGENT_PIPELINE_LANE_NONCE !== laneNonce ||
-      environment.AGENT_PIPELINE_WORKTREE === undefined ||
-      !path.isAbsolute(environment.AGENT_PIPELINE_WORKTREE) ||
-      path.resolve(environment.AGENT_PIPELINE_WORKTREE) !==
-        path.resolve(root) ||
-      workerRunId === undefined ||
-      !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(workerRunId) ||
-      environment.AGENT_PIPELINE_STAGE_DIRECTORY === undefined ||
-      !path.isAbsolute(environment.AGENT_PIPELINE_STAGE_DIRECTORY) ||
-      endpoint === undefined ||
-      token === undefined
+      !authorizeManagedDirtyResume({
+        action: mode === "sync" ? "sync" : "prepare",
+        issue: issueNumber,
+        laneNonce,
+        worktree: await realpath(root),
+        role: "builder",
+      })
     ) {
       throw new OutcomeError(
         "DIRTY",
         "Dirty worktrees may resume only through their matching managed builder stage",
       );
-    }
-    const invalidCapability = () =>
-      new OutcomeError(
-        "DIRTY",
-        "Dirty worktrees may resume only through their matching managed builder stage",
-      );
-    if (
-      !(await authorizeManagedDirtyResume(
-        { endpoint, token },
-        {
-          version: 1,
-          issue: issueNumber,
-          laneNonce,
-          worktree: path.resolve(root),
-          role: "builder",
-          workerRunId,
-          stageDirectory: environment.AGENT_PIPELINE_STAGE_DIRECTORY ?? "",
-        },
-      ))
-    ) {
-      throw invalidCapability();
     }
   }
   if (mode === "resume") await commandContext.git.assertNoOperation();

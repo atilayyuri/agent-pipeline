@@ -27,7 +27,7 @@ import {
   type RuntimeName,
   type RuntimeWorkerResult,
 } from "./runtime.js";
-import { startManagedDirtyResumeBroker } from "./managed-dirty-resume.js";
+import { withManagedDirtyResumeScope } from "./managed-dirty-resume.js";
 
 export const maximumConcurrency = 8;
 
@@ -969,29 +969,63 @@ async function runLane(
             );
       const workerRecord = path.join(owned.directory, "worker.json");
       const workerRunId = randomUUID();
-      const dirtyResumeBroker = managedDirtyResume
-        ? await startManagedDirtyResumeBroker({
-            version: 1,
-            issue,
-            laneNonce: metadata.nonce,
-            worktree: path.resolve(cwd),
-            role: "builder",
-            workerRunId,
-            stageDirectory,
-          })
-        : undefined;
+      let preparedIssueContract:
+        | { title: string; body: string }
+        | undefined;
+      if (managedDirtyResume) {
+        const worktree = await realpath(cwd);
+        const preflight = async (action: "sync" | "prepare") =>
+          await withManagedDirtyResumeScope(
+            {
+              action,
+              issue,
+              laneNonce: metadata.nonce,
+              worktree,
+              role: "builder",
+              workerRunId,
+              stageDirectory,
+              signal,
+            },
+            async () =>
+              await dependencies.execute(
+                [
+                  "build",
+                  action,
+                  "--issue",
+                  String(issue),
+                  "--lane-nonce",
+                  metadata!.nonce,
+                  ...(route.pr === undefined
+                    ? []
+                    : ["--pr", String(route.pr)]),
+                ],
+                { cwd, role: "builder", signal },
+              ),
+          );
+        checked(await preflight("sync"));
+        const prepared = checked(await preflight("prepare"));
+        if (
+          !object(prepared) ||
+          !object(prepared.untrustedContract) ||
+          typeof prepared.untrustedContract.title !== "string" ||
+          typeof prepared.untrustedContract.body !== "string"
+        ) {
+          throw new OutcomeError(
+            "MALFORMED",
+            "Build preparation returned no matching issue contract",
+          );
+        }
+        preparedIssueContract = {
+          title: prepared.untrustedContract.title,
+          body: prepared.untrustedContract.body,
+        };
+      }
       try {
         await writeFile(
           path.join(owned.directory, "owner.json"),
           JSON.stringify({
             ...owned.lock,
             workerState: "active",
-            ...(managedDirtyResume
-              ? {
-                  activeStageDirectory: stageDirectory,
-                  activeWorkerRunId: workerRunId,
-                }
-              : {}),
           }),
           { mode: 0o600 },
         );
@@ -1046,14 +1080,10 @@ async function runLane(
             ...(options.maxAiCredits === undefined
               ? {}
               : { maxAiCredits: options.maxAiCredits }),
-            ...(managedDirtyResume
-              ? {
-                  managedDirtyResume: {
-                    ...dirtyResumeBroker!.authorization,
-                    workerRunId,
-                  },
-                }
-              : {}),
+            workerRunId,
+            ...(preparedIssueContract === undefined
+              ? {}
+              : { preparedIssueContract }),
           },
           dependencies,
         );
@@ -1104,15 +1134,11 @@ async function runLane(
             },
           );
         } finally {
-          try {
-            await dirtyResumeBroker?.close();
-          } finally {
-            await writeFile(
-              path.join(owned.directory, "owner.json"),
-              JSON.stringify(owned.lock),
-              { mode: 0o600 },
-            );
-          }
+          await writeFile(
+            path.join(owned.directory, "owner.json"),
+            JSON.stringify(owned.lock),
+            { mode: 0o600 },
+          );
         }
       }
     }

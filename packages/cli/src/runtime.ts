@@ -44,7 +44,10 @@ export interface RuntimeWorkerRequest {
   review?: { directory: string; diffFile: string };
   namespace?: string;
   modelSelection?: ModelSelection;
-  managedDirtyResume?: boolean;
+  managedDirtyResume?: {
+    capabilityPath: string;
+    workerRunId: string;
+  };
 }
 
 export interface RuntimeDependencies {
@@ -338,7 +341,12 @@ export async function runRuntimeWorker(
         request.namespace.trim() === "" ||
         request.namespace.length > 200 ||
         /[\r\n\0]/.test(request.namespace))) ||
-    (request.managedDirtyResume === true && request.role !== "builder")
+    (request.managedDirtyResume !== undefined &&
+      (request.role !== "builder" ||
+        !path.isAbsolute(request.managedDirtyResume.capabilityPath) ||
+        !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(
+          request.managedDirtyResume.workerRunId,
+        )))
   ) {
     throw new OutcomeError("INVALID_INPUT", "Invalid managed worker request");
   }
@@ -558,7 +566,8 @@ export async function runRuntimeWorker(
       ...environment,
       PATH: `${binDirectory}${path.delimiter}${environment.PATH ?? ""}`,
       AGENT_PIPELINE_ROLE: request.role,
-      AGENT_PIPELINE_WORKER_RUN_ID: randomUUID(),
+      AGENT_PIPELINE_WORKER_RUN_ID:
+        request.managedDirtyResume?.workerRunId ?? randomUUID(),
       AGENT_PIPELINE_ISSUE: String(request.issue),
       AGENT_PIPELINE_PR:
         request.pr === undefined ? undefined : String(request.pr),
@@ -567,6 +576,8 @@ export async function runRuntimeWorker(
       AGENT_PIPELINE_MANAGED_DIRTY_RESUME: request.managedDirtyResume
         ? "1"
         : undefined,
+      AGENT_PIPELINE_DIRTY_RESUME_CAPABILITY:
+        request.managedDirtyResume?.capabilityPath,
       AGENT_PIPELINE_BUNDLE_ROOT: bundleRoot,
       AGENT_PIPELINE_REVIEW_DIRECTORY: request.review?.directory,
       AGENT_PIPELINE_REVIEW_DIFF: request.review?.diffFile,

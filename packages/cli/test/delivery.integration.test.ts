@@ -452,7 +452,7 @@ describe("real CLI local delivery", () => {
     expect(f.git("rev-parse", "HEAD")).toBe(before);
   }, 60_000);
 
-  it("resumes matching managed dirty edits through sync, prepare, commit, verify and publish", async () => {
+  it("rejects a spoofed managed dirty resume environment", async () => {
     const f = await fixture(
       {},
       path.resolve("test/fixtures/dispatch-main.mjs"),
@@ -475,34 +475,14 @@ describe("real CLI local delivery", () => {
         ["build", "sync", "--issue", "9", "--lane-nonce", nonce],
         managedEnvironment,
       ),
-    ).toMatchObject({ ok: true });
+    ).toMatchObject({ ok: false, code: "DIRTY" });
     expect(
       f.runCli(
         f.repo,
         ["build", "prepare", "--issue", "9", "--lane-nonce", nonce],
         managedEnvironment,
       ),
-    ).toMatchObject({ ok: true });
-    expect(
-      f.cli(
-        "build",
-        "commit",
-        "--issue",
-        "9",
-        "--lane-nonce",
-        nonce,
-        "--paths",
-        "src/main.txt",
-        "--message",
-        "Resume managed builder edits",
-      ),
-    ).toMatchObject({ ok: true });
-    expect(
-      f.cli("verify", "commands", "--issue", "9", "--lane-nonce", nonce),
-    ).toMatchObject({ ok: true });
-    expect(
-      f.cli("build", "push", "--issue", "9", "--lane-nonce", nonce),
-    ).toMatchObject({ ok: true });
+    ).toMatchObject({ ok: false, code: "DIRTY" });
   }, 60_000);
 
   it("honors a rejecting merge hook and restores only its own uncommitted merge", async () => {

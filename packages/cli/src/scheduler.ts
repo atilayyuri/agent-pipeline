@@ -27,6 +27,10 @@ import {
   type RuntimeName,
   type RuntimeWorkerResult,
 } from "./runtime.js";
+import {
+  createManagedDirtyResumeSigner,
+  issueManagedDirtyResumeCapability,
+} from "./managed-dirty-resume.js";
 
 export const maximumConcurrency = 8;
 
@@ -173,6 +177,7 @@ interface LaneLock {
   issue: number;
   startedAt: string;
   workerState: "idle" | "active";
+  dirtyResumePublicKey: string;
 }
 
 function processAlive(pid: number, group = false): boolean {
@@ -492,7 +497,11 @@ async function ensureDirectory(directory: string): Promise<void> {
 async function acquireLock(
   context: RepositoryContext,
   issue: number,
-): Promise<{ directory: string; lock: LaneLock }> {
+): Promise<{
+  directory: string;
+  lock: LaneLock;
+  dirtyResumePrivateKey: import("node:crypto").KeyObject;
+}> {
   await ensureDirectory(context.directory);
   await ensureDirectory(path.join(context.directory, "locks"));
   const directory = path.join(context.directory, "locks", String(issue));
@@ -507,6 +516,7 @@ async function acquireLock(
     }
     throw error;
   }
+  const signer = createManagedDirtyResumeSigner();
   const lock: LaneLock = {
     version: 1,
     id: randomUUID(),
@@ -515,12 +525,17 @@ async function acquireLock(
     issue,
     startedAt: new Date().toISOString(),
     workerState: "idle",
+    dirtyResumePublicKey: signer.publicKey,
   };
   await writeFile(path.join(directory, "owner.json"), JSON.stringify(lock), {
     flag: "wx",
     mode: 0o600,
   });
-  return { directory, lock };
+  return {
+    directory,
+    lock,
+    dirtyResumePrivateKey: signer.privateKey,
+  };
 }
 
 async function releaseLock(directory: string, lock: LaneLock): Promise<void> {
@@ -964,11 +979,43 @@ async function runLane(
               ),
             );
       const workerRecord = path.join(owned.directory, "worker.json");
+      const workerRunId = randomUUID();
+      const capabilityPath = path.join(
+        stageDirectory,
+        "dirty-resume-capability.json",
+      );
+      if (managedDirtyResume) {
+        await writeFile(
+          capabilityPath,
+          JSON.stringify(
+            issueManagedDirtyResumeCapability(
+              {
+                version: 1,
+                issue,
+                laneNonce: metadata.nonce,
+                worktree: path.resolve(cwd),
+                role: "builder",
+                workerRunId,
+                lockId: owned.lock.id,
+                stageDirectory,
+              },
+              owned.dirtyResumePrivateKey,
+            ),
+          ),
+          { mode: 0o600, flag: "wx" },
+        );
+      }
       await writeFile(
         path.join(owned.directory, "owner.json"),
         JSON.stringify({
           ...owned.lock,
           workerState: "active",
+          ...(managedDirtyResume
+            ? {
+                activeStageDirectory: stageDirectory,
+                activeWorkerRunId: workerRunId,
+              }
+            : {}),
         }),
         { mode: 0o600 },
       );
@@ -1024,7 +1071,14 @@ async function runLane(
             ...(options.maxAiCredits === undefined
               ? {}
               : { maxAiCredits: options.maxAiCredits }),
-            ...(managedDirtyResume ? { managedDirtyResume: true } : {}),
+            ...(managedDirtyResume
+              ? {
+                  managedDirtyResume: {
+                    capabilityPath,
+                    workerRunId,
+                  },
+                }
+              : {}),
           },
           dependencies,
         );
@@ -1073,6 +1127,15 @@ async function runLane(
             mode: 0o600,
           },
         );
+        try {
+          if (managedDirtyResume) await unlink(capabilityPath);
+        } finally {
+          await writeFile(
+            path.join(owned.directory, "owner.json"),
+            JSON.stringify(owned.lock),
+            { mode: 0o600 },
+          );
+        }
       }
     }
     observe(route);

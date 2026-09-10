@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { mkdir, writeFile } from "node:fs/promises";
+import { hostname } from "node:os";
 import path from "node:path";
 import {
   BuildRecordSchema,
@@ -23,6 +24,10 @@ import {
 } from "../src/config.js";
 import { NodeProcessRunner, type ProcessRequest } from "../src/process.js";
 import { reviewRubric } from "../src/review-rubric.js";
+import {
+  createManagedDirtyResumeSigner,
+  issueManagedDirtyResumeCapability,
+} from "../src/managed-dirty-resume.js";
 import {
   cleanup,
   result,
@@ -563,13 +568,86 @@ describe("managed dirty builder continuation", () => {
       }
       throw new Error(`Unexpected request: ${request.command} ${joined}`);
     });
-    const environment = {
+    const workerRunId = "33333333-3333-4333-8333-333333333333";
+    const spoofedEnvironment: Record<string, string> = {
       AGENT_PIPELINE_MANAGED_DIRTY_RESUME: "1",
       AGENT_PIPELINE_ROLE: "builder",
       AGENT_PIPELINE_ISSUE: "25",
       AGENT_PIPELINE_LANE_NONCE: laneNonce,
       AGENT_PIPELINE_WORKTREE: root,
-      AGENT_PIPELINE_WORKER_RUN_ID: "33333333-3333-4333-8333-333333333333",
+      AGENT_PIPELINE_WORKER_RUN_ID: workerRunId,
+    };
+    await expect(
+      executeCommand(
+        ["build", "sync", "--issue", "25", "--lane-nonce", laneNonce],
+        {
+          cwd: root,
+          runner,
+          environment: spoofedEnvironment,
+          clock: { now: () => new Date("2026-09-10T16:10:00.000Z") },
+        },
+      ),
+    ).rejects.toMatchObject({ outcome: { code: "DIRTY" } });
+
+    const lockId = "55555555-5555-4555-8555-555555555555";
+    const stageDirectory = path.join(
+      root,
+      ".git",
+      "agent-pipeline",
+      "stages",
+      "25-test-stage",
+    );
+    const lockDirectory = path.join(
+      root,
+      ".git",
+      "agent-pipeline",
+      "locks",
+      "25",
+    );
+    await Promise.all([
+      mkdir(stageDirectory, { recursive: true }),
+      mkdir(lockDirectory, { recursive: true }),
+    ]);
+    const signer = createManagedDirtyResumeSigner();
+    const capabilityPath = path.join(
+      stageDirectory,
+      "dirty-resume-capability.json",
+    );
+    await writeFile(
+      path.join(lockDirectory, "owner.json"),
+      JSON.stringify({
+        version: 1,
+        id: lockId,
+        pid: process.pid,
+        hostname: hostname(),
+        issue: 25,
+        workerState: "active",
+        dirtyResumePublicKey: signer.publicKey,
+        activeStageDirectory: stageDirectory,
+        activeWorkerRunId: workerRunId,
+      }),
+    );
+    await writeFile(
+      capabilityPath,
+      JSON.stringify(
+        issueManagedDirtyResumeCapability(
+          {
+            version: 1,
+            issue: 25,
+            laneNonce,
+            worktree: root,
+            role: "builder",
+            workerRunId,
+            lockId,
+            stageDirectory,
+          },
+          signer.privateKey,
+        ),
+      ),
+    );
+    const environment = {
+      ...spoofedEnvironment,
+      AGENT_PIPELINE_DIRTY_RESUME_CAPABILITY: capabilityPath,
     };
     const command = async (args: string[]) =>
       await executeCommand(args, {

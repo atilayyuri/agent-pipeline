@@ -588,12 +588,6 @@ async function laneWorktree(
       ["branch", "--show-current"],
       role,
     );
-    const status = await git(
-      dependencies,
-      worktree,
-      ["status", "--porcelain"],
-      role,
-    );
     const root = await git(
       dependencies,
       worktree,

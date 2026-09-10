@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
+import { generateKeyPairSync, sign } from "node:crypto";
+import { createServer } from "node:net";
+import { hostname } from "node:os";
 import path from "node:path";
 import {
   BuildRecordSchema,
@@ -21,8 +24,13 @@ import {
   configToYaml,
   type PipelineConfig,
 } from "../src/config.js";
-import type { ProcessRequest } from "../src/process.js";
+import { NodeProcessRunner, type ProcessRequest } from "../src/process.js";
 import { reviewRubric } from "../src/review-rubric.js";
+import {
+  authorizeManagedDirtyResume,
+  withManagedDirtyResumeScope,
+  type ManagedDirtyResumeScope,
+} from "../src/managed-dirty-resume.js";
 import {
   cleanup,
   result,
@@ -30,7 +38,6 @@ import {
   testConfig,
   workspace,
 } from "./helpers.js";
-
 const directories: string[] = [];
 const baseSha = "b".repeat(40);
 const headSha = "a".repeat(40);
@@ -450,6 +457,397 @@ function shipRunner(
     },
   };
 }
+
+describe("managed dirty builder continuation", () => {
+  it("isolates action scopes and revokes retained asynchronous contexts", async () => {
+    const controller = new AbortController();
+    const base: Omit<ManagedDirtyResumeScope, "action"> = {
+      issue: 25,
+      laneNonce: "11111111-1111-4111-8111-111111111111",
+      worktree: "/worktree",
+      role: "builder" as const,
+      workerRunId: "33333333-3333-4333-8333-333333333333",
+      stageDirectory: "/stage",
+      signal: controller.signal,
+    };
+    const expected = {
+      action: "sync" as const,
+      issue: 25,
+      laneNonce: base.laneNonce,
+      worktree: base.worktree,
+      role: "builder" as const,
+    };
+    let retained: (() => boolean) | undefined;
+    await withManagedDirtyResumeScope({ ...base, action: "sync" }, () => {
+      expect(authorizeManagedDirtyResume(expected)).toBe(true);
+      expect(
+        authorizeManagedDirtyResume({ ...expected, action: "prepare" }),
+      ).toBe(false);
+      expect(authorizeManagedDirtyResume({ ...expected, issue: 26 })).toBe(
+        false,
+      );
+      expect(
+        authorizeManagedDirtyResume({ ...expected, laneNonce: "other" }),
+      ).toBe(false);
+      expect(
+        authorizeManagedDirtyResume({ ...expected, worktree: "/other" }),
+      ).toBe(false);
+      retained = () => authorizeManagedDirtyResume(expected);
+      return Promise.resolve();
+    });
+    const wrongRoleScope = {
+      ...base,
+      action: "sync",
+      role: "reviewer",
+    } as unknown as ManagedDirtyResumeScope;
+    await withManagedDirtyResumeScope(wrongRoleScope, () =>
+      Promise.resolve(
+        expect(authorizeManagedDirtyResume(expected)).toBe(false),
+      ),
+    );
+    expect(authorizeManagedDirtyResume(expected)).toBe(false);
+    expect(retained!()).toBe(false);
+    controller.abort();
+    await withManagedDirtyResumeScope({ ...base, action: "sync" }, () =>
+      Promise.resolve(
+        expect(authorizeManagedDirtyResume(expected)).toBe(false),
+      ),
+    );
+    const concurrent = await Promise.all([
+      withManagedDirtyResumeScope(
+        {
+          ...base,
+          action: "sync",
+          signal: new AbortController().signal,
+        },
+        () => Promise.resolve(authorizeManagedDirtyResume(expected)),
+      ),
+      withManagedDirtyResumeScope(
+        { ...base, action: "prepare", signal: new AbortController().signal },
+        () => Promise.resolve(authorizeManagedDirtyResume(expected)),
+      ),
+    ]);
+    expect(concurrent).toEqual([true, false]);
+  });
+
+  it("resumes a matching dirty lane through sync, preparation, commit, verification, and publication", async () => {
+    const root = await workspace("managed-dirty-builder");
+    directories.push(root);
+    const nodeRunner = new NodeProcessRunner();
+    const config = policyConfig({ commands: {} });
+    const laneNonce = "11111111-1111-4111-8111-111111111111";
+    const tokenNonce = "22222222-2222-4222-8222-222222222222";
+    const branch = `agent-pipeline/issue-25-${laneNonce.slice(0, 8)}`;
+    const git = async (args: string[]) => {
+      const response = await nodeRunner.run({
+        command: "git",
+        args,
+        cwd: root,
+      });
+      if (response.exitCode !== 0) throw new Error(response.stderr);
+      return response.stdout.trim();
+    };
+    await git(["init", "--quiet", "--initial-branch=main"]);
+    await git(["config", "user.name", "Fixture"]);
+    await git(["config", "user.email", "fixture@example.invalid"]);
+    await git(["remote", "add", "origin", "https://github.com/owner/repo.git"]);
+    await writeFile(
+      path.join(root, ".agent-pipeline.yml"),
+      configToYaml(config),
+    );
+    await git(["add", ".agent-pipeline.yml"]);
+    await git(["commit", "--quiet", "--message", "trusted base"]);
+    const base = await git(["rev-parse", "HEAD"]);
+    await git(["switch", "--quiet", "--create", branch]);
+    await mkdir(path.join(root, "src"));
+    await writeFile(
+      path.join(root, "src", "resumed.ts"),
+      "export const resumed = true;\n",
+    );
+    const claim = ClaimRecordSchema.parse({
+      version: 2,
+      kind: "claim",
+      action: "acquire",
+      issue: 25,
+      actor: "builder",
+      laneNonce,
+      tokenNonce,
+      createdAt: "2026-09-10T16:00:00.000Z",
+      expiresAt: "2026-09-10T16:15:00.000Z",
+      policySha: base,
+      configDigest: configDigest(config),
+    });
+    const runner = new RoutingRunner(async (request) => {
+      const args = request.args ?? [];
+      if (request.command === "git") {
+        if (args[0] === "fetch" || args[0] === "push") return result();
+        if (args[0] === "ls-remote") {
+          return result(
+            `${await git(["rev-parse", "HEAD"])}\trefs/heads/${branch}\n`,
+          );
+        }
+        return await nodeRunner.run(request);
+      }
+      const joined = args.join(" ");
+      if (joined === "api repos/owner/repo") {
+        return result(JSON.stringify({ default_branch: "main" }));
+      }
+      if (joined === "api repos/owner/repo/commits/main") {
+        return result(JSON.stringify({ sha: base }));
+      }
+      if (
+        joined ===
+        `api repos/owner/repo/contents/.agent-pipeline.yml?ref=${base}`
+      ) {
+        return result(
+          JSON.stringify({
+            type: "file",
+            encoding: "base64",
+            content: Buffer.from(configToYaml(config)).toString("base64"),
+            sha: "e".repeat(40),
+          }),
+        );
+      }
+      if (joined === "api user") {
+        return result(JSON.stringify({ login: "builder", id: 25 }));
+      }
+      if (joined === "api repos/owner/repo/issues/25") {
+        return result(
+          JSON.stringify({
+            number: 25,
+            title: "Resume work",
+            body: "",
+            state: "open",
+            user: { login: "operator" },
+            labels: ["status:claimed"],
+          }),
+        );
+      }
+      if (
+        joined ===
+        "api --paginate --slurp repos/owner/repo/issues/25/comments?per_page=100"
+      ) {
+        return result(
+          JSON.stringify([
+            [
+              {
+                id: 1,
+                body: encodeArtifact("claim", claim),
+                created_at: claim.createdAt,
+                user: { login: "builder" },
+              },
+            ],
+          ]),
+        );
+      }
+      throw new Error(`Unexpected request: ${request.command} ${joined}`);
+    });
+    const workerRunId = "33333333-3333-4333-8333-333333333333";
+    const spoofedEnvironment: Record<string, string> = {
+      AGENT_PIPELINE_MANAGED_DIRTY_RESUME: "1",
+      AGENT_PIPELINE_ROLE: "builder",
+      AGENT_PIPELINE_ISSUE: "25",
+      AGENT_PIPELINE_LANE_NONCE: laneNonce,
+      AGENT_PIPELINE_WORKTREE: root,
+      AGENT_PIPELINE_WORKER_RUN_ID: workerRunId,
+    };
+    await expect(
+      executeCommand(
+        ["build", "sync", "--issue", "25", "--lane-nonce", laneNonce],
+        {
+          cwd: root,
+          runner,
+          environment: spoofedEnvironment,
+          clock: { now: () => new Date("2026-09-10T16:10:00.000Z") },
+        },
+      ),
+    ).rejects.toMatchObject({ outcome: { code: "DIRTY" } });
+
+    const lockId = "55555555-5555-4555-8555-555555555555";
+    const stageDirectory = path.join(
+      root,
+      ".git",
+      "agent-pipeline",
+      "stages",
+      "25-test-stage",
+    );
+    const lockDirectory = path.join(
+      root,
+      ".git",
+      "agent-pipeline",
+      "locks",
+      "25",
+    );
+    await Promise.all([
+      mkdir(stageDirectory, { recursive: true }),
+      mkdir(lockDirectory, { recursive: true }),
+    ]);
+    const signer = generateKeyPairSync("ed25519");
+    const forgedClaims = {
+      version: 1,
+      issue: 25,
+      laneNonce,
+      worktree: root,
+      role: "builder" as const,
+      workerRunId,
+      lockId,
+      stageDirectory,
+    };
+    const capabilityPath = path.join(
+      stageDirectory,
+      "dirty-resume-capability.json",
+    );
+    await writeFile(
+      path.join(lockDirectory, "owner.json"),
+      JSON.stringify({
+        version: 1,
+        id: lockId,
+        pid: process.pid,
+        hostname: hostname(),
+        issue: 25,
+        workerState: "active",
+        dirtyResumePublicKey: signer.publicKey
+          .export({ type: "spki", format: "pem" })
+          .toString(),
+        activeStageDirectory: stageDirectory,
+        activeWorkerRunId: workerRunId,
+      }),
+    );
+    await writeFile(
+      capabilityPath,
+      JSON.stringify({
+        claims: forgedClaims,
+        signature: sign(
+          null,
+          Buffer.from(JSON.stringify(forgedClaims)),
+          signer.privateKey,
+        ).toString("base64"),
+      }),
+    );
+    const forgedEnvironment = {
+      ...spoofedEnvironment,
+      AGENT_PIPELINE_DIRTY_RESUME_CAPABILITY: capabilityPath,
+    };
+    await expect(
+      executeCommand(
+        ["build", "sync", "--issue", "25", "--lane-nonce", laneNonce],
+        {
+          cwd: root,
+          runner,
+          environment: forgedEnvironment,
+          clock: { now: () => new Date("2026-09-10T16:10:00.000Z") },
+        },
+      ),
+    ).rejects.toMatchObject({ outcome: { code: "DIRTY" } });
+
+    let fakeBrokerConnections = 0;
+    const fakeBroker = createServer((socket) => {
+      fakeBrokerConnections += 1;
+      socket.end('{"authorized":true}\n');
+    });
+    await new Promise<void>((resolve, reject) => {
+      fakeBroker.once("error", reject);
+      fakeBroker.listen(0, "127.0.0.1", resolve);
+    });
+    const fakeBrokerAddress = fakeBroker.address();
+    if (fakeBrokerAddress === null || typeof fakeBrokerAddress === "string") {
+      throw new Error("Fake broker did not bind to TCP");
+    }
+    const environment = {
+      ...spoofedEnvironment,
+      AGENT_PIPELINE_STAGE_DIRECTORY: stageDirectory,
+      AGENT_PIPELINE_DIRTY_RESUME_ENDPOINT: `127.0.0.1:${fakeBrokerAddress.port}`,
+      AGENT_PIPELINE_DIRTY_RESUME_TOKEN: "attacker-controlled-token",
+    };
+    const command = async (args: string[]) =>
+      await executeCommand(args, {
+        cwd: root,
+        runner,
+        environment,
+        clock: { now: () => new Date("2026-09-10T16:10:00.000Z") },
+      });
+    try {
+      await expect(
+        command(["build", "sync", "--issue", "25", "--lane-nonce", laneNonce]),
+      ).rejects.toMatchObject({ outcome: { code: "DIRTY" } });
+      expect(fakeBrokerConnections).toBe(0);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        fakeBroker.close((error) => {
+          if (error === undefined) resolve();
+          else reject(error);
+        });
+      });
+    }
+
+    const scope = {
+      issue: 25,
+      laneNonce,
+      worktree: root,
+      role: "builder" as const,
+      workerRunId,
+      stageDirectory,
+      signal: new AbortController().signal,
+    };
+
+    await expect(
+      withManagedDirtyResumeScope(
+        { ...scope, action: "sync" },
+        async () =>
+          await command([
+            "build",
+            "sync",
+            "--issue",
+            "25",
+            "--lane-nonce",
+            laneNonce,
+          ]),
+      ),
+    ).resolves.toMatchObject({ data: { branch, idempotent: true } });
+    await expect(
+      withManagedDirtyResumeScope(
+        { ...scope, action: "prepare" },
+        async () =>
+          await command([
+            "build",
+            "prepare",
+            "--issue",
+            "25",
+            "--lane-nonce",
+            laneNonce,
+          ]),
+      ),
+    ).resolves.toMatchObject({ data: { branch, sha: base } });
+    await expect(
+      command([
+        "build",
+        "commit",
+        "--issue",
+        "25",
+        "--lane-nonce",
+        laneNonce,
+        "--paths",
+        "src/resumed.ts",
+        "--message",
+        "Resume dirty builder worktree",
+      ]),
+    ).resolves.toMatchObject({ data: { paths: ["src/resumed.ts"] } });
+    const verification = await command([
+      "verify",
+      "commands",
+      "--issue",
+      "25",
+      "--lane-nonce",
+      laneNonce,
+    ]);
+    expect(verification).toMatchObject({
+      data: { evidence: { issue: 25, commands: [] } },
+    });
+    await expect(
+      command(["build", "push", "--issue", "25", "--lane-nonce", laneNonce]),
+    ).resolves.toMatchObject({ data: { branch } });
+  });
+});
 
 describe("trusted evidence policy", () => {
   it("does not let shared-login worker identity satisfy an independent human gate", async () => {

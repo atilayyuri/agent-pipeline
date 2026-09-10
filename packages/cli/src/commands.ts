@@ -1,5 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { access, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import {
+  access,
+  mkdir,
+  readFile,
+  readdir,
+  realpath,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import {
   BuildRecordSchema,
@@ -89,6 +96,7 @@ import {
 } from "./policy.js";
 import { OutcomeError, success, type Outcome } from "./outcome.js";
 import type { ProcessRunner } from "./process.js";
+import { authorizeManagedDirtyResume } from "./managed-dirty-resume.js";
 
 export interface CommandEnvironment {
   cwd: string;
@@ -1720,7 +1728,7 @@ async function assertBuildReady(
   issueNumber: number,
   laneNonce: string,
   prNumber?: number,
-  mode: "clean" | "dirty" | "sync" = "clean",
+  mode: "clean" | "dirty" | "sync" | "resume" = "clean",
 ): Promise<{
   policy: TrustedPolicy;
   github: GitHubAdapter;
@@ -1730,7 +1738,29 @@ async function assertBuildReady(
   branch: string;
   claim: ReturnType<typeof resolveLiveClaims>[number];
 }> {
-  if (mode !== "dirty") await commandContext.git.assertClean();
+  if (mode === "clean") {
+    await commandContext.git.assertClean();
+  } else if (
+    (mode === "sync" || mode === "resume") &&
+    !(await commandContext.git.isClean())
+  ) {
+    const root = await commandContext.git.root();
+    if (
+      !authorizeManagedDirtyResume({
+        action: mode === "sync" ? "sync" : "prepare",
+        issue: issueNumber,
+        laneNonce,
+        worktree: await realpath(root),
+        role: "builder",
+      })
+    ) {
+      throw new OutcomeError(
+        "DIRTY",
+        "Dirty worktrees may resume only through their matching managed builder stage",
+      );
+    }
+  }
+  if (mode === "resume") await commandContext.git.assertNoOperation();
   const githubAdapter = await github(commandContext);
   const policy =
     prNumber === undefined
@@ -2009,12 +2039,30 @@ async function commandBuildSync(
     );
   }
   await assertPolicyCurrent(ready.github, ready.policy);
-  const merged = await commandContext.git.mergeTrustedBase(
+  const containsTrustedBase = await commandContext.git.isAncestor(
     ready.policy.commitSha,
-    ready,
-    identity,
+    ready.sha,
   );
-  const observed = await assertBuildReady(commandContext, issue, laneNonce, pr);
+  if (!containsTrustedBase && !(await commandContext.git.isClean())) {
+    throw new OutcomeError(
+      "DIRTY",
+      "Dirty managed worktrees can resume synchronization only when they already contain the trusted base",
+    );
+  }
+  const merged = containsTrustedBase
+    ? { sha: ready.sha, idempotent: true }
+    : await commandContext.git.mergeTrustedBase(
+        ready.policy.commitSha,
+        ready,
+        identity,
+      );
+  const observed = await assertBuildReady(
+    commandContext,
+    issue,
+    laneNonce,
+    pr,
+    "sync",
+  );
   if (
     observed.sha !== merged.sha ||
     observed.branch !== ready.branch ||
@@ -2054,6 +2102,7 @@ async function commandBuildPrepare(
     option(parsed, "pr") === undefined
       ? undefined
       : integerOption(parsed, "pr"),
+    "resume",
   );
   return success("Build preparation checks passed", {
     issue: ready.issue.number,

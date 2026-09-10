@@ -27,6 +27,7 @@ async function fixture(
     delay?: number;
     fail?: number;
     noProgress?: number;
+    progressAfter?: number;
     review?: boolean;
     barrier?: number;
   } = {},
@@ -65,7 +66,12 @@ const record = (event) => appendFileSync(${JSON.stringify(log)}, JSON.stringify(
 })+'\\n');
 record('start');
 const begin = () => setTimeout(() => {
-  if(issue!==${options.noProgress ?? -1}) writeFileSync(${JSON.stringify(path.join(root, ".git"))}+'/'+issue+'-'+role, 'done');
+  const attempts = readFileSync(${JSON.stringify(log)}, 'utf8')
+    .trim()
+    .split('\\n')
+    .map(JSON.parse)
+    .filter(event => event.event === 'start' && event.issue === issue).length;
+  if(issue!==${options.noProgress ?? -1} || attempts > ${options.progressAfter ?? Number.MAX_SAFE_INTEGER}) writeFileSync(${JSON.stringify(path.join(root, ".git"))}+'/'+issue+'-'+role, 'done');
   record('end');
   process.exit(issue===${options.fail ?? -1}?1:0);
 },${options.delay ?? 120});
@@ -161,6 +167,15 @@ if (${options.barrier ?? 0} > 1) {
           directory,
           diffFile,
         });
+      }
+      if (argv[0] === "build" && argv[1] === "prepare") {
+        return success("prepared", {
+          issue,
+          untrustedContract: { title: "Fixture issue", body: "Fixture body" },
+        });
+      }
+      if (argv[0] === "build" && argv[1] === "sync") {
+        return success("synchronized", { issue });
       }
       return success("checked");
     },
@@ -361,8 +376,11 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     expect(result.workerCount).toBe(1);
   });
 
-  it("rereads a resumed lane and reuses only its clean matching managed worktree", async () => {
-    const { dependencies } = await fixture({ noProgress: 1 });
+  it("preflights a resumed dirty lane before launching its matching builder", async () => {
+    const { dependencies, calls } = await fixture({
+      noProgress: 1,
+      progressAfter: 2,
+    });
     const first = await operateRun(
       { issues: [1], runtime: "claude" },
       dependencies,
@@ -381,11 +399,53 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
       { issues: [1], runtime: "claude" },
       dependencies,
     );
-    expect(third.lanes[0]?.reason).toBe("DIRTY");
-    expect(third.workerCount).toBe(0);
+    expect(third.lanes[0]?.status).toBe("completed");
+    expect(third.workerCount).toBe(1);
+    const preflights = calls
+      .filter((call) => call.argv[0] === "build")
+      .map((call) => call.argv[1]);
+    expect(preflights).toEqual(["sync", "prepare"]);
     expect(await readFile(path.join(worktree, "tracked.txt"), "utf8")).toBe(
       "preserve interrupted edits\n",
     );
+  });
+
+  it("does not launch a dirty worker when preparation preflight fails", async () => {
+    const { dependencies, log, calls } = await fixture({
+      noProgress: 1,
+      progressAfter: 2,
+    });
+    const first = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    const worktree = first.lanes[0]!.worktrees[0]!;
+    await writeFile(path.join(worktree, "tracked.txt"), "dirty\n");
+    const execute = dependencies.execute;
+    dependencies.execute = (argv, scope) =>
+      argv[0] === "build" && argv[1] === "prepare"
+        ? Promise.reject(new OutcomeError("BLOCKED", "preflight failed"))
+        : execute(argv, scope);
+    const startsBefore = (await readFile(log, "utf8")).match(
+      /"event":"start"/g,
+    )?.length;
+    const result = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    expect(result.lanes[0]?.reason).toBe("BLOCKED");
+    expect(
+      (await readFile(log, "utf8")).match(/"event":"start"/g)?.length,
+    ).toBe(startsBefore);
+    const renewalsAfterFailure = calls.filter(
+      (call) => call.argv[0] === "claim" && call.argv[1] === "renew",
+    ).length;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(
+      calls.filter(
+        (call) => call.argv[0] === "claim" && call.argv[1] === "renew",
+      ),
+    ).toHaveLength(renewalsAfterFailure);
   });
 
   it("prevents duplicate workers across concurrent manager invocations", async () => {

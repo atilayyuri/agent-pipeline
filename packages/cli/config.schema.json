@@ -52,6 +52,14 @@
               "minLength": 1
             }
           },
+          "paths": {
+            "minItems": 1,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
           "timeoutSeconds": {
             "default": 900,
             "type": "integer",
@@ -115,6 +123,7 @@
       },
       "required": [
         "run",
+        "paths",
         "allowNetwork",
         "allowLifecycleScripts"
       ],

@@ -2121,13 +2121,14 @@ async function commandBuildPrepare(
     });
   }
   const marker = await worktreeSetupMarker(commandContext, ready);
+  const inputsDigest = await worktreeSetupInputsDigest(commandContext, ready);
   let prepared = false;
   try {
     const recorded = JSON.parse(await readFile(marker, "utf8")) as unknown;
     prepared =
       recorded !== null &&
       typeof recorded === "object" &&
-      (recorded as Record<string, unknown>).sha === ready.sha &&
+      (recorded as Record<string, unknown>).inputsDigest === inputsDigest &&
       (recorded as Record<string, unknown>).policySha ===
         ready.policy.commitSha &&
       (recorded as Record<string, unknown>).configDigest ===
@@ -2166,7 +2167,7 @@ async function commandBuildPrepare(
     await writeFile(
       marker,
       `${JSON.stringify({
-        sha: ready.sha,
+        inputsDigest,
         policySha: ready.policy.commitSha,
         configDigest: ready.policy.configDigest,
       })}\n`,
@@ -2198,8 +2199,19 @@ async function worktreeSetupMarker(
 ): Promise<string> {
   return commandContext.git.statePath(
     "worktree-setup",
-    `${ready.policy.commitSha}-${ready.sha}-${ready.policy.configDigest}.json`,
+    `${ready.policy.commitSha}-${ready.policy.configDigest}.json`,
   );
+}
+
+async function worktreeSetupInputsDigest(
+  commandContext: CommandContext,
+  ready: Pick<Awaited<ReturnType<typeof assertBuildReady>>, "policy" | "sha">,
+): Promise<string> {
+  const paths = ready.policy.config.worktreeSetup?.paths ?? [];
+  const entries = (await commandContext.git.treeEntries(ready.sha)).filter(
+    (entry) => matchesAny(paths, entry.slice(entry.indexOf("\t") + 1)),
+  );
+  return digest(entries.join("\n"));
 }
 
 async function isWorktreePrepared(
@@ -2207,12 +2219,13 @@ async function isWorktreePrepared(
   ready: Pick<Awaited<ReturnType<typeof assertBuildReady>>, "policy" | "sha">,
 ): Promise<boolean> {
   const marker = await worktreeSetupMarker(commandContext, ready);
+  const inputsDigest = await worktreeSetupInputsDigest(commandContext, ready);
   try {
     const recorded = JSON.parse(await readFile(marker, "utf8")) as unknown;
     return (
       recorded !== null &&
       typeof recorded === "object" &&
-      (recorded as Record<string, unknown>).sha === ready.sha &&
+      (recorded as Record<string, unknown>).inputsDigest === inputsDigest &&
       (recorded as Record<string, unknown>).policySha ===
         ready.policy.commitSha &&
       (recorded as Record<string, unknown>).configDigest ===

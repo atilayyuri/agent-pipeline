@@ -320,6 +320,7 @@ describe("real CLI local delivery", () => {
           "-e",
           "require('node:fs').mkdirSync('node_modules',{recursive:true});require('node:fs').writeFileSync('node_modules/.prepared','ready')",
         ],
+        paths: [".gitignore"],
         timeoutSeconds: 30,
         allowNetwork: false,
         allowLifecycleScripts: false,

@@ -56,6 +56,7 @@ describe("configuration", () => {
         ...config,
         worktreeSetup: {
           run: ["tool", "setup"],
+          paths: ["lockfile"],
           allowNetwork: false,
           allowLifecycleScripts: false,
         },

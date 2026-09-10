@@ -19,6 +19,7 @@ const commandSchema = z
 const worktreeSetupSchema = z
   .object({
     run: z.array(z.string().min(1)).min(1),
+    paths: z.array(z.string().min(1)).min(1),
     timeoutSeconds: z.number().int().positive().max(86_400).default(900),
     allowNetwork: z.boolean(),
     allowLifecycleScripts: z.boolean(),

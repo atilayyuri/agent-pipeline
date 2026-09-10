@@ -1,5 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { access, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import {
+  access,
+  lstat,
+  mkdir,
+  readFile,
+  readdir,
+  realpath,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import {
   BuildRecordSchema,
@@ -1720,7 +1728,7 @@ async function assertBuildReady(
   issueNumber: number,
   laneNonce: string,
   prNumber?: number,
-  mode: "clean" | "dirty" | "sync" = "clean",
+  mode: "clean" | "dirty" | "prepare" | "sync" = "clean",
 ): Promise<{
   policy: TrustedPolicy;
   github: GitHubAdapter;
@@ -1730,7 +1738,10 @@ async function assertBuildReady(
   branch: string;
   claim: ReturnType<typeof resolveLiveClaims>[number];
 }> {
-  if (mode !== "dirty") await commandContext.git.assertClean();
+  const clean = await commandContext.git.isClean();
+  if (!clean && mode !== "dirty" && mode !== "prepare" && mode !== "sync") {
+    await commandContext.git.assertClean();
+  }
   const githubAdapter = await github(commandContext);
   const policy =
     prNumber === undefined
@@ -1784,6 +1795,17 @@ async function assertBuildReady(
   if (branch === "" || branch === policy.refName) {
     throw new OutcomeError("BLOCKED", "Build requires a non-default branch");
   }
+  if (!clean && (mode === "prepare" || mode === "sync")) {
+    await assertManagedDirtyBuild(
+      commandContext,
+      issueNumber,
+      laneNonce,
+      githubAdapter.repository,
+      policy.commitSha,
+      sha,
+      branch,
+    );
+  }
   return {
     policy,
     github: githubAdapter,
@@ -1793,6 +1815,113 @@ async function assertBuildReady(
     branch,
     claim: claims[0],
   };
+}
+
+async function assertManagedDirtyBuild(
+  commandContext: CommandContext,
+  issue: number,
+  laneNonce: string,
+  repository: string,
+  policySha: string,
+  headSha: string,
+  branch: string,
+): Promise<void> {
+  const environment = commandContext.environment ?? process.env;
+  const runId = environment.AGENT_PIPELINE_WORKER_RUN_ID;
+  const configuredWorktree = environment.AGENT_PIPELINE_WORKTREE;
+  if (
+    environment.AGENT_PIPELINE_ROLE !== "builder" ||
+    environment.AGENT_PIPELINE_ISSUE !== String(issue) ||
+    environment.AGENT_PIPELINE_LANE_NONCE !== laneNonce ||
+    configuredWorktree === undefined ||
+    runId === undefined ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+      runId,
+    )
+  ) {
+    throw new OutcomeError(
+      "DIRTY",
+      "Dirty build continuation requires its matching managed builder worker",
+    );
+  }
+  const [cwd, root, worktree] = await Promise.all([
+    realpath(commandContext.cwd),
+    realpath(await commandContext.git.root()),
+    realpath(configuredWorktree),
+  ]);
+  if (cwd !== root || cwd !== worktree) {
+    throw new OutcomeError(
+      "CONFLICT",
+      "Managed dirty build worktree identity does not match",
+    );
+  }
+  const metadataFile = path.join(
+    await commandContext.git.commonDirectory(),
+    "agent-pipeline",
+    "lanes",
+    `${issue}.json`,
+  );
+  const info = await lstat(metadataFile);
+  if (!info.isFile() || info.isSymbolicLink()) {
+    throw new OutcomeError(
+      "CONFLICT",
+      "Managed lane metadata must be a regular file",
+    );
+  }
+  let metadata: unknown;
+  try {
+    metadata = JSON.parse(await readFile(metadataFile, "utf8")) as unknown;
+  } catch {
+    throw new OutcomeError("MALFORMED", "Managed lane metadata is unreadable");
+  }
+  if (
+    metadata === null ||
+    typeof metadata !== "object" ||
+    Array.isArray(metadata)
+  ) {
+    throw new OutcomeError("MALFORMED", "Managed lane metadata is invalid");
+  }
+  const lane = metadata as Record<string, unknown>;
+  if (
+    lane.version !== 1 ||
+    lane.repository !== repository ||
+    lane.issue !== issue ||
+    lane.nonce !== laneNonce ||
+    lane.branch !== branch ||
+    lane.worktree !== worktree ||
+    lane.baseSha !== policySha ||
+    (lane.mode !== undefined && lane.mode !== "build")
+  ) {
+    throw new OutcomeError(
+      "CONFLICT",
+      "Managed lane metadata does not match this dirty build",
+    );
+  }
+  await commandContext.git.assertNoOperation();
+  if (!(await commandContext.git.isAncestor(policySha, headSha))) {
+    throw new OutcomeError(
+      "MOVED",
+      "Dirty builder head is not descended from its trusted base",
+    );
+  }
+  const changed = await commandContext.git.dirtyPaths();
+  if (
+    changed.length === 0 ||
+    changed.some(
+      (file) =>
+        file.includes("\0") ||
+        path.isAbsolute(file) ||
+        path
+          .relative(worktree, path.resolve(worktree, file))
+          .split(path.sep)
+          .includes(".."),
+    )
+  ) {
+    throw new OutcomeError(
+      "CONFLICT",
+      "Dirty managed worktree contains changes outside its repository scope",
+    );
+  }
 }
 
 async function commandBuildCommit(
@@ -2013,6 +2142,7 @@ async function commandBuildSync(
     ready.policy.commitSha,
     ready,
     identity,
+    !(await commandContext.git.isClean()),
   );
   const observed = await assertBuildReady(commandContext, issue, laneNonce, pr);
   if (
@@ -2054,6 +2184,7 @@ async function commandBuildPrepare(
     option(parsed, "pr") === undefined
       ? undefined
       : integerOption(parsed, "pr"),
+    "prepare",
   );
   return success("Build preparation checks passed", {
     issue: ready.issue.number,

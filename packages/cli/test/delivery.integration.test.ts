@@ -144,10 +144,14 @@ process.exit(result.status ?? 1);
     >;
     await writeFile(statePath, JSON.stringify({ ...current, ...values }));
   };
-  const cliAt = (cwd: string, ...args: string[]) => {
+  const cliAtWithEnv = (
+    cwd: string,
+    extraEnv: Record<string, string>,
+    ...args: string[]
+  ) => {
     const result = spawnSync(process.execPath, [entrypoint, ...args], {
       cwd,
-      env,
+      env: { ...env, ...extraEnv },
       encoding: "utf8",
       timeout: 30_000,
     });
@@ -165,6 +169,8 @@ process.exit(result.status ?? 1);
       );
     }
   };
+  const cliAt = (cwd: string, ...args: string[]) =>
+    cliAtWithEnv(cwd, {}, ...args);
   const cli = (...args: string[]) => cliAt(repo, ...args);
   const acquired = cli(
     "claim",
@@ -183,6 +189,7 @@ process.exit(result.status ?? 1);
     git,
     cli,
     cliAt,
+    cliAtWithEnv,
     update,
     statePath,
     baseSha,
@@ -444,6 +451,80 @@ describe("real CLI local delivery", () => {
     });
     expect(f.git("rev-parse", "MERGE_HEAD")).toBe(foreign);
     expect(f.git("rev-parse", "HEAD")).toBe(before);
+  }, 60_000);
+
+  it("continues an authenticated managed dirty lane through sync, prepare and commit", async () => {
+    const f = await fixture(
+      {},
+      path.resolve("test/fixtures/dispatch-main.mjs"),
+    );
+    const branch = `agent-pipeline/issue-9-${nonce.slice(0, 8)}`;
+    f.git("branch", "--move", branch);
+    const lanes = path.join(f.repo, ".git", "agent-pipeline", "lanes");
+    await mkdir(lanes, { recursive: true });
+    await writeFile(
+      path.join(lanes, "9.json"),
+      JSON.stringify({
+        version: 1,
+        repository: "owner/repo",
+        issue: 9,
+        nonce,
+        branch,
+        worktree: f.repo,
+        baseSha: f.baseSha,
+        mode: "build",
+      }),
+    );
+    await writeFile(path.join(f.repo, "src/main.txt"), "continued work\n");
+    const managed = {
+      AGENT_PIPELINE_ROLE: "builder",
+      AGENT_PIPELINE_WORKER_RUN_ID:
+        "44444444-4444-4444-8444-444444444444",
+      AGENT_PIPELINE_ISSUE: "9",
+      AGENT_PIPELINE_LANE_NONCE: nonce,
+      AGENT_PIPELINE_WORKTREE: f.repo,
+    };
+    expect(
+      f.cliAtWithEnv(
+        f.repo,
+        managed,
+        "build",
+        "sync",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        nonce,
+      ),
+    ).toMatchObject({ ok: true, data: { idempotent: true } });
+    expect(
+      f.cliAtWithEnv(
+        f.repo,
+        managed,
+        "build",
+        "prepare",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        nonce,
+      ),
+    ).toMatchObject({ ok: true });
+    expect(
+      f.cliAtWithEnv(
+        f.repo,
+        managed,
+        "build",
+        "commit",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        nonce,
+        "--paths",
+        "src/main.txt",
+        "--message",
+        "Complete continued work",
+      ),
+    ).toMatchObject({ ok: true });
+    expect(f.git("status", "--porcelain")).toBe("");
   }, 60_000);
 
   it("honors a rejecting merge hook and restores only its own uncommitted merge", async () => {

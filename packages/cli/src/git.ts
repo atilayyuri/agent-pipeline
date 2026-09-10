@@ -39,6 +39,14 @@ export class GitAdapter {
     return await this.execute(["rev-parse", "--show-toplevel"]);
   }
 
+  async commonDirectory(): Promise<string> {
+    return await this.execute([
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-common-dir",
+    ]);
+  }
+
   async headSha(): Promise<string> {
     const sha = await this.execute(["rev-parse", "HEAD"]);
     if (!/^[0-9a-f]{40}$/.test(sha))
@@ -228,8 +236,8 @@ export class GitAdapter {
     baseSha: string,
     expected: { sha: string; branch: string },
     actor: { login: string; id: number },
+    allowDirtyIdempotent = false,
   ): Promise<{ sha: string; idempotent: boolean }> {
-    await this.assertClean();
     await this.assertNoOperation();
     if (
       (await this.headSha()) !== expected.sha ||
@@ -240,6 +248,12 @@ export class GitAdapter {
         "Owned branch changed before base synchronization",
       );
     }
+    if (
+      allowDirtyIdempotent &&
+      (await this.isAncestor(baseSha, expected.sha))
+    )
+      return { sha: expected.sha, idempotent: true };
+    await this.assertClean();
     if (await this.isAncestor(baseSha, expected.sha))
       return { sha: expected.sha, idempotent: true };
     // Not every merge strategy honors --no-overwrite-ignore for ignored files.

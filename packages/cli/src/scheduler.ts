@@ -729,12 +729,7 @@ async function laneWorktree(
       );
     }
     if (status !== "") {
-      await assertResumableBuilderWorktree(
-        dependencies,
-        route,
-        metadata,
-        role,
-      );
+      await assertResumableBuilderWorktree(dependencies, route, metadata, role);
     }
     return metadata;
   }

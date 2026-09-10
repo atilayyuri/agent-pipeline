@@ -26,7 +26,7 @@ const now = () => new Date().toISOString();
 const prJson = (pr) => ({
   ...pr,
   base: { sha: state.baseSha, ref: "main" },
-  head: { sha: pr.headSha, ref: "feature" },
+  head: { sha: pr.headSha, ref: pr.headRef ?? "feature" },
   user: { login: "builder" },
   changed_files: 1,
   additions: 1,
@@ -42,6 +42,7 @@ if (args[0] === "pr" && args[1] === "create") {
     title: option("--title"),
     body: option("--body"),
     state: "open",
+    headRef: option("--head"),
     headSha: git("rev-parse", `refs/heads/${option("--head")}`),
   };
   state.prs["7"] = pr;

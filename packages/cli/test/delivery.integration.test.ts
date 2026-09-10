@@ -553,7 +553,8 @@ process.stdout.write('{"result":"published"}\\n');
         "--runtime",
         "copilot",
       ]);
-    expect(runStage()).toMatchObject({
+    const firstStage = runStage();
+    expect(firstStage, JSON.stringify(firstStage)).toMatchObject({
       ok: true,
       data: { workerCount: 1 },
     });
@@ -564,8 +565,9 @@ process.stdout.write('{"result":"published"}\\n');
         "utf8",
       ),
     ) as { branch: string; nonce: string; worktree: string };
-    expect(await readFile(path.join(metadata.worktree, "src/main.txt"), "utf8"))
-      .toBe("managed continuation\n");
+    expect(
+      await readFile(path.join(metadata.worktree, "src/main.txt"), "utf8"),
+    ).toBe("managed continuation\n");
     expect(
       f.cliAt(
         metadata.worktree,
@@ -589,10 +591,14 @@ process.stdout.write('{"result":"published"}\\n');
       ),
     ).toMatchObject({ ok: false, code: "DIRTY" });
 
-    expect(runStage()).toMatchObject({
-      ok: true,
-      data: { workerCount: 1 },
-    });
+    const resumedStage = runStage();
+    expect(
+      resumedStage,
+      JSON.stringify({
+        resumedStage,
+        workerLog: await readFile(workerLog, "utf8"),
+      }),
+    ).toMatchObject({ ok: true, data: { workerCount: 1 } });
     const state = JSON.parse(await readFile(f.statePath, "utf8")) as {
       actor: string;
       prs: Record<
@@ -609,10 +615,7 @@ process.stdout.write('{"result":"published"}\\n');
       comment.body.includes("agent-pipeline:verification:"),
     )!;
     const build = decodeArtifact(pr.body, "build-record");
-    const evidence = decodeArtifact(
-      verificationComment.body,
-      "verification",
-    );
+    const evidence = decodeArtifact(verificationComment.body, "verification");
     const head = f.git("-C", metadata.worktree, "rev-parse", "HEAD");
     expect(pr).toMatchObject({
       headSha: head,
@@ -631,17 +634,16 @@ process.stdout.write('{"result":"published"}\\n');
     });
     expect(evidence).toMatchObject({ issue: 9, sha: head, actor: "builder" });
     expect(
-      f.git("ls-remote", f.remote, `refs/heads/${metadata.branch}`).split(
-        /\s+/,
-      )[0],
+      f
+        .git("ls-remote", f.remote, `refs/heads/${metadata.branch}`)
+        .split(/\s+/)[0],
     ).toBe(head);
     expect(f.git("-C", metadata.worktree, "status", "--porcelain")).toBe("");
     const workerRuns = (await readFile(workerLog, "utf8"))
       .trim()
       .split("\n")
       .map(
-        (line) =>
-          JSON.parse(line) as { first: boolean; authority: string[] },
+        (line) => JSON.parse(line) as { first: boolean; authority: string[] },
       );
     expect(workerRuns).toEqual([
       { first: true, authority: [] },

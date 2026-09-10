@@ -606,12 +606,8 @@ async function laneWorktree(
         "Existing managed worktree identity changed",
       );
     }
-    if (status !== "") {
-      throw new OutcomeError(
-        "DIRTY",
-        "Existing managed worktree is dirty; preserved for explicit recovery",
-      );
-    }
+    // A matching builder lane retains its scoped edits for the next managed
+    // stage. The command layer revalidates the worker-bound resume capability.
     return metadata;
   }
   try {
@@ -906,6 +902,14 @@ async function runLane(
         leaseExpiresAt = claimExpiry(acquired, metadata.nonce);
       }
       const workerRole = route.next;
+      const managedDirtyResume =
+        workerRole === "builder" &&
+        (await git(
+          dependencies,
+          cwd,
+          ["status", "--porcelain", "--untracked-files=all"],
+          "builder",
+        )) !== "";
       const beforeWorker = await readRoute(
         dependencies,
         issue,
@@ -1025,6 +1029,7 @@ async function runLane(
             ...(options.maxAiCredits === undefined
               ? {}
               : { maxAiCredits: options.maxAiCredits }),
+            ...(managedDirtyResume ? { managedDirtyResume: true } : {}),
           },
           dependencies,
         );

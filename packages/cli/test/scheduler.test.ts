@@ -361,7 +361,7 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     expect(result.workerCount).toBe(1);
   });
 
-  it("rereads a resumed lane and reuses only its clean matching managed worktree", async () => {
+  it("rereads a resumed lane and preserves dirty edits for its matching builder", async () => {
     const { dependencies } = await fixture({ noProgress: 1 });
     const first = await operateRun(
       { issues: [1], runtime: "claude" },
@@ -381,8 +381,8 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
       { issues: [1], runtime: "claude" },
       dependencies,
     );
-    expect(third.lanes[0]?.reason).toBe("DIRTY");
-    expect(third.workerCount).toBe(0);
+    expect(third.lanes[0]?.status).toBe("completed");
+    expect(third.workerCount).toBe(1);
     expect(await readFile(path.join(worktree, "tracked.txt"), "utf8")).toBe(
       "preserve interrupted edits\n",
     );

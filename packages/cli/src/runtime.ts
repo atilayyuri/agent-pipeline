@@ -44,6 +44,7 @@ export interface RuntimeWorkerRequest {
   review?: { directory: string; diffFile: string };
   namespace?: string;
   modelSelection?: ModelSelection;
+  managedDirtyResume?: boolean;
 }
 
 export interface RuntimeDependencies {
@@ -336,7 +337,8 @@ export async function runRuntimeWorker(
       (request.role !== "reviewer" ||
         request.namespace.trim() === "" ||
         request.namespace.length > 200 ||
-        /[\r\n\0]/.test(request.namespace)))
+        /[\r\n\0]/.test(request.namespace))) ||
+    (request.managedDirtyResume === true && request.role !== "builder")
   ) {
     throw new OutcomeError("INVALID_INPUT", "Invalid managed worker request");
   }
@@ -562,6 +564,9 @@ export async function runRuntimeWorker(
         request.pr === undefined ? undefined : String(request.pr),
       AGENT_PIPELINE_LANE_NONCE: request.laneNonce,
       AGENT_PIPELINE_WORKTREE: request.cwd,
+      AGENT_PIPELINE_MANAGED_DIRTY_RESUME: request.managedDirtyResume
+        ? "1"
+        : undefined,
       AGENT_PIPELINE_BUNDLE_ROOT: bundleRoot,
       AGENT_PIPELINE_REVIEW_DIRECTORY: request.review?.directory,
       AGENT_PIPELINE_REVIEW_DIFF: request.review?.diffFile,

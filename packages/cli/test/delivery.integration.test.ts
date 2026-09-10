@@ -144,10 +144,14 @@ process.exit(result.status ?? 1);
     >;
     await writeFile(statePath, JSON.stringify({ ...current, ...values }));
   };
-  const cliAt = (cwd: string, ...args: string[]) => {
+  const runCli = (
+    cwd: string,
+    args: readonly string[],
+    extraEnv: Record<string, string | undefined> = {},
+  ) => {
     const result = spawnSync(process.execPath, [entrypoint, ...args], {
       cwd,
-      env,
+      env: { ...env, ...extraEnv },
       encoding: "utf8",
       timeout: 30_000,
     });
@@ -165,6 +169,7 @@ process.exit(result.status ?? 1);
       );
     }
   };
+  const cliAt = (cwd: string, ...args: string[]) => runCli(cwd, args);
   const cli = (...args: string[]) => cliAt(repo, ...args);
   const acquired = cli(
     "claim",
@@ -183,6 +188,7 @@ process.exit(result.status ?? 1);
     git,
     cli,
     cliAt,
+    runCli,
     update,
     statePath,
     baseSha,
@@ -444,6 +450,59 @@ describe("real CLI local delivery", () => {
     });
     expect(f.git("rev-parse", "MERGE_HEAD")).toBe(foreign);
     expect(f.git("rev-parse", "HEAD")).toBe(before);
+  }, 60_000);
+
+  it("resumes matching managed dirty edits through sync, prepare, commit, verify and publish", async () => {
+    const f = await fixture(
+      {},
+      path.resolve("test/fixtures/dispatch-main.mjs"),
+    );
+    await writeFile(
+      path.join(f.repo, "src/main.txt"),
+      "resumed builder implementation\n",
+    );
+    const managedEnvironment = {
+      AGENT_PIPELINE_MANAGED_DIRTY_RESUME: "1",
+      AGENT_PIPELINE_ROLE: "builder",
+      AGENT_PIPELINE_WORKER_RUN_ID: "44444444-4444-4444-8444-444444444444",
+      AGENT_PIPELINE_ISSUE: "9",
+      AGENT_PIPELINE_LANE_NONCE: nonce,
+      AGENT_PIPELINE_WORKTREE: f.repo,
+    };
+    expect(
+      f.runCli(
+        f.repo,
+        ["build", "sync", "--issue", "9", "--lane-nonce", nonce],
+        managedEnvironment,
+      ),
+    ).toMatchObject({ ok: true });
+    expect(
+      f.runCli(
+        f.repo,
+        ["build", "prepare", "--issue", "9", "--lane-nonce", nonce],
+        managedEnvironment,
+      ),
+    ).toMatchObject({ ok: true });
+    expect(
+      f.cli(
+        "build",
+        "commit",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        nonce,
+        "--paths",
+        "src/main.txt",
+        "--message",
+        "Resume managed builder edits",
+      ),
+    ).toMatchObject({ ok: true });
+    expect(
+      f.cli("verify", "commands", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({ ok: true });
+    expect(
+      f.cli("build", "push", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({ ok: true });
   }, 60_000);
 
   it("honors a rejecting merge hook and restores only its own uncommitted merge", async () => {

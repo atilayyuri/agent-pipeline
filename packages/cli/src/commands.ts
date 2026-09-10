@@ -1720,7 +1720,7 @@ async function assertBuildReady(
   issueNumber: number,
   laneNonce: string,
   prNumber?: number,
-  mode: "clean" | "dirty" | "sync" = "clean",
+  mode: "clean" | "dirty" | "sync" | "resume" = "clean",
 ): Promise<{
   policy: TrustedPolicy;
   github: GitHubAdapter;
@@ -1730,7 +1730,34 @@ async function assertBuildReady(
   branch: string;
   claim: ReturnType<typeof resolveLiveClaims>[number];
 }> {
-  if (mode !== "dirty") await commandContext.git.assertClean();
+  if (mode === "clean") {
+    await commandContext.git.assertClean();
+  } else if (
+    (mode === "sync" || mode === "resume") &&
+    !(await commandContext.git.isClean())
+  ) {
+    const environment = commandContext.environment ?? process.env;
+    const root = await commandContext.git.root();
+    const workerRunId = environment.AGENT_PIPELINE_WORKER_RUN_ID;
+    if (
+      environment.AGENT_PIPELINE_MANAGED_DIRTY_RESUME !== "1" ||
+      environment.AGENT_PIPELINE_ROLE !== "builder" ||
+      environment.AGENT_PIPELINE_ISSUE !== String(issueNumber) ||
+      environment.AGENT_PIPELINE_LANE_NONCE !== laneNonce ||
+      environment.AGENT_PIPELINE_WORKTREE === undefined ||
+      !path.isAbsolute(environment.AGENT_PIPELINE_WORKTREE) ||
+      path.resolve(environment.AGENT_PIPELINE_WORKTREE) !==
+        path.resolve(root) ||
+      workerRunId === undefined ||
+      !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(workerRunId)
+    ) {
+      throw new OutcomeError(
+        "DIRTY",
+        "Dirty worktrees may resume only through their matching managed builder stage",
+      );
+    }
+  }
+  if (mode === "resume") await commandContext.git.assertNoOperation();
   const githubAdapter = await github(commandContext);
   const policy =
     prNumber === undefined
@@ -2014,7 +2041,13 @@ async function commandBuildSync(
     ready,
     identity,
   );
-  const observed = await assertBuildReady(commandContext, issue, laneNonce, pr);
+  const observed = await assertBuildReady(
+    commandContext,
+    issue,
+    laneNonce,
+    pr,
+    "sync",
+  );
   if (
     observed.sha !== merged.sha ||
     observed.branch !== ready.branch ||
@@ -2054,6 +2087,7 @@ async function commandBuildPrepare(
     option(parsed, "pr") === undefined
       ? undefined
       : integerOption(parsed, "pr"),
+    "resume",
   );
   return success("Build preparation checks passed", {
     issue: ready.issue.number,

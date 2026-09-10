@@ -462,15 +462,27 @@ describe("managed dirty builder continuation", () => {
     const tokenNonce = "22222222-2222-4222-8222-222222222222";
     const branch = `agent-pipeline/issue-25-${laneNonce.slice(0, 8)}`;
     const git = async (args: string[]) => {
-      const response = await nodeRunner.run({ command: "git", args, cwd: root });
+      const response = await nodeRunner.run({
+        command: "git",
+        args,
+        cwd: root,
+      });
       if (response.exitCode !== 0) throw new Error(response.stderr);
       return response.stdout.trim();
     };
     await git(["init", "--quiet", "--initial-branch=main"]);
     await git(["config", "user.name", "Fixture"]);
     await git(["config", "user.email", "fixture@example.invalid"]);
-    await git(["remote", "add", "origin", "https://github.com/owner/repo.git"]);
-    await writeFile(path.join(root, ".agent-pipeline.yml"), configToYaml(config));
+    await git([
+      "remote",
+      "add",
+      "origin",
+      "https://github.com/owner/repo.git",
+    ]);
+    await writeFile(
+      path.join(root, ".agent-pipeline.yml"),
+      configToYaml(config),
+    );
     await git(["add", ".agent-pipeline.yml"]);
     await git(["commit", "--quiet", "--message", "trusted base"]);
     const base = await git(["rev-parse", "HEAD"]);
@@ -495,7 +507,9 @@ describe("managed dirty builder continuation", () => {
       if (request.command === "git") {
         if (args[0] === "fetch" || args[0] === "push") return result();
         if (args[0] === "ls-remote") {
-          return result(`${await git(["rev-parse", "HEAD"])}\trefs/heads/${branch}\n`);
+          return result(
+            `${await git(["rev-parse", "HEAD"])}\trefs/heads/${branch}\n`,
+          );
         }
         return await nodeRunner.run(request);
       }
@@ -562,13 +576,25 @@ describe("managed dirty builder continuation", () => {
       AGENT_PIPELINE_WORKER_RUN_ID: "33333333-3333-4333-8333-333333333333",
     };
     const command = async (args: string[]) =>
-      await executeCommand(args, { cwd: root, runner, environment });
+      await executeCommand(args, {
+        cwd: root,
+        runner,
+        environment,
+        clock: { now: () => new Date("2026-09-10T16:10:00.000Z") },
+      });
 
     await expect(
       command(["build", "sync", "--issue", "25", "--lane-nonce", laneNonce]),
     ).resolves.toMatchObject({ data: { branch, idempotent: true } });
     await expect(
-      command(["build", "prepare", "--issue", "25", "--lane-nonce", laneNonce]),
+      command([
+        "build",
+        "prepare",
+        "--issue",
+        "25",
+        "--lane-nonce",
+        laneNonce,
+      ]),
     ).resolves.toMatchObject({ data: { branch, sha: base } });
     await expect(
       command([

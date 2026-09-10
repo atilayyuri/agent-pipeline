@@ -475,12 +475,7 @@ async function assertResumableBuilderWorktree(
       "Dirty managed worktree no longer matches the trusted builder base",
     );
   }
-  await ensureCommit(
-    dependencies,
-    metadata.worktree,
-    metadata.baseSha,
-    role,
-  );
+  await ensureCommit(dependencies, metadata.worktree, metadata.baseSha, role);
   const head = await git(
     dependencies,
     metadata.worktree,
@@ -503,11 +498,7 @@ async function assertResumableBuilderWorktree(
     );
   }
   await assertNoGitOperation(dependencies, metadata.worktree, role);
-  const changed = await dirtyPaths(
-    dependencies,
-    metadata.worktree,
-    role,
-  );
+  const changed = await dirtyPaths(dependencies, metadata.worktree, role);
   if (
     changed.length === 0 ||
     changed.some((file) => {

@@ -478,8 +478,7 @@ describe("real CLI local delivery", () => {
     await writeFile(path.join(f.repo, "src/main.txt"), "continued work\n");
     const managed = {
       AGENT_PIPELINE_ROLE: "builder",
-      AGENT_PIPELINE_WORKER_RUN_ID:
-        "44444444-4444-4444-8444-444444444444",
+      AGENT_PIPELINE_WORKER_RUN_ID: "44444444-4444-4444-8444-444444444444",
       AGENT_PIPELINE_ISSUE: "9",
       AGENT_PIPELINE_LANE_NONCE: nonce,
       AGENT_PIPELINE_WORKTREE: f.repo,

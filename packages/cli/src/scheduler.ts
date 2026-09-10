@@ -1546,11 +1546,10 @@ export async function inspectManagedLanes(
         inspection.recovery =
           metadata?.mode !== "read-only" &&
           metadata !== undefined &&
-          (await git(
-            dependencies,
-            metadata.worktree,
-            ["status", "--porcelain"],
-          )) !== ""
+          (await git(dependencies, metadata.worktree, [
+            "status",
+            "--porcelain",
+          ])) !== ""
             ? "in-progress"
             : "not-needed";
       }

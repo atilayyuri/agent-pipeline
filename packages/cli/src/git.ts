@@ -248,10 +248,7 @@ export class GitAdapter {
         "Owned branch changed before base synchronization",
       );
     }
-    if (
-      allowDirtyIdempotent &&
-      (await this.isAncestor(baseSha, expected.sha))
-    )
+    if (allowDirtyIdempotent && (await this.isAncestor(baseSha, expected.sha)))
       return { sha: expected.sha, idempotent: true };
     await this.assertClean();
     if (await this.isAncestor(baseSha, expected.sha))

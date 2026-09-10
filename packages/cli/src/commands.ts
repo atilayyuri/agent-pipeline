@@ -2144,7 +2144,13 @@ async function commandBuildSync(
     identity,
     !(await commandContext.git.isClean()),
   );
-  const observed = await assertBuildReady(commandContext, issue, laneNonce, pr);
+  const observed = await assertBuildReady(
+    commandContext,
+    issue,
+    laneNonce,
+    pr,
+    "sync",
+  );
   if (
     observed.sha !== merged.sha ||
     observed.branch !== ready.branch ||

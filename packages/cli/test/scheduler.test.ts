@@ -361,32 +361,35 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     expect(result.workerCount).toBe(1);
   });
 
-  it("rereads a resumed lane and preserves dirty edits for its matching builder", async () => {
-    const { dependencies } = await fixture({ noProgress: 1 });
-    const first = await operateRun(
-      { issues: [1], runtime: "claude" },
-      dependencies,
-    );
-    const second = await operateRun(
-      { issues: [1], runtime: "claude" },
-      dependencies,
-    );
-    expect(second.lanes[0]?.worktrees).toEqual(first.lanes[0]?.worktrees);
-    const worktree = first.lanes[0]!.worktrees[0]!;
-    await writeFile(
-      path.join(worktree, "tracked.txt"),
-      "preserve interrupted edits\n",
-    );
-    const third = await operateRun(
-      { issues: [1], runtime: "claude" },
-      dependencies,
-    );
-    expect(third.lanes[0]?.status).toBe("completed");
-    expect(third.workerCount).toBe(1);
-    expect(await readFile(path.join(worktree, "tracked.txt"), "utf8")).toBe(
-      "preserve interrupted edits\n",
-    );
-  });
+  it(
+    "rereads a resumed lane and preserves dirty edits for its matching builder",
+    async () => {
+      const { dependencies } = await fixture({ noProgress: 1 });
+      const first = await operateRun(
+        { issues: [1], runtime: "claude" },
+        dependencies,
+      );
+      const second = await operateRun(
+        { issues: [1], runtime: "claude" },
+        dependencies,
+      );
+      expect(second.lanes[0]?.worktrees).toEqual(first.lanes[0]?.worktrees);
+      const worktree = first.lanes[0]!.worktrees[0]!;
+      await writeFile(
+        path.join(worktree, "tracked.txt"),
+        "preserve interrupted edits\n",
+      );
+      const third = await operateRun(
+        { issues: [1], runtime: "claude" },
+        dependencies,
+      );
+      expect(third.lanes[0]?.status).toBe("completed");
+      expect(third.workerCount).toBe(1);
+      expect(await readFile(path.join(worktree, "tracked.txt"), "utf8")).toBe(
+        "preserve interrupted edits\n",
+      );
+    },
+  );
 
   it("prevents duplicate workers across concurrent manager invocations", async () => {
     const { dependencies } = await fixture({ delay: 300 });

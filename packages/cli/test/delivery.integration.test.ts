@@ -331,7 +331,7 @@ describe("real CLI local delivery", () => {
 
     expect(
       f.cli("verify", "commands", "--issue", "9", "--lane-nonce", nonce),
-    ).toMatchObject({ code: "COMMAND_FAILED" });
+    ).toMatchObject({ code: "BLOCKED" });
     expect(
       f.cli("build", "prepare", "--issue", "9", "--lane-nonce", nonce),
     ).toMatchObject({ ok: true, data: { setup: { state: "completed" } } });

@@ -2120,10 +2120,7 @@ async function commandBuildPrepare(
       },
     });
   }
-  const marker = await commandContext.git.statePath(
-    "worktree-setup",
-    `${ready.policy.commitSha}-${ready.sha}-${ready.policy.configDigest}.json`,
-  );
+  const marker = await worktreeSetupMarker(commandContext, ready);
   let prepared = false;
   try {
     const recorded = JSON.parse(await readFile(marker, "utf8")) as unknown;
@@ -2195,6 +2192,38 @@ async function commandBuildPrepare(
   });
 }
 
+async function worktreeSetupMarker(
+  commandContext: CommandContext,
+  ready: Pick<Awaited<ReturnType<typeof assertBuildReady>>, "policy" | "sha">,
+): Promise<string> {
+  return commandContext.git.statePath(
+    "worktree-setup",
+    `${ready.policy.commitSha}-${ready.sha}-${ready.policy.configDigest}.json`,
+  );
+}
+
+async function isWorktreePrepared(
+  commandContext: CommandContext,
+  ready: Pick<Awaited<ReturnType<typeof assertBuildReady>>, "policy" | "sha">,
+): Promise<boolean> {
+  const marker = await worktreeSetupMarker(commandContext, ready);
+  try {
+    const recorded = JSON.parse(await readFile(marker, "utf8")) as unknown;
+    return (
+      recorded !== null &&
+      typeof recorded === "object" &&
+      (recorded as Record<string, unknown>).sha === ready.sha &&
+      (recorded as Record<string, unknown>).policySha ===
+        ready.policy.commitSha &&
+      (recorded as Record<string, unknown>).configDigest ===
+        ready.policy.configDigest
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 async function commandVerifyCommands(
   commandContext: CommandContext,
   parsed: ParsedArguments,
@@ -2209,6 +2238,15 @@ async function commandVerifyCommands(
       ? undefined
       : integerOption(parsed, "pr"),
   );
+  if (
+    ready.policy.config.worktreeSetup !== undefined &&
+    !(await isWorktreePrepared(commandContext, ready))
+  ) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Worktree setup must complete before verification",
+    );
+  }
   const files = await commandContext.git.changedFiles(
     ready.policy.commitSha,
     ready.sha,

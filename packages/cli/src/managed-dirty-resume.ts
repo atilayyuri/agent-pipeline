@@ -44,7 +44,9 @@ export function createManagedDirtyResumeSigner(): {
   const pair = generateKeyPairSync("ed25519");
   return {
     privateKey: pair.privateKey,
-    publicKey: pair.publicKey.export({ type: "spki", format: "pem" }).toString(),
+    publicKey: pair.publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString(),
   };
 }
 

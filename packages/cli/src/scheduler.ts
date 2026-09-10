@@ -10,7 +10,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { randomUUID, type KeyObject } from "node:crypto";
 import { hostname } from "node:os";
 import path from "node:path";
 import { OutcomeError, type Outcome } from "./outcome.js";
@@ -500,7 +500,7 @@ async function acquireLock(
 ): Promise<{
   directory: string;
   lock: LaneLock;
-  dirtyResumePrivateKey: import("node:crypto").KeyObject;
+  dirtyResumePrivateKey: KeyObject;
 }> {
   await ensureDirectory(context.directory);
   await ensureDirectory(path.join(context.directory, "locks"));

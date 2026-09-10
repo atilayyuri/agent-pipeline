@@ -399,6 +399,137 @@ async function ensureCommit(
   }
 }
 
+async function assertNoGitOperation(
+  dependencies: SchedulerDependencies,
+  worktree: string,
+  role: WorkerRole,
+): Promise<void> {
+  const directory = await git(
+    dependencies,
+    worktree,
+    ["rev-parse", "--absolute-git-dir"],
+    role,
+  );
+  for (const name of [
+    "MERGE_HEAD",
+    "MERGE_AUTOSTASH",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+    "BISECT_LOG",
+  ]) {
+    try {
+      await lstat(path.join(directory, name));
+    } catch (error) {
+      if (missing(error)) continue;
+      throw error;
+    }
+    throw new OutcomeError(
+      "BLOCKED",
+      "An existing Git operation prevents managed worktree resumption",
+      { operation: name },
+    );
+  }
+}
+
+async function dirtyPaths(
+  dependencies: SchedulerDependencies,
+  worktree: string,
+  role: WorkerRole,
+): Promise<string[]> {
+  const tracked = await git(
+    dependencies,
+    worktree,
+    ["diff", "--name-only", "--no-renames", "-z", "HEAD"],
+    role,
+  );
+  const untracked = await git(
+    dependencies,
+    worktree,
+    ["ls-files", "--others", "--exclude-standard", "-z"],
+    role,
+  );
+  return [
+    ...new Set(`${tracked}\0${untracked}`.split("\0").filter(Boolean)),
+  ].sort();
+}
+
+async function assertResumableBuilderWorktree(
+  dependencies: SchedulerDependencies,
+  route: Route,
+  metadata: LaneMetadata,
+  role: WorkerRole,
+): Promise<void> {
+  const trustedBase = route.baseSha ?? route.policySha;
+  if (
+    route.next !== "builder" ||
+    trustedBase === undefined ||
+    route.policySha === undefined ||
+    route.policySha !== trustedBase ||
+    metadata.baseSha !== trustedBase
+  ) {
+    throw new OutcomeError(
+      "STALE",
+      "Dirty managed worktree no longer matches the trusted builder base",
+    );
+  }
+  await ensureCommit(
+    dependencies,
+    metadata.worktree,
+    metadata.baseSha,
+    role,
+  );
+  const head = await git(
+    dependencies,
+    metadata.worktree,
+    ["rev-parse", "HEAD"],
+    role,
+  );
+  if (!sha(head)) {
+    throw new OutcomeError("MALFORMED", "Managed worktree HEAD is invalid");
+  }
+  const mergeBase = await git(
+    dependencies,
+    metadata.worktree,
+    ["merge-base", metadata.baseSha, head],
+    role,
+  );
+  if (mergeBase !== metadata.baseSha) {
+    throw new OutcomeError(
+      "MOVED",
+      "Dirty managed worktree is not based on its trusted builder base",
+    );
+  }
+  await assertNoGitOperation(dependencies, metadata.worktree, role);
+  const changed = await dirtyPaths(
+    dependencies,
+    metadata.worktree,
+    role,
+  );
+  if (
+    changed.length === 0 ||
+    changed.some((file) => {
+      const relative = path.relative(
+        metadata.worktree,
+        path.resolve(metadata.worktree, file),
+      );
+      return (
+        file.includes("\0") ||
+        path.isAbsolute(file) ||
+        relative === ".." ||
+        relative.startsWith(`..${path.sep}`)
+      );
+    })
+  ) {
+    throw new OutcomeError(
+      "CONFLICT",
+      "Dirty managed worktree contains changes outside its repository scope",
+    );
+  }
+}
+
 function repositoryFromRemote(value: string): string | undefined {
   const match =
     /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/.exec(
@@ -607,9 +738,11 @@ async function laneWorktree(
       );
     }
     if (status !== "") {
-      throw new OutcomeError(
-        "DIRTY",
-        "Existing managed worktree is dirty; preserved for explicit recovery",
+      await assertResumableBuilderWorktree(
+        dependencies,
+        route,
+        metadata,
+        role,
       );
     }
     return metadata;
@@ -1307,6 +1440,7 @@ export interface ManagedLaneInspection {
   locked: boolean;
   recovery:
     | "not-needed"
+    | "in-progress"
     | "manager-active"
     | "worker-active"
     | "lapsed-claim"
@@ -1366,13 +1500,14 @@ export async function inspectManagedLanes(
       recovery: "unreadable",
     };
     try {
+      let metadata: LaneMetadata | undefined;
       if (lanes.includes(file)) {
-        const metadata = await readJson(
+        const value = await readJson(
           path.join(context.directory, "lanes", `${file}.json`),
         );
         if (
           !matchesLaneMetadata(
-            metadata,
+            value,
             dependencies.repo,
             issue,
             path.join(context.directory, "worktrees", `issue-${issue}`),
@@ -1383,6 +1518,7 @@ export async function inspectManagedLanes(
             "Managed lane identity is unreadable",
           );
         }
+        metadata = value;
       }
       if (inspection.locked) {
         const lockInfo = await lstat(
@@ -1412,7 +1548,16 @@ export async function inspectManagedLanes(
           if (worker === "unknown") inspection.recovery = "unreadable";
         }
       } else {
-        inspection.recovery = "not-needed";
+        inspection.recovery =
+          metadata?.mode !== "read-only" &&
+          metadata !== undefined &&
+          (await git(
+            dependencies,
+            metadata.worktree,
+            ["status", "--porcelain"],
+          )) !== ""
+            ? "in-progress"
+            : "not-needed";
       }
       if (!options.localOnly) {
         inspection.claim = checked(

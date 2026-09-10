@@ -29,6 +29,7 @@ async function fixture(
     noProgress?: number;
     review?: boolean;
     barrier?: number;
+    resumeEdits?: boolean;
   } = {},
 ) {
   const root = await workspace("scheduler");
@@ -56,7 +57,8 @@ async function fixture(
   await writeFile(
     script,
     `
-import {appendFileSync,readFileSync,writeFileSync} from 'node:fs';
+import {appendFileSync,existsSync,readFileSync,writeFileSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
 const issue = Number(process.env.AGENT_PIPELINE_ISSUE);
 const role = process.env.AGENT_PIPELINE_ROLE;
 const record = (event) => appendFileSync(${JSON.stringify(log)}, JSON.stringify({
@@ -65,7 +67,18 @@ const record = (event) => appendFileSync(${JSON.stringify(log)}, JSON.stringify(
 })+'\\n');
 record('start');
 const begin = () => setTimeout(() => {
-  if(issue!==${options.noProgress ?? -1}) writeFileSync(${JSON.stringify(path.join(root, ".git"))}+'/'+issue+'-'+role, 'done');
+  const continuation = ${JSON.stringify(path.join(root, ".git"))}+'/'+issue+'-continuation';
+  const attempt = existsSync(continuation) ? Number(readFileSync(continuation, 'utf8')) + 1 : 1;
+  writeFileSync(continuation, String(attempt));
+  if (${options.resumeEdits ?? false} && role === 'builder' && attempt === 1) {
+    writeFileSync(process.cwd()+'/tracked.txt', 'bounded first-stage edits\\n');
+  } else {
+    if (${options.resumeEdits ?? false} && role === 'builder') {
+      execFileSync('git', ['add', '--', 'tracked.txt'], {cwd:process.cwd()});
+      execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'complete resumed work'], {cwd:process.cwd()});
+    }
+    if(issue!==${options.noProgress ?? -1}) writeFileSync(${JSON.stringify(path.join(root, ".git"))}+'/'+issue+'-'+role, 'done');
+  }
   record('end');
   process.exit(issue===${options.fail ?? -1}?1:0);
 },${options.delay ?? 120});
@@ -361,7 +374,7 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     expect(result.workerCount).toBe(1);
   });
 
-  it("rereads a resumed lane and reuses only its clean matching managed worktree", async () => {
+  it("resumes scoped edits only in their matching managed builder worktree", async () => {
     const { dependencies } = await fixture({ noProgress: 1 });
     const first = await operateRun(
       { issues: [1], runtime: "claude" },
@@ -381,10 +394,103 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
       { issues: [1], runtime: "claude" },
       dependencies,
     );
-    expect(third.lanes[0]?.reason).toBe("DIRTY");
-    expect(third.workerCount).toBe(0);
+    expect(third.lanes[0]?.reason).toBe("no-progress");
+    expect(third.workerCount).toBe(1);
+    expect(third.lanes[0]?.worktrees).toEqual([worktree]);
     expect(await readFile(path.join(worktree, "tracked.txt"), "utf8")).toBe(
       "preserve interrupted edits\n",
+    );
+    expect((await inspectManagedLanes(dependencies))[0]?.recovery).toBe(
+      "in-progress",
+    );
+  });
+
+  it(
+    "continues an edit-only builder stage and commits it in the next bounded stage",
+    async () => {
+      const { dependencies } = await fixture({ resumeEdits: true });
+      const before = (
+        await runner.run({
+          command: "git",
+          args: ["rev-parse", "HEAD"],
+          cwd: dependencies.cwd,
+        })
+      ).stdout.trim();
+      const first = await runAgentStage(
+        { role: "builder", issue: 1, runtime: "claude" },
+        dependencies,
+      );
+      const worktree = first.observation.worktrees[0]!;
+      expect(first.execution).toBe("completed");
+      expect(await readFile(path.join(worktree, "tracked.txt"), "utf8")).toBe(
+        "bounded first-stage edits\n",
+      );
+      expect((await inspectManagedLanes(dependencies))[0]?.recovery).toBe(
+        "in-progress",
+      );
+
+      const second = await runAgentStage(
+        { role: "builder", issue: 1, runtime: "claude" },
+        dependencies,
+      );
+      const after = (
+        await runner.run({
+          command: "git",
+          args: ["rev-parse", "HEAD"],
+          cwd: worktree,
+        })
+      ).stdout.trim();
+      expect(second.execution).toBe("completed");
+      expect(second.observation.worktrees).toEqual([worktree]);
+      expect(after).not.toBe(before);
+      expect((await inspectManagedLanes(dependencies))[0]?.recovery).toBe(
+        "not-needed",
+      );
+    },
+  );
+
+  it("refuses stale or operation-in-progress dirty builder worktrees", async () => {
+    const { dependencies } = await fixture({ noProgress: 1 });
+    const first = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    const worktree = first.lanes[0]!.worktrees[0]!;
+    await writeFile(path.join(worktree, "tracked.txt"), "unfinished\n");
+    const execute = dependencies.execute;
+    dependencies.execute = async (argv, scope) => {
+      const outcome = await execute(argv, scope);
+      if (argv[0] !== "operate" || !outcome.ok) return outcome;
+      return success("stale route", {
+        ...(outcome.data as Record<string, unknown>),
+        baseSha: "1".repeat(40),
+        policySha: "1".repeat(40),
+      });
+    };
+    const stale = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    expect(stale.lanes[0]?.reason).toBe("STALE");
+    expect(stale.workerCount).toBe(0);
+    dependencies.execute = execute;
+
+    const gitDirectory = (
+      await runner.run({
+        command: "git",
+        args: ["rev-parse", "--absolute-git-dir"],
+        cwd: worktree,
+      })
+    ).stdout.trim();
+    await writeFile(path.join(gitDirectory, "MERGE_HEAD"), "2".repeat(40));
+    const blocked = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    expect(blocked.lanes[0]?.reason).toBe("BLOCKED");
+    expect(blocked.workerCount).toBe(0);
+    expect(await readFile(path.join(worktree, "tracked.txt"), "utf8")).toBe(
+      "unfinished\n",
     );
   });
 

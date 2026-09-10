@@ -2144,6 +2144,7 @@ async function commandBuildPrepare(
       inheritEnv: SAFE_COMMAND_ENV,
       timeoutMs: setup.timeoutSeconds * 1_000,
       maxOutputBytes: 8 * 1024 * 1024,
+      signal: commandContext.signal,
     });
     if (result.timedOut || result.exitCode !== 0) {
       throw new OutcomeError(

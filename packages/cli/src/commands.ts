@@ -1748,8 +1748,7 @@ async function assertBuildReady(
     const environment = commandContext.environment ?? process.env;
     const root = await commandContext.git.root();
     const workerRunId = environment.AGENT_PIPELINE_WORKER_RUN_ID;
-    const capabilityPath =
-      environment.AGENT_PIPELINE_DIRTY_RESUME_CAPABILITY;
+    const capabilityPath = environment.AGENT_PIPELINE_DIRTY_RESUME_CAPABILITY;
     if (
       environment.AGENT_PIPELINE_MANAGED_DIRTY_RESUME !== "1" ||
       environment.AGENT_PIPELINE_ROLE !== "builder" ||
@@ -1808,11 +1807,7 @@ async function assertBuildReady(
       }
     };
     const owner = await readManagedJson(lockFile);
-    if (
-      owner === null ||
-      typeof owner !== "object" ||
-      Array.isArray(owner)
-    ) {
+    if (owner === null || typeof owner !== "object" || Array.isArray(owner)) {
       throw invalidCapability();
     }
     const lock = owner as Record<string, unknown>;

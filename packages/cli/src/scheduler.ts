@@ -811,8 +811,9 @@ async function runLane(
           "This lane has no owned builder checkout to resume",
         );
       }
-      if (!readOnly && !report.worktrees.includes(metadata.worktree))
+      if (!readOnly && !report.worktrees.includes(metadata.worktree)) {
         report.worktrees.push(metadata.worktree);
+      }
       const stageDirectory = path.join(
         context.directory,
         "stages",

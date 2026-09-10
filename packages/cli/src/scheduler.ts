@@ -27,9 +27,7 @@ import {
   type RuntimeName,
   type RuntimeWorkerResult,
 } from "./runtime.js";
-import {
-  startManagedDirtyResumeBroker,
-} from "./managed-dirty-resume.js";
+import { startManagedDirtyResumeBroker } from "./managed-dirty-resume.js";
 
 export const maximumConcurrency = 8;
 

@@ -134,10 +134,7 @@ export async function authorizeManagedDirtyResume(
   claims: ManagedDirtyResumeClaims,
 ): Promise<boolean> {
   const port = parseEndpoint(authorization.endpoint);
-  if (
-    port === undefined ||
-    !/^[A-Za-z0-9_-]{43}$/.test(authorization.token)
-  ) {
+  if (port === undefined || !/^[A-Za-z0-9_-]{43}$/.test(authorization.token)) {
     return false;
   }
   return await new Promise<boolean>((resolve) => {

@@ -1,13 +1,5 @@
 import { randomUUID } from "node:crypto";
-import {
-  access,
-  lstat,
-  mkdir,
-  readFile,
-  readdir,
-  writeFile,
-} from "node:fs/promises";
-import { hostname } from "node:os";
+import { access, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   BuildRecordSchema,
@@ -1786,8 +1778,7 @@ async function assertBuildReady(
           worktree: path.resolve(root),
           role: "builder",
           workerRunId,
-          stageDirectory:
-            environment.AGENT_PIPELINE_STAGE_DIRECTORY ?? "",
+          stageDirectory: environment.AGENT_PIPELINE_STAGE_DIRECTORY ?? "",
         },
       ))
     ) {

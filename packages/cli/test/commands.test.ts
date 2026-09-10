@@ -25,9 +25,7 @@ import {
 } from "../src/config.js";
 import { NodeProcessRunner, type ProcessRequest } from "../src/process.js";
 import { reviewRubric } from "../src/review-rubric.js";
-import {
-  startManagedDirtyResumeBroker,
-} from "../src/managed-dirty-resume.js";
+import { startManagedDirtyResumeBroker } from "../src/managed-dirty-resume.js";
 import {
   cleanup,
   result,

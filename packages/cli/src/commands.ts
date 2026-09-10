@@ -2036,11 +2036,23 @@ async function commandBuildSync(
     );
   }
   await assertPolicyCurrent(ready.github, ready.policy);
-  const merged = await commandContext.git.mergeTrustedBase(
+  const containsTrustedBase = await commandContext.git.isAncestor(
     ready.policy.commitSha,
-    ready,
-    identity,
+    ready.sha,
   );
+  if (!containsTrustedBase && !(await commandContext.git.isClean())) {
+    throw new OutcomeError(
+      "DIRTY",
+      "Dirty managed worktrees can resume synchronization only when they already contain the trusted base",
+    );
+  }
+  const merged = containsTrustedBase
+    ? { sha: ready.sha, idempotent: true }
+    : await commandContext.git.mergeTrustedBase(
+        ready.policy.commitSha,
+        ready,
+        identity,
+      );
   const observed = await assertBuildReady(
     commandContext,
     issue,

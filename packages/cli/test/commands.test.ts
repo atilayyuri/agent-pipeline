@@ -30,6 +30,7 @@ import {
   testConfig,
   workspace,
 } from "./helpers.js";
+import { NodeProcessRunner } from "../src/process.js";
 
 const directories: string[] = [];
 const baseSha = "b".repeat(40);
@@ -450,6 +451,155 @@ function shipRunner(
     },
   };
 }
+
+describe("managed dirty builder continuation", () => {
+  it("resumes a matching dirty lane through sync, preparation, commit, verification, and publication", async () => {
+    const root = await workspace("managed-dirty-builder");
+    directories.push(root);
+    const nodeRunner = new NodeProcessRunner();
+    const config = policyConfig({ commands: {} });
+    const laneNonce = "11111111-1111-4111-8111-111111111111";
+    const tokenNonce = "22222222-2222-4222-8222-222222222222";
+    const branch = `agent-pipeline/issue-25-${laneNonce.slice(0, 8)}`;
+    const git = async (args: string[]) => {
+      const response = await nodeRunner.run({ command: "git", args, cwd: root });
+      if (response.exitCode !== 0) throw new Error(response.stderr);
+      return response.stdout.trim();
+    };
+    await git(["init", "--quiet", "--initial-branch=main"]);
+    await git(["config", "user.name", "Fixture"]);
+    await git(["config", "user.email", "fixture@example.invalid"]);
+    await git(["remote", "add", "origin", "https://github.com/owner/repo.git"]);
+    await writeFile(path.join(root, ".agent-pipeline.yml"), configToYaml(config));
+    await git(["add", ".agent-pipeline.yml"]);
+    await git(["commit", "--quiet", "--message", "trusted base"]);
+    const base = await git(["rev-parse", "HEAD"]);
+    await git(["switch", "--quiet", "--create", branch]);
+    await mkdir(path.join(root, "src"));
+    await writeFile(path.join(root, "src", "resumed.ts"), "export const resumed = true;\n");
+    const claim = ClaimRecordSchema.parse({
+      version: 2,
+      kind: "claim",
+      action: "acquire",
+      issue: 25,
+      actor: "builder",
+      laneNonce,
+      tokenNonce,
+      createdAt: "2026-09-10T16:00:00.000Z",
+      expiresAt: "2026-09-10T17:00:00.000Z",
+      policySha: base,
+      configDigest: configDigest(config),
+    });
+    const runner = new RoutingRunner(async (request) => {
+      const args = request.args ?? [];
+      if (request.command === "git") {
+        if (args[0] === "fetch" || args[0] === "push") return result();
+        if (args[0] === "ls-remote") {
+          return result(`${await git(["rev-parse", "HEAD"])}\trefs/heads/${branch}\n`);
+        }
+        return await nodeRunner.run(request);
+      }
+      const joined = args.join(" ");
+      if (joined === "api repos/owner/repo") {
+        return result(JSON.stringify({ default_branch: "main" }));
+      }
+      if (joined === "api repos/owner/repo/commits/main") {
+        return result(JSON.stringify({ sha: base }));
+      }
+      if (
+        joined ===
+        `api repos/owner/repo/contents/.agent-pipeline.yml?ref=${base}`
+      ) {
+        return result(
+          JSON.stringify({
+            type: "file",
+            encoding: "base64",
+            content: Buffer.from(configToYaml(config)).toString("base64"),
+            sha: "e".repeat(40),
+          }),
+        );
+      }
+      if (joined === "api user") {
+        return result(JSON.stringify({ login: "builder", id: 25 }));
+      }
+      if (joined === "api repos/owner/repo/issues/25") {
+        return result(
+          JSON.stringify({
+            number: 25,
+            title: "Resume work",
+            body: "",
+            state: "open",
+            user: { login: "operator" },
+            labels: ["status:claimed"],
+          }),
+        );
+      }
+      if (
+        joined ===
+        "api --paginate --slurp repos/owner/repo/issues/25/comments?per_page=100"
+      ) {
+        return result(
+          JSON.stringify([
+            [
+              {
+                id: 1,
+                body: encodeArtifact("claim", claim),
+                created_at: claim.createdAt,
+                user: { login: "builder" },
+              },
+            ],
+          ]),
+        );
+      }
+      throw new Error(`Unexpected request: ${request.command} ${joined}`);
+    });
+    const environment = {
+      AGENT_PIPELINE_MANAGED_DIRTY_RESUME: "1",
+      AGENT_PIPELINE_ROLE: "builder",
+      AGENT_PIPELINE_ISSUE: "25",
+      AGENT_PIPELINE_LANE_NONCE: laneNonce,
+      AGENT_PIPELINE_WORKTREE: root,
+      AGENT_PIPELINE_WORKER_RUN_ID: "33333333-3333-4333-8333-333333333333",
+    };
+    const command = async (args: string[]) =>
+      await executeCommand(args, { cwd: root, runner, environment });
+
+    await expect(
+      command(["build", "sync", "--issue", "25", "--lane-nonce", laneNonce]),
+    ).resolves.toMatchObject({ data: { branch, idempotent: true } });
+    await expect(
+      command(["build", "prepare", "--issue", "25", "--lane-nonce", laneNonce]),
+    ).resolves.toMatchObject({ data: { branch, sha: base } });
+    await expect(
+      command([
+        "build",
+        "commit",
+        "--issue",
+        "25",
+        "--lane-nonce",
+        laneNonce,
+        "--paths",
+        "src/resumed.ts",
+        "--message",
+        "Resume dirty builder worktree",
+      ]),
+    ).resolves.toMatchObject({ data: { paths: ["src/resumed.ts"] } });
+    const verification = await command([
+      "verify",
+      "commands",
+      "--issue",
+      "25",
+      "--lane-nonce",
+      laneNonce,
+    ]);
+    expect(verification).toMatchObject({
+      data: { evidence: { issue: 25, commands: [] } },
+    });
+    await expect(
+      command(["build", "push", "--issue", "25", "--lane-nonce", laneNonce]),
+    ).resolves.toMatchObject({ data: { branch } });
+  });
+});
 
 describe("trusted evidence policy", () => {
   it("does not let shared-login worker identity satisfy an independent human gate", async () => {

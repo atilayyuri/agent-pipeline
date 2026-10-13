@@ -67,6 +67,7 @@ const commentSchema = z
     id: z.number().int().positive(),
     body: z.string(),
     created_at: z.string(),
+    updated_at: z.string().optional(),
     user: actorSchema,
   })
   .passthrough();
@@ -116,6 +117,7 @@ export interface GitHubComment {
   id: number;
   body: string;
   createdAt: string;
+  updatedAt?: string;
   author: string;
 }
 
@@ -710,6 +712,9 @@ export class GitHubAdapter {
       id: comment.id,
       body: comment.body,
       createdAt: comment.created_at,
+      ...(comment.updated_at === undefined
+        ? {}
+        : { updatedAt: comment.updated_at }),
       author: comment.user.login,
     }));
   }
@@ -1088,6 +1093,7 @@ export class GitHubAdapter {
     id: number,
     body: string,
     actor: string,
+    expectedBody?: string,
   ): Promise<GitHubComment> {
     const current = this.parse(
       commentSchema,
@@ -1099,6 +1105,9 @@ export class GitHubAdapter {
         "UNAUTHORIZED",
         "Cannot replace another actor's artifact",
       );
+    }
+    if (expectedBody !== undefined && current.body !== expectedBody) {
+      throw new OutcomeError("STALE", "Comment changed before replacement");
     }
     await this.ghWrite(
       [
@@ -1123,6 +1132,9 @@ export class GitHubAdapter {
       id: readBack.id,
       body: readBack.body,
       createdAt: readBack.created_at,
+      ...(readBack.updated_at === undefined
+        ? {}
+        : { updatedAt: readBack.updated_at }),
       author: readBack.user.login,
     };
   }
@@ -1156,6 +1168,9 @@ export class GitHubAdapter {
       id: readBack.id,
       body: readBack.body,
       createdAt: readBack.created_at,
+      ...(readBack.updated_at === undefined
+        ? {}
+        : { updatedAt: readBack.updated_at }),
       author: readBack.user.login,
     };
   }

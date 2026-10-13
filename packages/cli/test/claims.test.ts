@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { encodeArtifact } from "../src/artifacts.js";
+import { ClaimRenewalRecordSchema, encodeArtifact } from "../src/artifacts.js";
 import { resolveClaimState, resolveLiveClaims } from "../src/claims.js";
 import { configDigest } from "../src/config.js";
+import type { GitHubComment } from "../src/github.js";
 import { testConfig } from "./helpers.js";
 
 const policySha = "a".repeat(40);
@@ -393,5 +394,257 @@ describe("lane claim resolution", () => {
         new Date("2026-08-19T10:02:00.000Z"),
       ),
     ).toThrow(/another lane/);
+  });
+
+  function heartbeat() {
+    return ClaimRenewalRecordSchema.parse({
+      ...claim(
+        "builder",
+        laneOne,
+        tokenOne,
+        "2026-08-19T10:01:00.000Z",
+        "2026-08-19T10:29:00.000Z",
+      ),
+      version: 3,
+      action: "renew",
+      acquisitionCommentId: 1,
+      renewedAt: "2026-08-19T10:14:00.000Z",
+      previousExpiresAt: "2026-08-19T10:16:00.000Z",
+      renewalCount: 2,
+    });
+  }
+
+  function compactComments(): GitHubComment[] {
+    return [
+      {
+        id: 1,
+        author: "builder",
+        createdAt: "2026-08-19T10:00:00.000Z",
+        body: encodeArtifact(
+          "claim",
+          claim(
+            "builder",
+            laneOne,
+            tokenOne,
+            "2026-08-19T10:00:00.000Z",
+            "2026-08-19T10:15:00.000Z",
+          ),
+        ),
+      },
+      {
+        id: 2,
+        author: "builder",
+        createdAt: "2026-08-19T10:01:00.000Z",
+        updatedAt: "2026-08-19T10:14:00.000Z",
+        body: encodeArtifact("claim", heartbeat()),
+      },
+    ];
+  }
+
+  function resolve(
+    comments: GitHubComment[],
+    now = "2026-08-19T10:20:00.000Z",
+  ) {
+    const config = testConfig();
+    return resolveClaimState(
+      comments,
+      9,
+      config,
+      policySha,
+      configDigest(config),
+      new Date(now),
+    );
+  }
+
+  it("uses the latest heartbeat time without changing acquisition priority", () => {
+    const comments = compactComments();
+    comments.push({
+      id: 3,
+      author: "builder",
+      createdAt: "2026-08-19T10:10:00.000Z",
+      body: encodeArtifact(
+        "claim",
+        claim(
+          "builder",
+          laneTwo,
+          tokenTwo,
+          "2026-08-19T10:10:00.000Z",
+          "2026-08-19T10:25:00.000Z",
+        ),
+      ),
+    });
+    expect(resolve(comments).live).toMatchObject([
+      {
+        tokenNonce: tokenOne,
+        commentId: 1,
+        renewalCommentId: 2,
+        renewalCount: 2,
+        expiresAt: "2026-08-19T10:29:00.000Z",
+      },
+      { tokenNonce: tokenTwo, commentId: 3 },
+    ]);
+    const lapsed = resolve(compactComments(), "2026-08-19T10:29:00.000Z");
+    expect(lapsed.live).toEqual([]);
+    expect(lapsed.lapsed).toMatchObject([{ tokenNonce: tokenOne }]);
+    expect(lapsed.released).toEqual([]);
+  });
+
+  it("preserves renewal when allowed client clock skew precedes GitHub acquisition time", () => {
+    const comments = compactComments();
+    comments[0]!.createdAt = "2026-08-19T10:00:01.000Z";
+    comments[1]!.createdAt = "2026-08-19T10:00:02.000Z";
+    comments[1]!.updatedAt = comments[1]!.createdAt;
+    comments[1]!.body = encodeArtifact("claim", {
+      ...heartbeat(),
+      createdAt: "2026-08-19T10:00:00.500Z",
+      renewedAt: "2026-08-19T10:00:00.500Z",
+      previousExpiresAt: "2026-08-19T10:15:00.000Z",
+      expiresAt: "2026-08-19T10:15:00.500Z",
+      renewalCount: 1,
+    });
+    expect(resolve(comments, "2026-08-19T10:01:00.000Z").live).toMatchObject([
+      {
+        commentId: 1,
+        renewalCommentId: 2,
+        expiresAt: "2026-08-19T10:15:00.500Z",
+      },
+    ]);
+  });
+
+  it("fails closed if an append-only writer overwrites the compact renewal window", () => {
+    const comments = compactComments();
+    comments.push({
+      id: 3,
+      author: "builder",
+      createdAt: "2026-08-19T10:15:00.000Z",
+      body: encodeArtifact(
+        "claim",
+        claim(
+          "builder",
+          laneOne,
+          tokenOne,
+          "2026-08-19T10:15:00.000Z",
+          "2026-08-19T10:30:00.000Z",
+        ),
+      ),
+    });
+    expect(() => resolve(comments)).toThrow(/later acquisition window/);
+  });
+
+  it("keeps release terminal even when a mutable heartbeat finishes later", () => {
+    const comments = compactComments();
+    comments.push({
+      id: 3,
+      author: "builder",
+      createdAt: "2026-08-19T10:12:00.000Z",
+      body: encodeArtifact(
+        "claim",
+        claim(
+          "builder",
+          laneOne,
+          tokenOne,
+          "2026-08-19T10:12:00.000Z",
+          "2026-08-19T10:16:00.000Z",
+          "release",
+        ),
+      ),
+    });
+    const state = resolve(comments);
+    expect(state.live).toEqual([]);
+    expect(state.lapsed).toEqual([]);
+    expect(state.released).toMatchObject([
+      { tokenNonce: tokenOne, releaseCommentId: 3 },
+    ]);
+  });
+
+  it("fails closed on duplicate or unanchored compact heartbeat comments", () => {
+    const comments = compactComments();
+    expect(() => resolve([...comments, { ...comments[1]!, id: 3 }])).toThrow(
+      /Multiple heartbeat/,
+    );
+    expect(() => resolve([comments[1]!])).toThrow(/original acquisition/);
+  });
+
+  it.each([
+    ["missing update time", undefined],
+    ["forged update time", "2026-08-19T10:13:00.000Z"],
+    ["late update after lapse", "2026-08-19T10:16:00.000Z"],
+    ["future update", "2099-08-19T10:14:00.000Z"],
+  ])("rejects a heartbeat with %s", (_name, updatedAt) => {
+    const comments = compactComments();
+    comments[1]!.updatedAt = updatedAt;
+    expect(() => resolve(comments)).toThrow(/heartbeat/);
+  });
+
+  it("rejects a heartbeat that was renewed only after the preceding window lapsed", () => {
+    const comments = compactComments();
+    comments[1]!.body = comments[1]!.body.replace(
+      '"previousExpiresAt":"2026-08-19T10:16:00.000Z"',
+      '"previousExpiresAt":"2026-08-19T10:14:00.000Z"',
+    );
+    expect(() => resolve(comments)).toThrow(/heartbeat/);
+  });
+
+  it.each([
+    { previousExpiresAt: "2026-08-19T10:14:00.000Z" },
+    { renewedAt: "2026-08-19T10:02:00.000Z" },
+  ])("anchors the first heartbeat to its acquisition: %j", (invalid) => {
+    const comments = compactComments();
+    const first = {
+      ...heartbeat(),
+      renewalCount: 1,
+      renewedAt: "2026-08-19T10:01:00.000Z",
+      previousExpiresAt: "2026-08-19T10:15:00.000Z",
+      expiresAt: "2026-08-19T10:16:00.000Z",
+    };
+    comments[1]!.updatedAt = first.renewedAt;
+    comments[1]!.body = encodeArtifact("claim", first);
+    expect(resolve(comments).lapsed).toHaveLength(1);
+    comments[1]!.body = encodeArtifact("claim", { ...first, ...invalid });
+    comments[1]!.updatedAt = invalid.renewedAt ?? first.renewedAt;
+    expect(() => resolve(comments)).toThrow(/acquisition window/);
+  });
+
+  it("refuses a heartbeat first created after the acquisition lapsed", () => {
+    const comments = compactComments();
+    comments[1]!.createdAt = "2026-08-19T10:16:00.000Z";
+    comments[1]!.updatedAt = "2026-08-19T10:17:00.000Z";
+    comments[1]!.body = encodeArtifact("claim", {
+      ...heartbeat(),
+      createdAt: comments[1]!.createdAt,
+      renewedAt: comments[1]!.updatedAt,
+      previousExpiresAt: "2026-08-19T10:18:00.000Z",
+      expiresAt: "2026-08-19T10:32:00.000Z",
+    });
+    expect(() => resolve(comments)).toThrow(/acquisition window/);
+  });
+
+  it("validates the compact record version and counters strictly", () => {
+    const record = {
+      ...claim(
+        "builder",
+        laneOne,
+        tokenOne,
+        "2026-08-19T10:01:00.000Z",
+        "2026-08-19T10:16:00.000Z",
+      ),
+      version: 3,
+      action: "renew",
+      acquisitionCommentId: 1,
+      renewedAt: "2026-08-19T10:01:00.000Z",
+      previousExpiresAt: "2026-08-19T10:15:00.000Z",
+      renewalCount: 1,
+    };
+    expect(ClaimRenewalRecordSchema.safeParse(record).success).toBe(true);
+    for (const invalid of [
+      { renewalCount: 0 },
+      { acquisitionCommentId: 0 },
+      { action: "acquire" },
+      { version: 4 },
+    ]) {
+      expect(
+        ClaimRenewalRecordSchema.safeParse({ ...record, ...invalid }).success,
+      ).toBe(false);
+    }
   });
 });

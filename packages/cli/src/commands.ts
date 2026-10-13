@@ -11,6 +11,7 @@ import path from "node:path";
 import {
   BuildRecordSchema,
   CiRerunSchema,
+  ClaimRenewalRecordSchema,
   DeploymentRecordSchema,
   EpicApprovalSchema,
   EpicPlanSchema,
@@ -38,6 +39,7 @@ import {
 import {
   resolveClaimState,
   resolveLiveClaims,
+  claimComment,
   systemClock,
   type Clock,
 } from "./claims.js";
@@ -1436,6 +1438,7 @@ async function claimOperation(
       winner: live[0],
       contenders: live.slice(1),
       lapsed: claimState.lapsed,
+      released: claimState.released,
       abandoned: live.length === 0 && claimState.lapsed.length > 0,
       policySha: policy.commitSha,
     });
@@ -1541,10 +1544,10 @@ async function claimOperation(
     await postCommentRecover(
       githubAdapter,
       issueNumber,
-      encodeArtifact("claim", release),
+      claimComment(release),
       actor,
     );
-    const readBack = resolveLiveClaims(
+    const releasedState = resolveClaimState(
       await githubAdapter.listIssueComments(issueNumber),
       issueNumber,
       policy.config,
@@ -1552,9 +1555,14 @@ async function claimOperation(
       policy.configDigest,
       commandContext.clock.now(),
     );
-    if (readBack.some((claim) => claim.tokenNonce === own.tokenNonce)) {
+    if (
+      !releasedState.released.some(
+        (claim) => claim.tokenNonce === own.tokenNonce,
+      )
+    ) {
       throw new OutcomeError("UNKNOWN", "Claim release failed read-back");
     }
+    const readBack = releasedState.live;
     if (
       prNumber === undefined &&
       readBack.length === 0 &&
@@ -1570,11 +1578,6 @@ async function claimOperation(
     return success("Claim released", { issue: issueNumber, release });
   }
   if (action === "renew") {
-    // A renewal re-posts an `acquire` under the SAME token and lane nonce with a
-    // later window, which the claim fold already treats as superseding the
-    // earlier record. So renewal needs no new artifact action: the point is that
-    // a builder still working can keep its claim rather than letting the window
-    // lapse and inviting a sibling to acquire the same issue.
     if (own === undefined) {
       throw new OutcomeError(
         "UNAUTHORIZED",
@@ -1585,50 +1588,90 @@ async function claimOperation(
         },
       );
     }
-    const renewal = {
-      version: 2 as const,
-      kind: "claim" as const,
-      action: "acquire" as const,
+    if (prNumber === undefined) {
+      await assertPolicyCurrent(githubAdapter, policy);
+    }
+    const currentComments = await githubAdapter.listIssueComments(issueNumber);
+    const renewalTime = commandContext.clock.now();
+    const current = resolveLiveClaims(
+      currentComments,
+      issueNumber,
+      policy.config,
+      policy.commitSha,
+      policy.configDigest,
+      renewalTime,
+    )[0];
+    if (current?.tokenNonce !== own.tokenNonce) {
+      throw new OutcomeError("STALE", "Claim changed or lapsed before renewal");
+    }
+    const heartbeat = currentComments.find(
+      (comment) => comment.id === current.renewalCommentId,
+    );
+    const previous =
+      heartbeat === undefined
+        ? undefined
+        : decodeArtifact(heartbeat.body, "claim");
+    const renewal = ClaimRenewalRecordSchema.parse({
+      version: 3,
+      kind: "claim",
+      action: "renew",
       issue: issueNumber,
       actor,
       laneNonce,
       tokenNonce: own.tokenNonce,
-      createdAt: now.toISOString(),
+      acquisitionCommentId: current.commentId,
+      createdAt: previous?.createdAt ?? renewalTime.toISOString(),
+      renewedAt: renewalTime.toISOString(),
+      previousExpiresAt: current.expiresAt,
       expiresAt: new Date(
-        now.getTime() + policy.config.issuePolicy.claimTtlSeconds * 1_000,
+        renewalTime.getTime() +
+          policy.config.issuePolicy.claimTtlSeconds * 1_000,
       ).toISOString(),
+      renewalCount: (current.renewalCount ?? 0) + 1,
       policySha: policy.commitSha,
       configDigest: policy.configDigest,
-    };
-    if (prNumber === undefined) {
-      await assertPolicyCurrent(githubAdapter, policy);
+    });
+    if (Date.parse(renewal.expiresAt) <= Date.parse(current.expiresAt)) {
+      throw new OutcomeError(
+        "STALE",
+        "Renewal clock did not advance the claim window",
+      );
     }
     if (booleanOption(parsed, "dry-run")) {
       return planned("Claim renewal", { renewal });
     }
-    await postCommentRecover(
-      githubAdapter,
-      issueNumber,
-      encodeArtifact("claim", renewal),
-      actor,
-    );
+    const body = claimComment(renewal);
+    if (heartbeat === undefined) {
+      await postCommentRecover(githubAdapter, issueNumber, body, actor);
+    } else {
+      await githubAdapter.updateComment(
+        heartbeat.id,
+        body,
+        actor,
+        heartbeat.body,
+      );
+    }
+    const renewedComments = await githubAdapter.listIssueComments(issueNumber);
     const renewed = resolveLiveClaims(
-      await githubAdapter.listIssueComments(issueNumber),
+      renewedComments,
       issueNumber,
       policy.config,
       policy.commitSha,
       policy.configDigest,
       commandContext.clock.now(),
-    ).find((claim) => claim.tokenNonce === own.tokenNonce);
-    if (renewed === undefined) {
+    )[0];
+    if (
+      renewed?.tokenNonce !== own.tokenNonce ||
+      renewed.expiresAt !== renewal.expiresAt ||
+      renewed.renewalCount !== renewal.renewalCount ||
+      !renewedComments.some(
+        (comment) =>
+          comment.id === renewed.renewalCommentId &&
+          comment.author === actor &&
+          comment.body === body,
+      )
+    ) {
       throw new OutcomeError("UNKNOWN", "Claim renewal failed read-back");
-    }
-    if (Date.parse(renewed.expiresAt) <= Date.parse(own.expiresAt)) {
-      throw new OutcomeError(
-        "UNKNOWN",
-        "Claim renewal did not extend the claim window",
-        { before: own.expiresAt, after: renewed.expiresAt },
-      );
     }
     return success("Claim renewed", { issue: issueNumber, claim: renewed });
   }
@@ -1676,7 +1719,7 @@ async function claimOperation(
   await postCommentRecover(
     githubAdapter,
     issueNumber,
-    encodeArtifact("claim", acquire),
+    claimComment(acquire),
     actor,
   );
   const resolved = resolveLiveClaims(
@@ -1697,7 +1740,7 @@ async function claimOperation(
     await postCommentRecover(
       githubAdapter,
       issueNumber,
-      encodeArtifact("claim", cleanup),
+      claimComment(cleanup),
       actor,
     );
     const cleaned = resolveLiveClaims(

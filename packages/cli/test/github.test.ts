@@ -42,6 +42,63 @@ describe("GitHub adapter contracts", () => {
     await expect(github.getIssue(9)).rejects.toThrow(/failed validation/);
   });
 
+  it("retains GitHub update times on comment reads and replacements", async () => {
+    const comment = {
+      id: 1,
+      body: "before",
+      created_at: "2026-08-19T10:00:00Z",
+      updated_at: "2026-08-19T10:01:00Z",
+      user: { login: "builder" },
+    };
+    const runner = new FakeProcessRunner([
+      result(JSON.stringify([[comment]])),
+      result(JSON.stringify(comment)),
+      result("{}"),
+      result(
+        JSON.stringify({
+          ...comment,
+          body: "after",
+          updated_at: "2026-08-19T10:02:00Z",
+        }),
+      ),
+    ]);
+    const github = new GitHubAdapter(runner, "owner/repo", ".");
+    expect(await github.listIssueComments(9)).toMatchObject([
+      { updatedAt: comment.updated_at },
+    ]);
+    expect(
+      await github.updateComment(1, "after", "builder", "before"),
+    ).toMatchObject({
+      body: "after",
+      updatedAt: "2026-08-19T10:02:00Z",
+    });
+  });
+
+  it("refuses stale or foreign comment replacements before writing", async () => {
+    for (const [body, author, code] of [
+      ["changed", "builder", "STALE"],
+      ["before", "other-builder", "UNAUTHORIZED"],
+    ]) {
+      const runner = new FakeProcessRunner([
+        result(
+          JSON.stringify({
+            id: 1,
+            body,
+            user: { login: author },
+            created_at: "2026-08-19T10:00:00Z",
+          }),
+        ),
+      ]);
+      const github = new GitHubAdapter(runner, "owner/repo", ".");
+      await expect(
+        github.updateComment(1, "after", "builder", "before"),
+      ).rejects.toMatchObject({
+        outcome: { code },
+      });
+      expect(runner.requests).toHaveLength(1);
+    }
+  });
+
   it("classifies transient gh failures", async () => {
     const github = new GitHubAdapter(
       new FakeProcessRunner([

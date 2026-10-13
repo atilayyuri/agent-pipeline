@@ -1,6 +1,7 @@
 import {
   ClaimRecordSchema,
   decodeArtifact,
+  encodeArtifact,
   type ClaimRecord,
 } from "./artifacts.js";
 import type { PipelineConfig } from "./config.js";
@@ -15,6 +16,14 @@ export const systemClock: Clock = {
   now: () => new Date(),
 };
 
+export function claimComment(record: ClaimRecord): string {
+  const summary =
+    record.action === "renew"
+      ? `Claim heartbeat: ${record.actor}, lane \`${record.laneNonce}\`. Renewed ${record.renewalCount} time(s); latest ${record.renewedAt}; expires ${record.expiresAt}.`
+      : `Claim ${record.action === "acquire" ? "acquired" : "released"}: ${record.actor}, lane \`${record.laneNonce}\`, at ${record.createdAt}.`;
+  return `${summary}\n\n${encodeArtifact("claim", record)}`;
+}
+
 export interface LiveClaim {
   actor: string;
   laneNonce: string;
@@ -22,6 +31,8 @@ export interface LiveClaim {
   createdAt: string;
   expiresAt: string;
   commentId: number;
+  renewalCommentId?: number;
+  renewalCount?: number;
 }
 
 function timestamp(value: string, field: string): number {
@@ -46,6 +57,7 @@ export interface ClaimState {
    * them together is how an abandoned lane looks identical to a fresh one.
    */
   lapsed: LiveClaim[];
+  released: Array<LiveClaim & { releasedAt: string; releaseCommentId: number }>;
 }
 
 export function resolveClaimState(
@@ -93,7 +105,36 @@ export function resolveClaimState(
       );
     }
     const ttlMs = config.issuePolicy.claimTtlSeconds * 1_000;
-    if (expires <= created || expires - created > ttlMs) {
+    let windowStart = created;
+    if (parsed.action === "renew") {
+      windowStart = timestamp(parsed.renewedAt, "renewedAt");
+      const previousExpires = timestamp(
+        parsed.previousExpiresAt,
+        "previousExpiresAt",
+      );
+      if (comment.updatedAt === undefined) {
+        throw new OutcomeError(
+          "MALFORMED",
+          "Claim heartbeat lacks GitHub updatedAt",
+        );
+      }
+      const githubUpdated = timestamp(comment.updatedAt, "GitHub updatedAt");
+      if (
+        windowStart < created ||
+        windowStart >= previousExpires ||
+        expires <= previousExpires ||
+        githubUpdated < githubCreated ||
+        githubUpdated >= previousExpires ||
+        githubUpdated > nowMs + skewMs ||
+        Math.abs(windowStart - githubUpdated) > skewMs
+      ) {
+        throw new OutcomeError(
+          "MALFORMED",
+          "Trusted claim heartbeat window or timestamp is invalid",
+        );
+      }
+    }
+    if (expires <= windowStart || expires - windowStart > ttlMs) {
       throw new OutcomeError(
         "MALFORMED",
         "Trusted claim marker TTL is invalid",
@@ -107,21 +148,28 @@ export function resolveClaimState(
         timestamp(right.comment.createdAt, "GitHub createdAt") ||
       left.comment.id - right.comment.id,
   );
-  const active = new Map<string, LiveClaim>();
+  const acquisitions = new Map<string, LiveClaim>();
+  const heartbeats = new Map<string, number>();
+  const releases = new Map<
+    string,
+    { comment: GitHubComment; record: ClaimRecord }
+  >();
   for (const { comment, record } of records) {
+    const existing = acquisitions.get(record.tokenNonce);
+    if (
+      existing !== undefined &&
+      (existing.actor !== record.actor ||
+        existing.laneNonce !== record.laneNonce)
+    ) {
+      throw new OutcomeError(
+        "MALFORMED",
+        record.action === "release"
+          ? "Trusted actor attempted to release another lane token"
+          : "Trusted actors reused a claim token across lanes",
+      );
+    }
     if (record.action === "acquire") {
-      const existing = active.get(record.tokenNonce);
-      if (
-        existing !== undefined &&
-        (existing.actor !== record.actor ||
-          existing.laneNonce !== record.laneNonce)
-      ) {
-        throw new OutcomeError(
-          "MALFORMED",
-          "Trusted actors reused a claim token across lanes",
-        );
-      }
-      active.set(record.tokenNonce, {
+      acquisitions.set(record.tokenNonce, {
         actor: record.actor,
         laneNonce: record.laneNonce,
         tokenNonce: record.tokenNonce,
@@ -129,19 +177,81 @@ export function resolveClaimState(
         expiresAt: record.expiresAt,
         commentId: existing?.commentId ?? comment.id,
       });
-    } else {
-      const existing = active.get(record.tokenNonce);
+    } else if (record.action === "renew") {
       if (
-        existing !== undefined &&
-        (existing.actor !== record.actor ||
-          existing.laneNonce !== record.laneNonce)
+        existing === undefined ||
+        existing.commentId !== record.acquisitionCommentId
+      ) {
+        throw new OutcomeError(
+          "MALFORMED",
+          "Claim heartbeat lacks its original acquisition",
+        );
+      }
+      if (
+        timestamp(comment.createdAt, "GitHub createdAt") >=
+          timestamp(existing.expiresAt, "expiresAt") ||
+        (record.renewalCount === 1 &&
+          (timestamp(record.renewedAt, "renewedAt") !==
+            timestamp(record.createdAt, "createdAt") ||
+            record.previousExpiresAt !== existing.expiresAt))
+      ) {
+        throw new OutcomeError(
+          "MALFORMED",
+          "Claim heartbeat does not continue its acquisition window",
+        );
+      }
+      if (heartbeats.has(record.tokenNonce)) {
+        throw new OutcomeError(
+          "CONFLICT",
+          "Multiple heartbeat comments exist for one claim token",
+        );
+      }
+      heartbeats.set(record.tokenNonce, comment.id);
+    } else {
+      releases.set(record.tokenNonce, { comment, record });
+    }
+  }
+  // Heartbeat edits must not change acquisition priority or undo an immutable
+  // release, including when an in-flight renewal finishes after the release.
+  const active = new Map(acquisitions);
+  for (const { comment, record } of records) {
+    if (record.action !== "renew") continue;
+    const acquisition = acquisitions.get(record.tokenNonce)!;
+    if (
+      timestamp(record.previousExpiresAt, "previousExpiresAt") <
+      timestamp(acquisition.expiresAt, "expiresAt")
+    ) {
+      throw new OutcomeError(
+        "MALFORMED",
+        "Claim heartbeat precedes a later acquisition window",
+      );
+    }
+    active.set(record.tokenNonce, {
+      ...acquisition,
+      expiresAt: record.expiresAt,
+      renewalCommentId: comment.id,
+      renewalCount: record.renewalCount,
+    });
+  }
+  const released: ClaimState["released"] = [];
+  for (const [token, { comment, record }] of releases) {
+    const claim = active.get(token);
+    if (claim !== undefined) {
+      if (
+        claim.actor !== record.actor ||
+        claim.laneNonce !== record.laneNonce
       ) {
         throw new OutcomeError(
           "MALFORMED",
           "Trusted actor attempted to release another lane token",
         );
       }
-      active.delete(record.tokenNonce);
+      released.push({
+        ...claim,
+        releasedAt: record.createdAt,
+        releaseCommentId: comment.id,
+      });
+      active.delete(token);
     }
   }
   const byAge = (left: LiveClaim, right: LiveClaim): number =>
@@ -150,6 +260,7 @@ export function resolveClaimState(
     left.commentId - right.commentId;
   const outstanding = [...active.values()];
   return {
+    released: released.sort(byAge),
     live: outstanding
       .filter((claim) => timestamp(claim.expiresAt, "expiresAt") > nowMs)
       .sort(byAge),

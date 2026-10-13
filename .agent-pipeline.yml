@@ -12,6 +12,14 @@ commands:
     timeoutSeconds: 900
     required: true
     when: always
+worktreeSetup:
+  run: [pnpm, install, --frozen-lockfile, --ignore-scripts]
+  paths:
+    - package.json
+    - pnpm-lock.yaml
+    - pnpm-workspace.yaml
+    - "packages/*/package.json"
+  timeoutSeconds: 900
 reviews:
   namespaces:
     - name: general

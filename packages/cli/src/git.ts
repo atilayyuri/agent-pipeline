@@ -93,6 +93,11 @@ export class GitAdapter {
     return output === "" ? [] : output.split("\n").filter(Boolean);
   }
 
+  async treeEntries(ref: string): Promise<string[]> {
+    const output = await this.execute(["ls-tree", "-r", "--full-tree", ref]);
+    return output === "" ? [] : output.split("\n").filter(Boolean);
+  }
+
   async isAncestor(ancestor: string, descendant: string): Promise<boolean> {
     const result = await this.runner.run({
       command: "git",

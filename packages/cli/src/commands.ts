@@ -103,6 +103,7 @@ export interface CommandEnvironment {
   runner: ProcessRunner;
   clock?: Clock;
   environment?: Readonly<Record<string, string | undefined>>;
+  signal?: AbortSignal;
 }
 
 interface CommandContext extends CommandEnvironment {
@@ -2104,6 +2105,62 @@ async function commandBuildPrepare(
       : integerOption(parsed, "pr"),
     "resume",
   );
+  const setup = ready.policy.config.worktreeSetup;
+  if (setup === undefined) {
+    return success("Build preparation checks passed", {
+      issue: ready.issue.number,
+      actor: ready.actor,
+      branch: ready.branch,
+      sha: ready.sha,
+      policySha: ready.policy.commitSha,
+      configDigest: ready.policy.configDigest,
+      setup: { state: "not-configured" },
+      untrustedContract: {
+        title: ready.issue.title,
+        body: ready.issue.body,
+      },
+    });
+  }
+  const state = await worktreeSetupState(commandContext, ready);
+  if (!state.prepared) {
+    const result = await commandContext.runner.run({
+      command: setup.run[0]!,
+      args: setup.run.slice(1),
+      cwd: commandContext.cwd,
+      inheritEnv: SAFE_COMMAND_ENV,
+      timeoutMs: setup.timeoutSeconds * 1_000,
+      maxOutputBytes: 8 * 1024 * 1024,
+      ...(commandContext.signal === undefined
+        ? {}
+        : { signal: commandContext.signal }),
+    });
+    if (result.timedOut || result.exitCode !== 0) {
+      throw new OutcomeError(
+        "COMMAND_FAILED",
+        "Worktree setup command failed",
+        {
+          argv: setup.run,
+          exitCode: result.exitCode,
+          timedOut: result.timedOut,
+          outputDigest: digest(`${result.stdout}\0${result.stderr}`),
+          stdoutTail: diagnosticTail(result.stdout),
+          stderrTail: diagnosticTail(result.stderr),
+        },
+      );
+    }
+    await commandContext.git.assertClean();
+    if ((await commandContext.git.headSha()) !== ready.sha) {
+      throw new OutcomeError(
+        "STALE",
+        "Worktree setup changed the prepared head",
+      );
+    }
+    await mkdir(path.dirname(state.marker), { recursive: true });
+    await writeFile(state.marker, `${state.record}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+  }
   return success("Build preparation checks passed", {
     issue: ready.issue.number,
     actor: ready.actor,
@@ -2111,11 +2168,50 @@ async function commandBuildPrepare(
     sha: ready.sha,
     policySha: ready.policy.commitSha,
     configDigest: ready.policy.configDigest,
+    setup: {
+      state: state.prepared ? "reused" : "completed",
+      argv: setup.run,
+    },
     untrustedContract: {
       title: ready.issue.title,
       body: ready.issue.body,
     },
   });
+}
+
+const DIAGNOSTIC_TAIL_CHARACTERS = 2_048;
+
+function diagnosticTail(output: string): string {
+  return output.slice(-DIAGNOSTIC_TAIL_CHARACTERS);
+}
+
+async function worktreeSetupState(
+  commandContext: CommandContext,
+  ready: Pick<Awaited<ReturnType<typeof assertBuildReady>>, "policy" | "sha">,
+): Promise<{ marker: string; record: string; prepared: boolean }> {
+  const marker = await commandContext.git.statePath(
+    "worktree-setup",
+    `${ready.policy.commitSha}-${ready.policy.configDigest}.json`,
+  );
+  const paths = ready.policy.config.worktreeSetup?.paths ?? [];
+  const entries = (await commandContext.git.treeEntries(ready.sha)).filter(
+    (entry) => matchesAny(paths, entry.slice(entry.indexOf("\t") + 1)),
+  );
+  const record = JSON.stringify({
+    inputsDigest: digest(entries.join("\n")),
+    policySha: ready.policy.commitSha,
+    configDigest: ready.policy.configDigest,
+  });
+  try {
+    return {
+      marker,
+      record,
+      prepared: (await readFile(marker, "utf8")).trim() === record,
+    };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return { marker, record, prepared: false };
+  }
 }
 
 async function commandVerifyCommands(
@@ -2132,6 +2228,15 @@ async function commandVerifyCommands(
       ? undefined
       : integerOption(parsed, "pr"),
   );
+  if (
+    ready.policy.config.worktreeSetup !== undefined &&
+    !(await worktreeSetupState(commandContext, ready)).prepared
+  ) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Worktree setup must complete before verification",
+    );
+  }
   const files = await commandContext.git.changedFiles(
     ready.policy.commitSha,
     ready.sha,

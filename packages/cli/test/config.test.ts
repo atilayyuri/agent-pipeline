@@ -43,6 +43,38 @@ describe("configuration", () => {
     ).toThrow(/actor may hold only one/i);
   });
 
+  it("requires trusted setup inputs and rejects unenforced sandbox claims", () => {
+    const config = testConfig();
+    expect(() =>
+      PipelineConfigSchema.parse({
+        ...config,
+        worktreeSetup: { run: ["tool", "setup"] },
+      }),
+    ).toThrow();
+    for (const claim of ["allowNetwork", "allowLifecycleScripts"]) {
+      expect(() =>
+        PipelineConfigSchema.parse({
+          ...config,
+          worktreeSetup: {
+            run: ["tool", "setup"],
+            paths: ["lockfile"],
+            [claim]: false,
+          },
+        }),
+      ).toThrow();
+    }
+    expect(
+      PipelineConfigSchema.parse({
+        ...config,
+        worktreeSetup: { run: ["tool", "setup"], paths: ["lockfile"] },
+      }).worktreeSetup,
+    ).toEqual({
+      run: ["tool", "setup"],
+      paths: ["lockfile"],
+      timeoutSeconds: 900,
+    });
+  });
+
   it("exports both runtime and package JSON Schema", async () => {
     const file = JSON.parse(
       await readFile("config.schema.json", "utf8"),

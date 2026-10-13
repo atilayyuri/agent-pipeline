@@ -465,6 +465,32 @@ The limits are guesses. Change them once you've seen your real changes — it's 
 
 ---
 
+## Preparing fresh worktrees
+
+Every builder starts in a fresh Git worktree, which has your tracked code but none of your ignored dependency state, such as `node_modules`.
+If your validation commands need installed dependencies, declare how to prepare them in `.agent-pipeline.yml`:
+
+```yaml
+worktreeSetup:
+  run: [pnpm, install, --frozen-lockfile, --ignore-scripts]
+  paths: # the files that decide whether setup must run again
+    - package.json
+    - pnpm-lock.yaml
+  timeoutSeconds: 900
+```
+
+`build prepare` runs this command before verification and reruns it only when the default-branch policy commit or one of the `paths` files changes.
+Verification refuses to run until setup has succeeded for the current policy and dependency inputs.
+
+**The command is the whole policy.** The pipeline does not sandbox it.
+It runs with the builder's network access and does whatever the command does, including package lifecycle scripts.
+If you don't want install scripts or network downloads, say so in the command itself, for example `--ignore-scripts` or an offline flag.
+The setup command is read only from your default branch, so an issue or a pull request can't change it.
+
+If setup fails, the builder sees the exit code and the last part of the command's output.
+
+---
+
 ## When something goes wrong
 
 | What you see | What it means | What to do |

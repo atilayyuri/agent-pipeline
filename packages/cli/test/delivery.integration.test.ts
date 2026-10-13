@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { configToYaml, type PipelineConfig } from "../src/config.js";
 import { decodeArtifact, encodeArtifact } from "../src/artifacts.js";
 import { classifyLane, phaseOf } from "../src/board.js";
@@ -10,18 +10,6 @@ import { cleanup, testConfig, workspace } from "./helpers.js";
 const directories: string[] = [];
 const bin = path.resolve("dist/bin.js");
 const nonce = "11111111-1111-4111-8111-111111111111";
-beforeAll(() => {
-  const result = spawnSync(
-    process.execPath,
-    [
-      path.resolve("node_modules/typescript/bin/tsc"),
-      "-p",
-      "tsconfig.build.json",
-    ],
-    { cwd: process.cwd(), encoding: "utf8" },
-  );
-  if (result.status !== 0) throw new Error(result.stdout || result.stderr);
-}, 120_000);
 afterEach(async () => {
   await Promise.all(directories.splice(0).map(cleanup));
 });
@@ -299,6 +287,87 @@ ${fail && name === "pre-merge-commit" ? "process.exit(1);" : ""}
 }
 
 describe("real CLI local delivery", () => {
+  it("prepares a fresh worktree before validation and reuses matching setup", async () => {
+    const setupArgv = [
+      process.execPath,
+      "-e",
+      "require('node:fs').mkdirSync('node_modules',{recursive:true});require('node:fs').writeFileSync('node_modules/.prepared','ready')",
+    ];
+    const f = await fixture({
+      commands: {
+        test: {
+          run: [
+            process.execPath,
+            "-e",
+            "if (!require('node:fs').existsSync('node_modules/.prepared')) process.exit(1)",
+          ],
+          required: true,
+          timeoutSeconds: 30,
+          when: "always",
+          paths: ["**"],
+        },
+      },
+      worktreeSetup: {
+        run: setupArgv,
+        paths: [".gitignore"],
+        timeoutSeconds: 30,
+      },
+    });
+    await writeFile(path.join(f.repo, ".gitignore"), "node_modules/\n");
+    f.git("add", ".gitignore");
+    f.git("commit", "--quiet", "-m", "Ignore prepared dependencies");
+
+    expect(
+      f.cli("verify", "commands", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({ code: "BLOCKED" });
+    expect(
+      f.cli("build", "prepare", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({
+      ok: true,
+      data: { setup: { state: "completed", argv: setupArgv } },
+    });
+    expect(
+      f.cli("verify", "commands", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({ ok: true });
+    expect(
+      f.cli("build", "prepare", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({ ok: true, data: { setup: { state: "reused" } } });
+  }, 30_000);
+
+  it("surfaces bounded setup diagnostics and keeps verification blocked", async () => {
+    const f = await fixture({
+      worktreeSetup: {
+        run: [
+          process.execPath,
+          "-e",
+          "process.stderr.write('x'.repeat(5000)+'registry unreachable');process.exit(7)",
+        ],
+        paths: ["**"],
+        timeoutSeconds: 30,
+      },
+    });
+
+    const failed = f.cli(
+      "build",
+      "prepare",
+      "--issue",
+      "9",
+      "--lane-nonce",
+      nonce,
+    );
+    expect(failed).toMatchObject({
+      ok: false,
+      code: "COMMAND_FAILED",
+      data: { exitCode: 7, timedOut: false },
+    });
+    const stderrTail = String(failed.data.stderrTail);
+    expect(stderrTail).toHaveLength(2_048);
+    expect(stderrTail.endsWith("registry unreachable")).toBe(true);
+    expect(
+      f.cli("verify", "commands", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({ code: "BLOCKED" });
+  }, 30_000);
+
   it("preserves ignored local files rather than overwriting them during base synchronization", async () => {
     const f = await fixture(
       {},

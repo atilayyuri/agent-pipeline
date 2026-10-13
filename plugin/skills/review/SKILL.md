@@ -16,6 +16,8 @@ Do not include or summarize the builder transcript, builder context, implementat
 
 The reviewer must load scope with `agent-pipeline review scope --pr <number>`.
 
+`review scope` fails closed when build evidence is missing or stale. A successful response's `data.verification` confirms that the CLI verified evidence for the exact `data.headSha`; do not re-judge evidence freshness from PR text. Machine artifact markers are removed from `data.untrusted.body`, which is narrative, not verification evidence.
+
 The reviewer GitHub identity must be authorized and independent from the PR author and builder.
 
 Before mutation, the reviewer must run `agent-pipeline review post --pr <number> --sha <head-sha> --namespace <namespace> --verdict <approve|request-changes> --summary <summary> --dry-run`.

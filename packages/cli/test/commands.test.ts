@@ -9,6 +9,7 @@ import {
   ClaimRecordSchema,
   ReviewVerdictSchema,
   VerificationEvidenceSchema,
+  decodeArtifact,
   encodeArtifact,
   evidenceDigest,
 } from "../src/artifacts.js";
@@ -462,6 +463,295 @@ function shipRunner(
     },
   };
 }
+
+describe("builder repair findings", () => {
+  async function repairFixture(overrides: Partial<PipelineConfig> = {}) {
+    const root = await workspace("builder-repair");
+    directories.push(root);
+    const config = policyConfig(overrides);
+    const fixture = shipRunner(config, "builder", [], undefined, undefined, {
+      label: "status:repair",
+    });
+    const options: {
+      commentsResponse?: ReturnType<typeof result>;
+      moveHeadAtRead?: number;
+      prBody?: string;
+      localSha?: string;
+    } = {};
+    let prReads = 0;
+    const runner = new RoutingRunner(async (request) => {
+      const args = request.args ?? [];
+      const joined = args.join(" ");
+      if (request.command === "git") {
+        if (args[0] === "status" || args[0] === "merge-base") return result();
+        if (joined === "rev-parse --absolute-git-dir")
+          return result(path.join(root, ".git"));
+        if (joined === "rev-parse HEAD")
+          return result(options.localSha ?? headSha);
+        if (joined === "branch --show-current") return result("feature");
+      }
+      if (
+        joined ===
+          "api --paginate --slurp repos/owner/repo/issues/7/comments?per_page=100" &&
+        options.commentsResponse !== undefined
+      ) {
+        return options.commentsResponse;
+      }
+      const response = await fixture.runner.run(request);
+      if (joined === "api repos/owner/repo/pulls/7") {
+        prReads += 1;
+        const pull = JSON.parse(response.stdout) as Record<string, unknown>;
+        if (options.prBody !== undefined) pull.body = options.prBody;
+        if (prReads === options.moveHeadAtRead)
+          pull.head = { sha: "f".repeat(40), ref: "feature" };
+        return result(JSON.stringify(pull));
+      }
+      return response;
+    });
+    const environment = {
+      cwd: root,
+      runner,
+      clock: { now: () => new Date("2026-08-19T09:59:59.000Z") },
+    };
+    const prepare = () =>
+      executeCommand(
+        [
+          "build",
+          "prepare",
+          "--issue",
+          "9",
+          "--pr",
+          "7",
+          "--lane-nonce",
+          "11111111-1111-4111-8111-111111111111",
+        ],
+        environment,
+      );
+    const write = async (summary: string, dryRun = false) => {
+      const evidencePath = path.join(root, "evidence.json");
+      await writeFile(evidencePath, JSON.stringify(fixture.verification));
+      return await executeCommand(
+        [
+          "verify",
+          "write",
+          "--pr",
+          "7",
+          "--evidence",
+          evidencePath,
+          "--lane-nonce",
+          "11111111-1111-4111-8111-111111111111",
+          "--summary",
+          summary,
+          ...(dryRun ? ["--dry-run"] : []),
+        ],
+        environment,
+      );
+    };
+    return { ...fixture, options, config, prepare, write };
+  }
+
+  it("returns the latest current trusted verdict per namespace with untrusted summaries", async () => {
+    const f = await repairFixture();
+    const original = decodeArtifact(f.comments[2]!.body, "review-verdict")!;
+    const verdict = {
+      ...original,
+      verdict: "request-changes" as const,
+      summary: "Add a regression test",
+    };
+    f.comments.push(
+      {
+        ...f.comments[2]!,
+        id: 5,
+        body: encodeArtifact("review-verdict", {
+          ...verdict,
+          namespace: "control",
+          summary: "Check the brief",
+        }),
+      },
+      {
+        ...f.comments[2]!,
+        id: 4,
+        body: encodeArtifact("review-verdict", verdict),
+      },
+    );
+    f.options.localSha = "e".repeat(40);
+    const prepared = await f.prepare();
+    expect(prepared).toMatchObject({
+      ok: true,
+      code: "OK",
+      data: {
+        sha: f.options.localSha,
+        setup: { state: "not-configured" },
+        untrustedContract: { title: "Original issue" },
+      },
+    });
+    expect(prepared).toMatchObject({
+      data: {
+        reviewVerdicts: [
+          {
+            sha: headSha,
+            policySha: baseSha,
+            configDigest: configDigest(f.config),
+            namespace: "source",
+            actor: "reviewer",
+            verdict: "request-changes",
+            untrustedSummary: "Add a regression test",
+          },
+          {
+            sha: headSha,
+            policySha: baseSha,
+            configDigest: configDigest(f.config),
+            namespace: "control",
+            actor: "reviewer",
+            verdict: "request-changes",
+            untrustedSummary: "Check the brief",
+          },
+        ],
+      },
+    });
+  });
+
+  it("orders verdicts by comment time before ID and keeps a later approval", async () => {
+    const f = await repairFixture();
+    const original = f.comments[2]!;
+    const verdict = decodeArtifact(original.body, "review-verdict")!;
+    f.comments.push({
+      ...original,
+      id: 99,
+      created_at: "2026-08-19T10:00:00.000Z",
+      body: encodeArtifact("review-verdict", {
+        ...verdict,
+        verdict: "request-changes",
+      }),
+    });
+    expect(await f.prepare()).toMatchObject({
+      data: { reviewVerdicts: [{ verdict: "approve" }] },
+    });
+  });
+
+  it.each([
+    { sha: "f".repeat(40) },
+    { policySha: "f".repeat(40) },
+    { configDigest: "f".repeat(64) },
+    { actor: "other-reviewer" },
+  ])(
+    "excludes verdicts with stale or mismatched binding %j",
+    async (change) => {
+      const f = await repairFixture();
+      const comment = f.comments[2]!;
+      const verdict = decodeArtifact(comment.body, "review-verdict")!;
+      comment.body = encodeArtifact("review-verdict", {
+        ...verdict,
+        ...change,
+      });
+      expect(await f.prepare()).toMatchObject({
+        data: { reviewVerdicts: [] },
+      });
+    },
+  );
+
+  it("does not trust findings posted by an unauthorized actor", async () => {
+    const f = await repairFixture();
+    f.comments[2]!.user.login = "outsider";
+    f.comments[2]!.body = "<!-- agent-pipeline:review-verdict:v1\ninvalid\n-->";
+    expect(await f.prepare()).toMatchObject({
+      data: { reviewVerdicts: [] },
+    });
+  });
+
+  it("reads request-changes in shared-login repair mode", async () => {
+    const config = testConfig();
+    const f = await repairFixture({
+      authentication: { mode: "shared-login" },
+      roles: { ...config.roles, reviewers: ["builder"] },
+    });
+    const comment = f.comments[2]!;
+    const verdict = decodeArtifact(comment.body, "review-verdict")!;
+    comment.body = encodeArtifact("review-verdict", {
+      ...verdict,
+      verdict: "request-changes",
+    });
+    expect(await f.prepare()).toMatchObject({
+      data: {
+        reviewVerdicts: [{ actor: "builder", verdict: "request-changes" }],
+      },
+    });
+  });
+
+  it.each([
+    { response: result("", 1, "503 unavailable"), code: "TRANSIENT" },
+    { response: result("invalid JSON"), code: "MALFORMED" },
+  ])(
+    "fails closed when findings cannot be read: $code",
+    async ({ response, code }) => {
+      const f = await repairFixture();
+      f.options.commentsResponse = response;
+      await expect(f.prepare()).rejects.toMatchObject({ outcome: { code } });
+    },
+  );
+
+  it("fails closed on malformed trusted review artifacts", async () => {
+    const f = await repairFixture();
+    f.comments[2]!.body = "<!-- agent-pipeline:review-verdict:v1\ninvalid\n-->";
+    await expect(f.prepare()).rejects.toMatchObject({
+      outcome: { code: "MALFORMED" },
+    });
+  });
+
+  it("blocks findings for a PR that belongs to another issue", async () => {
+    const f = await repairFixture();
+    const build = decodeArtifact(f.comments[0]!.body, "build-record")!;
+    f.options.prBody = encodeArtifact("build-record", { ...build, issue: 10 });
+    await expect(f.prepare()).rejects.toMatchObject({
+      outcome: { code: "BLOCKED" },
+    });
+  });
+
+  it("fails closed if the PR head moves during preparation", async () => {
+    const f = await repairFixture();
+    f.options.moveHeadAtRead = 3;
+    await expect(f.prepare()).rejects.toMatchObject({
+      outcome: { code: "STALE" },
+    });
+  });
+
+  it("publishes a head-bound disagreement without changing evidence or duplicating it", async () => {
+    const f = await repairFixture();
+    const summary =
+      "The finding is incorrect; the regression test covers this case.";
+    expect(await f.write(summary, true)).toMatchObject({ ok: true });
+    expect(f.comments).toHaveLength(3);
+    expect(await f.write(summary)).toMatchObject({
+      ok: true,
+      data: { sha: headSha, evidenceDigest: f.verification.digest },
+    });
+    expect(f.comments).toHaveLength(4);
+    expect(f.comments[3]!.body).toBe(
+      `## Builder repair summary (untrusted)\n\nHead: \`${headSha}\`\n\n${summary}`,
+    );
+    expect(await f.write(summary)).toMatchObject({
+      ok: true,
+      data: { idempotent: true },
+    });
+    expect(f.comments).toHaveLength(4);
+  });
+
+  it.each([
+    "",
+    "x".repeat(10_001),
+    "<!-- agent-pipeline:review-verdict:v1\n",
+    "\0",
+  ])(
+    "rejects invalid or artifact-bearing builder summaries",
+    async (summary) => {
+      const f = await repairFixture();
+      await expect(f.write(summary)).rejects.toMatchObject({
+        outcome: { code: "INVALID_INPUT" },
+      });
+      expect(f.comments).toHaveLength(3);
+    },
+  );
+});
 
 describe("managed dirty builder continuation", () => {
   it("isolates action scopes and revokes retained asynchronous contexts", async () => {

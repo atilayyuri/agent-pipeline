@@ -62,6 +62,20 @@ export const ReviewVerdictSchema = z
 
 export type ReviewVerdict = z.infer<typeof ReviewVerdictSchema>;
 
+export const BuildReviewVerdictSchema = z
+  .object({
+    sha: ReviewVerdictSchema.shape.sha,
+    policySha: ReviewVerdictSchema.shape.policySha,
+    configDigest: ReviewVerdictSchema.shape.configDigest,
+    actor: ReviewVerdictSchema.shape.actor,
+    namespace: ReviewVerdictSchema.shape.namespace,
+    verdict: ReviewVerdictSchema.shape.verdict,
+    untrustedSummary: ReviewVerdictSchema.shape.summary,
+  })
+  .strict();
+
+export type BuildReviewVerdict = z.infer<typeof BuildReviewVerdictSchema>;
+
 export const ClaimRecordSchema = z
   .object({
     version: z.literal(2),

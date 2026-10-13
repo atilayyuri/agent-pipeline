@@ -28,6 +28,10 @@ import {
   type RuntimeWorkerResult,
 } from "./runtime.js";
 import { withManagedDirtyResumeScope } from "./managed-dirty-resume.js";
+import {
+  BuildReviewVerdictSchema,
+  type BuildReviewVerdict,
+} from "./artifacts.js";
 
 export const maximumConcurrency = 8;
 
@@ -971,6 +975,7 @@ async function runLane(
       const workerRunId = randomUUID();
       const laneNonce = metadata.nonce;
       let preparedIssueContract: { title: string; body: string } | undefined;
+      let preparedReviewVerdicts: BuildReviewVerdict[] | undefined;
       try {
         if (managedDirtyResume) {
           const worktree = await realpath(cwd);
@@ -1019,6 +1024,23 @@ async function runLane(
             title: prepared.untrustedContract.title,
             body: prepared.untrustedContract.body,
           };
+          if (!Array.isArray(prepared.reviewVerdicts)) {
+            throw new OutcomeError(
+              "MALFORMED",
+              "Build preparation returned no readable review verdicts",
+            );
+          }
+          preparedReviewVerdicts = prepared.reviewVerdicts.map((verdict) => {
+            const parsed = BuildReviewVerdictSchema.safeParse(verdict);
+            if (!parsed.success) {
+              throw new OutcomeError(
+                "MALFORMED",
+                "Build preparation returned invalid review verdicts",
+                { issues: parsed.error.issues },
+              );
+            }
+            return parsed.data;
+          });
         }
         await writeFile(
           path.join(owned.directory, "owner.json"),
@@ -1083,6 +1105,9 @@ async function runLane(
             ...(preparedIssueContract === undefined
               ? {}
               : { preparedIssueContract }),
+            ...(preparedReviewVerdicts === undefined
+              ? {}
+              : { preparedReviewVerdicts }),
           },
           dependencies,
         );

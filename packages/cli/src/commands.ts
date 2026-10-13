@@ -23,6 +23,7 @@ import {
   encodeArtifact,
   evidenceDigest,
   stableJson,
+  type BuildReviewVerdict,
   type VerificationEvidence,
 } from "./artifacts.js";
 import {
@@ -438,6 +439,37 @@ function trustedArtifacts<K extends Parameters<typeof decodeArtifact>[1]>(
     }
   }
   return results;
+}
+
+function latestReviewVerdicts(
+  comments: readonly GitHubComment[],
+  policy: TrustedPolicy,
+  sha: string,
+) {
+  const verdicts = trustedArtifacts(
+    comments,
+    "review-verdict",
+    policy.config.roles.reviewers,
+  ).filter(
+    ({ artifact, comment }) =>
+      artifact.actor === comment.author &&
+      artifact.sha === sha &&
+      artifact.policySha === policy.commitSha &&
+      artifact.configDigest === policy.configDigest,
+  );
+  const latest = new Map<string, (typeof verdicts)[number]>();
+  for (const verdict of verdicts) {
+    const previous = latest.get(verdict.artifact.namespace);
+    if (
+      previous === undefined ||
+      verdict.comment.createdAt.localeCompare(previous.comment.createdAt) > 0 ||
+      (verdict.comment.createdAt === previous.comment.createdAt &&
+        verdict.comment.id > previous.comment.id)
+    ) {
+      latest.set(verdict.artifact.namespace, verdict);
+    }
+  }
+  return latest;
 }
 
 async function postCommentRecover(
@@ -2091,18 +2123,77 @@ async function commandBuildSync(
   );
 }
 
+async function buildReviewVerdicts(
+  ready: Awaited<ReturnType<typeof assertBuildReady>>,
+  prNumber: number | undefined,
+): Promise<BuildReviewVerdict[]> {
+  const reviewVerdicts: BuildReviewVerdict[] = [];
+  if (prNumber !== undefined) {
+    const pull = await ready.github.getPullRequest(prNumber);
+    const build = decodeArtifact(pull.body, "build-record");
+    if (
+      pull.state.toLowerCase() !== "open" ||
+      pull.author !== ready.actor ||
+      pull.headRef !== ready.branch ||
+      pull.baseSha !== ready.policy.commitSha ||
+      build?.issue !== ready.issue.number ||
+      build.builder !== ready.actor ||
+      build.laneNonce !== ready.claim.laneNonce
+    ) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "PR identity does not match the claimed issue branch",
+      );
+    }
+    const latest = latestReviewVerdicts(
+      await ready.github.listIssueComments(prNumber),
+      ready.policy,
+      pull.headSha,
+    );
+    for (const { artifact } of latest.values()) {
+      reviewVerdicts.push({
+        sha: artifact.sha,
+        policySha: artifact.policySha,
+        configDigest: artifact.configDigest,
+        actor: artifact.actor,
+        namespace: artifact.namespace,
+        verdict: artifact.verdict,
+        untrustedSummary: artifact.summary,
+      });
+    }
+    const observed = await ready.github.getPullRequest(prNumber);
+    if (
+      observed.headSha !== pull.headSha ||
+      observed.baseSha !== pull.baseSha ||
+      observed.baseRef !== pull.baseRef ||
+      observed.headRef !== pull.headRef ||
+      observed.author !== pull.author ||
+      observed.state !== pull.state ||
+      observed.body !== pull.body
+    ) {
+      throw new OutcomeError(
+        "STALE",
+        "PR identity, head or trusted base changed while reading review findings",
+      );
+    }
+  }
+  return reviewVerdicts;
+}
+
 async function commandBuildPrepare(
   commandContext: CommandContext,
   parsed: ParsedArguments,
 ): Promise<Outcome> {
   rejectUnknownOptions(parsed, ["issue", "lane-nonce", "pr"]);
+  const prNumber =
+    option(parsed, "pr") === undefined
+      ? undefined
+      : integerOption(parsed, "pr");
   const ready = await assertBuildReady(
     commandContext,
     integerOption(parsed, "issue"),
     requiredOption(parsed, "lane-nonce"),
-    option(parsed, "pr") === undefined
-      ? undefined
-      : integerOption(parsed, "pr"),
+    prNumber,
     "resume",
   );
   const setup = ready.policy.config.worktreeSetup;
@@ -2114,6 +2205,7 @@ async function commandBuildPrepare(
       sha: ready.sha,
       policySha: ready.policy.commitSha,
       configDigest: ready.policy.configDigest,
+      reviewVerdicts: await buildReviewVerdicts(ready, prNumber),
       setup: { state: "not-configured" },
       untrustedContract: {
         title: ready.issue.title,
@@ -2168,6 +2260,7 @@ async function commandBuildPrepare(
     sha: ready.sha,
     policySha: ready.policy.commitSha,
     configDigest: ready.policy.configDigest,
+    reviewVerdicts: await buildReviewVerdicts(ready, prNumber),
     setup: {
       state: state.prepared ? "reused" : "completed",
       argv: setup.run,
@@ -2363,9 +2456,32 @@ async function commandVerifyWrite(
   commandContext: CommandContext,
   parsed: ParsedArguments,
 ): Promise<Outcome> {
-  rejectUnknownOptions(parsed, ["pr", "evidence", "lane-nonce", "dry-run"]);
+  rejectUnknownOptions(parsed, [
+    "pr",
+    "evidence",
+    "lane-nonce",
+    "summary",
+    "dry-run",
+  ]);
+  const summary = option(parsed, "summary");
+  if (
+    summary !== undefined &&
+    (summary.trim() === "" ||
+      summary.length > 10_000 ||
+      summary.includes("\0") ||
+      summary.includes("<!-- agent-pipeline:"))
+  ) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "Builder summary must be nonempty, at most 10000 characters, and contain no artifact markers or NUL",
+    );
+  }
   const prNumber = integerOption(parsed, "pr");
   const evidence = await readEvidenceFile(commandContext, parsed);
+  const summaryBody =
+    summary === undefined
+      ? undefined
+      : `## Builder repair summary (untrusted)\n\nHead: \`${evidence.sha}\`\n\n${summary}`;
   const githubAdapter = await github(commandContext);
   const scope = await reviewScope(githubAdapter, prNumber);
   const actor = await githubAdapter.currentActor();
@@ -2455,7 +2571,15 @@ async function commandVerifyWrite(
     existingEvidence.length === 1 &&
     existingEvidence[0]!.artifact.digest === evidence.digest &&
     existingEvidence[0]!.artifact.actor === actor;
-  if (compatibleBuild && compatibleEvidence) {
+  const recordedSummary =
+    summaryBody === undefined ||
+    existingComments.some(
+      (comment) =>
+        comment.author === actor &&
+        (comment.body === summaryBody ||
+          comment.body.endsWith(`\n${summaryBody}`)),
+    );
+  if (compatibleBuild && compatibleEvidence && recordedSummary) {
     const issue = await githubAdapter.getIssue(evidence.issue);
     if (
       !booleanOption(parsed, "dry-run") &&
@@ -2485,11 +2609,13 @@ async function commandVerifyWrite(
       evidenceDigest: evidence.digest,
       sha: evidence.sha,
       build,
+      ...(summaryBody === undefined ? {} : { untrustedSummary: summary }),
     });
   }
   const body = [
     ...(compatibleBuild ? [] : [encodeArtifact("build-record", build)]),
     ...(compatibleEvidence ? [] : [encodeArtifact("verification", evidence)]),
+    ...(recordedSummary || summaryBody === undefined ? [] : [summaryBody]),
   ].join("\n");
   const comment = await postCommentRecover(
     githubAdapter,
@@ -3186,29 +3312,7 @@ async function verifyShip(
     });
   }
   const comments = await githubAdapter.listIssueComments(prNumber);
-  const verdicts = trustedArtifacts(
-    comments,
-    "review-verdict",
-    scope.policy.config.roles.reviewers,
-  ).filter(
-    ({ artifact, comment }) =>
-      artifact.actor === comment.author &&
-      artifact.sha === scope.pr.headSha &&
-      artifact.policySha === scope.policy.commitSha &&
-      artifact.configDigest === scope.policy.configDigest,
-  );
-  const latest = new Map<string, (typeof verdicts)[number]>();
-  for (const verdict of verdicts) {
-    const previous = latest.get(verdict.artifact.namespace);
-    if (
-      previous === undefined ||
-      verdict.comment.createdAt.localeCompare(previous.comment.createdAt) > 0 ||
-      (verdict.comment.createdAt === previous.comment.createdAt &&
-        verdict.comment.id > previous.comment.id)
-    ) {
-      latest.set(verdict.artifact.namespace, verdict);
-    }
-  }
+  const latest = latestReviewVerdicts(comments, scope.policy, scope.pr.headSha);
   const pushers = await githubAdapter.listPullRequestCommitActors(prNumber);
   const disallowed = new Set([
     scope.pr.author,

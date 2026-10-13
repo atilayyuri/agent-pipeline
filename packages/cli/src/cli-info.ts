@@ -24,7 +24,7 @@ const commandHelp: Readonly<Record<string, string>> = {
   build:
     "build prepare|sync|push --issue NUMBER --lane-nonce UUID [--pr NUMBER]\n       agent-pipeline build commit --issue NUMBER --lane-nonce UUID --paths FILE1,FILE2 --message TEXT [--pr NUMBER]\n       agent-pipeline build open-pr --issue NUMBER --lane-nonce UUID --evidence PATH --title TEXT --body TEXT --deviations TEXT [--draft] [--dry-run]",
   verify:
-    "verify commands --issue NUMBER --lane-nonce UUID [--pr NUMBER] [--name NAME] (returns Git-owned data.output)\n       agent-pipeline verify write --pr NUMBER --evidence PATH --lane-nonce UUID [--dry-run]",
+    "verify commands --issue NUMBER --lane-nonce UUID [--pr NUMBER] [--name NAME] (returns Git-owned data.output)\n       agent-pipeline verify write --pr NUMBER --evidence PATH --lane-nonce UUID [--summary TEXT] [--dry-run]",
   review:
     "review scope --pr NUMBER [--namespace NAME] | review prepare --pr NUMBER --sha SHA\n       agent-pipeline review post --pr NUMBER --sha SHA --namespace NAME --verdict approve|request-changes --summary TEXT [--dry-run]",
   "heal-ci":

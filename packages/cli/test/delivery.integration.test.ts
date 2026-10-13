@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { configToYaml, type PipelineConfig } from "../src/config.js";
 import { decodeArtifact, encodeArtifact } from "../src/artifacts.js";
 import { classifyLane, phaseOf } from "../src/board.js";
@@ -10,18 +10,6 @@ import { cleanup, testConfig, workspace } from "./helpers.js";
 const directories: string[] = [];
 const bin = path.resolve("dist/bin.js");
 const nonce = "11111111-1111-4111-8111-111111111111";
-beforeAll(() => {
-  const result = spawnSync(
-    process.execPath,
-    [
-      path.resolve("node_modules/typescript/bin/tsc"),
-      "-p",
-      "tsconfig.build.json",
-    ],
-    { cwd: process.cwd(), encoding: "utf8" },
-  );
-  if (result.status !== 0) throw new Error(result.stdout || result.stderr);
-}, 120_000);
 afterEach(async () => {
   await Promise.all(directories.splice(0).map(cleanup));
 });

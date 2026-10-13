@@ -1,23 +1,11 @@
 import { spawnSync } from "node:child_process";
 import { chmod, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { cleanup, workspace } from "./helpers.js";
 
 const directories: string[] = [];
 const entrypoint = path.resolve("test/fixtures/dispatch-main.mjs");
-beforeAll(() => {
-  const built = spawnSync(
-    process.execPath,
-    [
-      path.resolve("node_modules/typescript/bin/tsc"),
-      "-p",
-      "tsconfig.build.json",
-    ],
-    { cwd: process.cwd(), encoding: "utf8" },
-  );
-  if (built.status !== 0) throw new Error(built.stdout || built.stderr);
-}, 120_000);
 afterEach(async () => {
   await Promise.all(directories.splice(0).map(cleanup));
 });

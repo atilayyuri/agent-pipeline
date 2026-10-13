@@ -488,7 +488,7 @@ describe("real CLI local delivery", () => {
       comments: Record<string, Array<{ body: string }>>;
     };
     expect(published.comments["7"]!.at(-1)!.body).toContain(
-      `Head: \`${repaired.data.sha}\`\n\n${summary}`,
+      `Head: \`${String(repaired.data.sha)}\`\n\n${summary}`,
     );
     expect(f.cli("operate", "next-state", "7")).toMatchObject({
       ok: true,

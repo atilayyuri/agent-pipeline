@@ -2176,26 +2176,26 @@ async function buildReviewVerdicts(
         "PR identity, head or trusted base changed while reading review findings",
       );
     }
-    return reviewVerdicts;
+  }
+  return reviewVerdicts;
 }
 
 async function commandBuildPrepare(
-    commandContext: CommandContext,
-    parsed: ParsedArguments,
+  commandContext: CommandContext,
+  parsed: ParsedArguments,
 ): Promise<Outcome> {
-    rejectUnknownOptions(parsed, ["issue", "lane-nonce", "pr"]);
-    const prNumber =
-      option(parsed, "pr") === undefined
-        ? undefined
-        : integerOption(parsed, "pr");
-    const ready = await assertBuildReady(
-      commandContext,
-      integerOption(parsed, "issue"),
-      requiredOption(parsed, "lane-nonce"),
-      prNumber,
-      "resume",
-    );
-  }
+  rejectUnknownOptions(parsed, ["issue", "lane-nonce", "pr"]);
+  const prNumber =
+    option(parsed, "pr") === undefined
+      ? undefined
+      : integerOption(parsed, "pr");
+  const ready = await assertBuildReady(
+    commandContext,
+    integerOption(parsed, "issue"),
+    requiredOption(parsed, "lane-nonce"),
+    prNumber,
+    "resume",
+  );
   const setup = ready.policy.config.worktreeSetup;
   if (setup === undefined) {
     return success("Build preparation checks passed", {

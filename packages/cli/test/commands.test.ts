@@ -635,7 +635,10 @@ describe("builder repair findings", () => {
       const f = await repairFixture();
       const comment = f.comments[2]!;
       const verdict = decodeArtifact(comment.body, "review-verdict")!;
-      comment.body = encodeArtifact("review-verdict", { ...verdict, ...change });
+      comment.body = encodeArtifact("review-verdict", {
+        ...verdict,
+        ...change,
+      });
       expect(await f.prepare()).toMatchObject({
         data: { reviewVerdicts: [] },
       });

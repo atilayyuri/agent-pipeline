@@ -572,7 +572,8 @@ describe("lane claim resolution", () => {
     ["future update", "2099-08-19T10:14:00.000Z"],
   ])("rejects a heartbeat with %s", (_name, updatedAt) => {
     const comments = compactComments();
-    comments[1]!.updatedAt = updatedAt;
+    if (updatedAt === undefined) delete comments[1]!.updatedAt;
+    else comments[1]!.updatedAt = updatedAt;
     expect(() => resolve(comments)).toThrow(/heartbeat/);
   });
 

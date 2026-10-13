@@ -894,9 +894,8 @@ describe("compact claim lifecycle commands", () => {
         );
       }
       if (args.includes("PUT") && joined.includes("/issues/9/labels")) {
-        labels = (
-          JSON.parse(request.input ?? "{}") as { labels: string[] }
-        ).labels;
+        labels = (JSON.parse(request.input ?? "{}") as { labels: string[] })
+          .labels;
         return result(JSON.stringify(labels));
       }
       if (joined === commentListRequest) {
@@ -904,9 +903,8 @@ describe("compact claim lifecycle commands", () => {
         return result(JSON.stringify([comments]));
       }
       if (args.includes("POST") && joined.includes("/issues/9/comments")) {
-        const body = (
-          JSON.parse(request.input ?? "{}") as { body: string }
-        ).body;
+        const body = (JSON.parse(request.input ?? "{}") as { body: string })
+          .body;
         const comment = {
           id: comments.length + 1,
           body,
@@ -1156,7 +1154,7 @@ describe("compact claim lifecycle commands", () => {
     f.advance(60);
     f.hooks.beforeRead = () => {
       f.comments[1]!.body = `Concurrent edit\n${f.comments[1]!.body}`;
-      f.hooks.beforeRead = undefined;
+      delete f.hooks.beforeRead;
     };
     await expect(f.run("renew")).rejects.toMatchObject({
       outcome: { code: "STALE" },

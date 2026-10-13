@@ -909,7 +909,8 @@ describe("trusted evidence policy", () => {
     const stderr = `stderr-prefix${"e".repeat(2_048)}`;
     const runner = new RoutingRunner(async (request) => {
       if (request.command === "git") return await nodeRunner.run(request);
-      if (request.command === "failing-command") return result(stdout, 1, stderr);
+      if (request.command === "failing-command")
+        return result(stdout, 1, stderr);
       const joined = (request.args ?? []).join(" ");
       if (joined === "api repos/owner/repo")
         return result(JSON.stringify({ default_branch: "main" }));

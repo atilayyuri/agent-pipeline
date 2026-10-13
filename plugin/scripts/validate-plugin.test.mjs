@@ -8,6 +8,40 @@ import test from "node:test";
 
 const plugin = fileURLToPath(new URL("../", import.meta.url));
 
+test("builder permits only a bounded, diagnosed verification repair loop", async () => {
+  const brief = await readFile(path.join(plugin, "agents/builder.md"), "utf8");
+  assert.match(
+    brief,
+    /at most 3 verification attempts per stage, counting the initial attempt/,
+  );
+  assert.match(
+    brief,
+    /Only a well-formed `verify commands` outcome with code `COMMAND_FAILED` and diagnostics/,
+  );
+  for (const field of [
+    "argv",
+    "exitCode",
+    "timedOut",
+    "outputDigest",
+    "stdoutTail",
+    "stderrTail",
+  ]) {
+    assert.ok(brief.includes(`\`${field}\``), field);
+  }
+  assert.match(
+    brief,
+    /fix the diagnosed cause inside the immutable issue contract, commit the exact repair paths with `build commit`, and verify again/,
+  );
+  assert.match(brief, /third attempt fails/);
+  assert.match(
+    brief,
+    /Stop on lost claims, moved heads, policy changes, missing evidence, malformed outcomes, or any other nonzero CLI outcome/,
+  );
+  assert.match(brief, /formatter or commit failure still stops the stage/);
+  assert.match(brief, /never omit checks, weaken policy, or reuse stale evidence/);
+  assert.match(brief, /do not run a formatter directly or widen `--paths`/);
+});
+
 for (const skill of [
   "triage",
   "plan-epic",

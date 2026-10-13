@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   access,
+  lstat,
   mkdir,
   readFile,
   readdir,
@@ -1895,6 +1896,35 @@ async function commandBuildCommit(
       "Commit identity differs from the validated builder actor",
     );
   }
+  const format = await formatCommitPaths(
+    commandContext,
+    ready.policy.config,
+    requested,
+  );
+  if (ready.policy.config.formatOnCommit !== undefined) {
+    const checked = await assertBuildReady(
+      commandContext,
+      ready.issue.number,
+      requiredOption(parsed, "lane-nonce"),
+      option(parsed, "pr") === undefined
+        ? undefined
+        : integerOption(parsed, "pr"),
+      "dirty",
+    );
+    if (
+      checked.sha !== ready.sha ||
+      checked.branch !== ready.branch ||
+      checked.claim.tokenNonce !== ready.claim.tokenNonce ||
+      checked.policy.commitSha !== ready.policy.commitSha ||
+      checked.policy.configDigest !== ready.policy.configDigest
+    ) {
+      throw new OutcomeError(
+        "STALE",
+        "Branch, claim or policy changed during formatting",
+      );
+    }
+    await assertPolicyCurrent(ready.github, ready.policy);
+  }
   const sha = await commandContext.git.commitPaths(
     requested,
     message,
@@ -1922,7 +1952,132 @@ async function commandBuildCommit(
     branch: ready.branch,
     sha,
     paths: requested,
+    format,
   });
+}
+
+async function formatterTargets(
+  cwd: string,
+  requested: readonly string[],
+): Promise<string[]> {
+  const root = await realpath(cwd);
+  const targets: string[] = [];
+  for (const file of requested) {
+    const absolute = path.resolve(root, file);
+    try {
+      const stat = await lstat(absolute);
+      if (!stat.isFile() || (await realpath(absolute)) !== absolute) {
+        throw new OutcomeError(
+          "BLOCKED",
+          "Formatter targets must be regular worktree files, not symlinks or directories",
+          { path: file },
+        );
+      }
+      // Prefixing prevents a leading dash from becoming a formatter option.
+      targets.push(`./${file}`);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  return targets;
+}
+
+async function formatterSnapshot(
+  commandContext: CommandContext,
+): Promise<Map<string, string>> {
+  const files = await commandContext.git.worktreePaths();
+  const snapshot = new Map<string, string>();
+  for (let offset = 0; offset < files.length; offset += 64) {
+    await Promise.all(
+      files.slice(offset, offset + 64).map(async (file) => {
+        try {
+          const stat = await lstat(path.resolve(commandContext.cwd, file), {
+            bigint: true,
+          });
+          snapshot.set(
+            file,
+            `${stat.mode}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`,
+          );
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          snapshot.set(file, "absent");
+        }
+      }),
+    );
+  }
+  return snapshot;
+}
+
+async function formatCommitPaths(
+  commandContext: CommandContext,
+  config: PipelineConfig,
+  requested: readonly string[],
+) {
+  const formatter = config.formatOnCommit;
+  if (formatter === undefined) return { state: "not-configured" as const };
+  const targets = await formatterTargets(commandContext.cwd, requested);
+  if (targets.length === 0)
+    return {
+      state: "skipped" as const,
+      reason: "Only deleted files were listed",
+      rewritten: [],
+    };
+  const before = await formatterSnapshot(commandContext);
+  const argv = [...formatter.run, ...targets];
+  const result = await commandContext.runner.run({
+    command: argv[0]!,
+    args: argv.slice(1),
+    cwd: commandContext.cwd,
+    inheritEnv: SAFE_COMMAND_ENV,
+    timeoutMs: formatter.timeoutSeconds * 1_000,
+    maxOutputBytes: 8 * 1024 * 1024,
+    ...(commandContext.signal === undefined
+      ? {}
+      : { signal: commandContext.signal }),
+  });
+  const after = await formatterSnapshot(commandContext);
+  const changed = [...new Set([...before.keys(), ...after.keys()])]
+    .filter((file) => before.get(file) !== after.get(file))
+    .sort();
+  const outside = changed.filter((file) => !requested.includes(file));
+  const diagnostics = {
+    argv,
+    exitCode: result.exitCode,
+    timedOut: result.timedOut,
+    outputDigest: digest(`${result.stdout}\0${result.stderr}`),
+    stdoutTail: diagnosticTail(result.stdout),
+    stderrTail: diagnosticTail(result.stderr),
+    rewritten: changed.filter((file) => requested.includes(file)),
+    outside,
+  };
+  if (result.timedOut || result.exitCode !== 0) {
+    throw new OutcomeError(
+      "COMMAND_FAILED",
+      "Format-on-commit command failed",
+      diagnostics,
+    );
+  }
+  if (outside.length > 0) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Formatter changed files outside the explicit issue scope",
+      diagnostics,
+    );
+  }
+  await formatterTargets(commandContext.cwd, requested);
+  const dirty = await commandContext.git.dirtyPaths();
+  if (dirty.length === 0 || dirty.some((file) => !requested.includes(file))) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Formatted changes must remain within the explicit issue scope and cannot be empty",
+      { dirty, requested, ...diagnostics },
+    );
+  }
+  return {
+    state: "completed" as const,
+    argv,
+    rewritten: diagnostics.rewritten,
+  };
 }
 
 async function commandBuildPush(

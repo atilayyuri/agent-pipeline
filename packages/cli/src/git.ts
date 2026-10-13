@@ -146,6 +146,18 @@ export class GitAdapter {
     ].sort();
   }
 
+  async worktreePaths(): Promise<string[]> {
+    // No exclusion rules: formatter scope checks must also see ignored files.
+    const output = await this.execute([
+      "ls-files",
+      "--cached",
+      "--others",
+      "--full-name",
+      "-z",
+    ]);
+    return [...new Set(output.split("\0").filter(Boolean))].sort();
+  }
+
   async statePath(...segments: string[]): Promise<string> {
     const gitDirectory = await this.execute([
       "rev-parse",

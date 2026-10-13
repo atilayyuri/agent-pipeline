@@ -368,6 +368,134 @@ describe("real CLI local delivery", () => {
     ).toMatchObject({ code: "BLOCKED" });
   }, 30_000);
 
+  it("prepares repair findings and publishes disagreement evidence on a fresh head", async () => {
+    const f = await fixture({
+      worktreeSetup: {
+        run: [process.execPath, "-e", "process.exit(0)"],
+        paths: [".agent-pipeline.yml"],
+        timeoutSeconds: 30,
+      },
+    });
+    const scope = ["--issue", "9", "--lane-nonce", nonce];
+    expect(f.cli("build", "prepare", ...scope)).toMatchObject({ ok: true });
+    await writeFile(path.join(f.repo, "src/main.txt"), "implementation\n");
+    const committed = f.cli(
+      "build",
+      "commit",
+      ...scope,
+      "--paths",
+      "src/main.txt",
+      "--message",
+      "Implement issue",
+    );
+    expect(committed).toMatchObject({ ok: true });
+    const verified = f.cli("verify", "commands", ...scope);
+    expect(verified).toMatchObject({ ok: true });
+    expect(f.cli("build", "push", ...scope)).toMatchObject({ ok: true });
+    expect(
+      f.cli(
+        "build",
+        "open-pr",
+        ...scope,
+        "--evidence",
+        String(verified.data.output),
+        "--title",
+        "Change",
+        "--body",
+        "Implementation",
+        "--deviations",
+        "None.",
+      ),
+    ).toMatchObject({ ok: true });
+    await f.update({ actor: "reviewer" });
+    expect(
+      f.cli(
+        "review",
+        "post",
+        "--pr",
+        "7",
+        "--sha",
+        String(committed.data.sha),
+        "--namespace",
+        "source",
+        "--verdict",
+        "request-changes",
+        "--summary",
+        "Document the existing behavior",
+      ),
+    ).toMatchObject({ ok: true });
+    await f.update({ actor: "builder" });
+    const prepared = f.cli("build", "prepare", ...scope, "--pr", "7");
+    expect(prepared).toMatchObject({
+      ok: true,
+      data: {
+        setup: { state: "reused" },
+        reviewVerdicts: [
+          {
+            sha: committed.data.sha,
+            policySha: f.baseSha,
+            actor: "reviewer",
+            namespace: "source",
+            verdict: "request-changes",
+            untrustedSummary: "Document the existing behavior",
+          },
+        ],
+      },
+    });
+    await writeFile(
+      path.join(f.repo, "src/main.txt"),
+      "implementation\n# This behavior already satisfies the issue contract.\n",
+    );
+    const repaired = f.cli(
+      "build",
+      "commit",
+      ...scope,
+      "--pr",
+      "7",
+      "--paths",
+      "src/main.txt",
+      "--message",
+      "Document evidence for the disputed finding",
+    );
+    expect(repaired).toMatchObject({ ok: true });
+    const fresh = f.cli("verify", "commands", ...scope, "--pr", "7");
+    expect(fresh).toMatchObject({ ok: true });
+    expect(f.cli("build", "push", ...scope, "--pr", "7")).toMatchObject({
+      ok: true,
+    });
+    const state = JSON.parse(await readFile(f.statePath, "utf8")) as {
+      prs: Record<string, { headSha: string }>;
+    };
+    state.prs["7"]!.headSha = String(repaired.data.sha);
+    await f.update({ prs: state.prs });
+    const summary =
+      "The finding is incorrect; src/main.txt documents the contract evidence.";
+    expect(
+      f.cli(
+        "verify",
+        "write",
+        "--pr",
+        "7",
+        "--evidence",
+        String(fresh.data.output),
+        "--lane-nonce",
+        nonce,
+        "--summary",
+        summary,
+      ),
+    ).toMatchObject({ ok: true });
+    const published = JSON.parse(await readFile(f.statePath, "utf8")) as {
+      comments: Record<string, Array<{ body: string }>>;
+    };
+    expect(published.comments["7"]!.at(-1)!.body).toContain(
+      `Head: \`${String(repaired.data.sha)}\`\n\n${summary}`,
+    );
+    expect(f.cli("operate", "next-state", "7")).toMatchObject({
+      ok: true,
+      data: { next: "reviewer", stop: null },
+    });
+  }, 30_000);
+
   it("preserves ignored local files rather than overwriting them during base synchronization", async () => {
     const f = await fixture(
       {},

@@ -586,6 +586,13 @@ Inspect a pull request's required review scope:
 agent-pipeline review scope --pr 456
 ```
 
+Scope fails closed when current-head build evidence is missing or stale.
+On success, `data.verification` contains `{ sha, evidenceDigest, verified: true }`
+for the exact `data.headSha`; the existing `data.evidenceDigest` is retained.
+Machine artifact markers are stripped from `data.untrusted.body`, while narrative
+and disclosed deviations are preserved. Reviewers must use the CLI's verification
+result, not re-judge evidence freshness from PR text.
+
 Inspect CI healing eligibility:
 
 ```bash

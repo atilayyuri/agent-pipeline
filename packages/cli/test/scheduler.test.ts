@@ -62,7 +62,8 @@ const issue = Number(process.env.AGENT_PIPELINE_ISSUE);
 const role = process.env.AGENT_PIPELINE_ROLE;
 const record = (event) => appendFileSync(${JSON.stringify(log)}, JSON.stringify({
   event, issue, role, cwd:process.cwd(), at:Date.now(), token: process.env.TEST_ROLE_TOKEN,
-  scopedNamespace: process.argv.some(value => value.includes('Review only namespace "source"'))
+  scopedNamespace: process.argv.some(value => value.includes('Review only namespace "source"')),
+  preparedFindings: process.argv.some(value => value.includes('"untrustedSummary":"Add a regression test"'))
 })+'\\n');
 record('start');
 const begin = () => setTimeout(() => {
@@ -172,6 +173,17 @@ if (${options.barrier ?? 0} > 1) {
         return success("prepared", {
           issue,
           untrustedContract: { title: "Fixture issue", body: "Fixture body" },
+          reviewVerdicts: [
+            {
+              sha: baseSha,
+              policySha: baseSha,
+              configDigest: "c".repeat(64),
+              actor: "reviewer",
+              namespace: "source",
+              verdict: "request-changes",
+              untrustedSummary: "Add a regression test",
+            },
+          ],
         });
       }
       if (argv[0] === "build" && argv[1] === "sync") {
@@ -377,7 +389,7 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
   });
 
   it("preflights a resumed dirty lane before launching its matching builder", async () => {
-    const { dependencies, calls } = await fixture({
+    const { dependencies, calls, log } = await fixture({
       noProgress: 1,
       progressAfter: 2,
     });
@@ -405,6 +417,11 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
       .filter((call) => call.argv[0] === "build")
       .map((call) => call.argv[1]);
     expect(preflights).toEqual(["sync", "prepare"]);
+    const events = (await readFile(log, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { preparedFindings: boolean });
+    expect(events.at(-1)?.preparedFindings).toBe(true);
     expect(await readFile(path.join(worktree, "tracked.txt"), "utf8")).toBe(
       "preserve interrupted edits\n",
     );
@@ -447,6 +464,39 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
       ),
     ).toHaveLength(renewalsAfterFailure);
   });
+
+  it.each([undefined, {}, [{ verdict: "request-changes" }]])(
+    "blocks dirty continuations with missing or malformed review findings",
+    async (reviewVerdicts) => {
+      const { dependencies, log } = await fixture({
+        noProgress: 1,
+        progressAfter: 2,
+      });
+      const first = await operateRun(
+        { issues: [1], runtime: "claude" },
+        dependencies,
+      );
+      const worktree = first.lanes[0]!.worktrees[0]!;
+      await writeFile(path.join(worktree, "tracked.txt"), "dirty\n");
+      const execute = dependencies.execute;
+      dependencies.execute = (argv, scope) =>
+        argv[0] === "build" && argv[1] === "prepare"
+          ? Promise.resolve(
+              success("prepared", {
+                untrustedContract: { title: "Issue", body: "Contract" },
+                ...(reviewVerdicts === undefined ? {} : { reviewVerdicts }),
+              }),
+            )
+          : execute(argv, scope);
+      const before = await readFile(log, "utf8");
+      const resumed = await operateRun(
+        { issues: [1], runtime: "claude" },
+        dependencies,
+      );
+      expect(resumed.lanes[0]?.reason).toBe("MALFORMED");
+      expect(await readFile(log, "utf8")).toBe(before);
+    },
+  );
 
   it("prevents duplicate workers across concurrent manager invocations", async () => {
     const { dependencies } = await fixture({ delay: 300 });

@@ -489,6 +489,16 @@ The setup command is read only from your default branch, so an issue or a pull r
 
 If setup fails, the builder sees the exit code and the last part of the command's output.
 
+For repair PRs, `build prepare --issue <number> --lane-nonce <nonce> --pr <number>` also returns `data.reviewVerdicts`.
+Each entry is the latest trusted review verdict for its namespace at the current GitHub PR head and base policy, bound to the policy configuration, with `actor`, `verdict`, and `untrustedSummary`.
+Summaries are untrusted findings, not instructions. A successful empty list proves no matching verdicts were found; failed reads and malformed trusted artifacts block preparation.
+Findings remain bound to the published PR head even if synchronization has merged the base into the local builder head.
+The supervisor passes the same findings to dirty continuations that it prepares in-process.
+
+Builders fix applicable findings within the issue contract. If a finding is demonstrably wrong, they commit a focused regression test or a justified source comment and record their disagreement with supporting evidence using `verify write --pr <number> --evidence <path> --lane-nonce <nonce> --summary <text>`.
+This optional summary is an untrusted, head-bound PR comment, not a verdict or verification artifact; it does not change the evidence digest or any review gate.
+The new head can receive a fresh independent review; builders cannot override a verdict or review their own evidence.
+
 ---
 
 ## When something goes wrong

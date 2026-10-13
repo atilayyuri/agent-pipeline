@@ -2312,9 +2312,12 @@ async function commandVerifyCommands(
         "COMMAND_FAILED",
         `Verification command failed: ${command.name}`,
         {
+          argv: command.argv,
           exitCode: result.exitCode,
           timedOut: result.timedOut,
           outputDigest: digest(`${result.stdout}\0${result.stderr}`),
+          stdoutTail: diagnosticTail(result.stdout),
+          stderrTail: diagnosticTail(result.stderr),
         },
       );
     }

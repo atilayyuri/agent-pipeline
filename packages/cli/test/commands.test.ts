@@ -1324,6 +1324,142 @@ describe("compact claim lifecycle commands", () => {
 });
 
 describe("trusted evidence policy", () => {
+  it("reports bounded stdout and stderr tails when verification fails", async () => {
+    const root = await workspace("verification-failure-diagnostics");
+    directories.push(root);
+    const nodeRunner = new NodeProcessRunner();
+    const config = policyConfig({
+      commands: {
+        failing: {
+          run: ["failing-command", "--flag"],
+          timeoutSeconds: 60,
+          when: "always",
+          paths: ["**"],
+          required: true,
+        },
+      },
+    });
+    const laneNonce = "11111111-1111-4111-8111-111111111111";
+    const tokenNonce = "22222222-2222-4222-8222-222222222222";
+    const git = async (args: string[]) => {
+      const response = await nodeRunner.run({
+        command: "git",
+        args,
+        cwd: root,
+      });
+      if (response.exitCode !== 0) throw new Error(response.stderr);
+      return response.stdout.trim();
+    };
+    await git(["init", "--quiet", "--initial-branch=main"]);
+    await git(["config", "user.name", "Fixture"]);
+    await git(["config", "user.email", "fixture@example.invalid"]);
+    await git(["remote", "add", "origin", "https://github.com/owner/repo.git"]);
+    await writeFile(
+      path.join(root, ".agent-pipeline.yml"),
+      configToYaml(config),
+    );
+    await git(["add", ".agent-pipeline.yml"]);
+    await git(["commit", "--quiet", "--message", "trusted base"]);
+    const base = await git(["rev-parse", "HEAD"]);
+    await git(["switch", "--quiet", "--create", "feature"]);
+    await mkdir(path.join(root, "src"));
+    await writeFile(path.join(root, "src", "change.ts"), "export {};\n");
+    await git(["add", "src/change.ts"]);
+    await git(["commit", "--quiet", "--message", "change"]);
+    const claim = ClaimRecordSchema.parse({
+      version: 2,
+      kind: "claim",
+      action: "acquire",
+      issue: 25,
+      actor: "builder",
+      laneNonce,
+      tokenNonce,
+      createdAt: "2026-09-10T16:00:00.000Z",
+      expiresAt: "2026-09-10T16:15:00.000Z",
+      policySha: base,
+      configDigest: configDigest(config),
+    });
+    const stdout = `stdout-prefix${"o".repeat(2_048)}`;
+    const stderr = `stderr-prefix${"e".repeat(2_048)}`;
+    const runner = new RoutingRunner(async (request) => {
+      if (request.command === "git") return await nodeRunner.run(request);
+      if (request.command === "failing-command")
+        return result(stdout, 1, stderr);
+      const joined = (request.args ?? []).join(" ");
+      if (joined === "api repos/owner/repo")
+        return result(JSON.stringify({ default_branch: "main" }));
+      if (joined === "api repos/owner/repo/commits/main")
+        return result(JSON.stringify({ sha: base }));
+      if (
+        joined ===
+        `api repos/owner/repo/contents/.agent-pipeline.yml?ref=${base}`
+      ) {
+        return result(
+          JSON.stringify({
+            type: "file",
+            encoding: "base64",
+            content: Buffer.from(configToYaml(config)).toString("base64"),
+            sha: "e".repeat(40),
+          }),
+        );
+      }
+      if (joined === "api user")
+        return result(JSON.stringify({ login: "builder", id: 25 }));
+      if (joined === "api repos/owner/repo/issues/25") {
+        return result(
+          JSON.stringify({
+            number: 25,
+            title: "Verification failure",
+            body: "",
+            state: "open",
+            user: { login: "operator" },
+            labels: ["status:claimed"],
+          }),
+        );
+      }
+      if (
+        joined ===
+        "api --paginate --slurp repos/owner/repo/issues/25/comments?per_page=100"
+      ) {
+        return result(
+          JSON.stringify([
+            [
+              {
+                id: 1,
+                body: encodeArtifact("claim", claim),
+                created_at: claim.createdAt,
+                user: { login: "builder" },
+              },
+            ],
+          ]),
+        );
+      }
+      throw new Error(`Unexpected request: ${request.command} ${joined}`);
+    });
+
+    await expect(
+      executeCommand(
+        ["verify", "commands", "--issue", "25", "--lane-nonce", laneNonce],
+        {
+          cwd: root,
+          runner,
+          clock: { now: () => new Date("2026-09-10T16:10:00.000Z") },
+        },
+      ),
+    ).rejects.toMatchObject({
+      outcome: {
+        code: "COMMAND_FAILED",
+        data: {
+          argv: ["failing-command", "--flag"],
+          exitCode: 1,
+          timedOut: false,
+          stdoutTail: "o".repeat(2_048),
+          stderrTail: "e".repeat(2_048),
+        },
+      },
+    });
+  });
+
   it("does not let shared-login worker identity satisfy an independent human gate", async () => {
     const cwd = await workspace("shared-login-human-gate");
     directories.push(cwd);

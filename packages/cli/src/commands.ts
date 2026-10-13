@@ -103,6 +103,7 @@ export interface CommandEnvironment {
   runner: ProcessRunner;
   clock?: Clock;
   environment?: Readonly<Record<string, string | undefined>>;
+  signal?: AbortSignal;
 }
 
 interface CommandContext extends CommandEnvironment {

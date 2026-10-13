@@ -38,7 +38,10 @@ test("builder permits only a bounded, diagnosed verification repair loop", async
     /Stop on lost claims, moved heads, policy changes, missing evidence, malformed outcomes, or any other nonzero CLI outcome/,
   );
   assert.match(brief, /formatter or commit failure still stops the stage/);
-  assert.match(brief, /never omit checks, weaken policy, or reuse stale evidence/);
+  assert.match(
+    brief,
+    /never omit checks, weaken policy, or reuse stale evidence/,
+  );
   assert.match(brief, /do not run a formatter directly or widen `--paths`/);
 });
 

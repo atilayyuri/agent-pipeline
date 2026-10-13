@@ -1221,9 +1221,9 @@ process.stdout.write('{"result":"published"}\\n');
         argv: [...argv, "./src/main.txt"],
         exitCode: 7,
         timedOut: false,
-        outputDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
       },
     });
+    expect(String(failed.data.outputDigest)).toMatch(/^[0-9a-f]{64}$/);
     expect(String(failed.data.stdoutTail)).toHaveLength(2_048);
     expect(String(failed.data.stderrTail)).toHaveLength(2_048);
     expect(String(failed.data.stderrTail).endsWith("format error")).toBe(true);
@@ -1272,7 +1272,13 @@ process.stdout.write('{"result":"published"}\\n');
     expect(f.git("diff", "--cached")).toBe("");
   }, 30_000);
 
-  it.each(["tracked", "untracked", "new ignored", "existing ignored"])(
+  it.each([
+    "tracked",
+    "untracked",
+    "new ignored",
+    "existing ignored",
+    "leading whitespace",
+  ])(
     "refuses out-of-scope formatter writes to %s files without staging or discarding them",
     async (kind) => {
       const outside =
@@ -1280,7 +1286,9 @@ process.stdout.write('{"result":"published"}\\n');
           ? "src/main.txt"
           : kind === "untracked"
             ? "src/outside.txt"
-            : "ignored.txt";
+            : kind === "leading whitespace"
+              ? " outside.txt"
+              : "ignored.txt";
       const f = await fixture(
         {
           formatOnCommit: {

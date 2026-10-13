@@ -32,7 +32,7 @@ export class GitAdapter {
         stderr: result.stderr.trim(),
       });
     }
-    return result.stdout.trim();
+    return args.includes("-z") ? result.stdout : result.stdout.trim();
   }
 
   async root(): Promise<string> {

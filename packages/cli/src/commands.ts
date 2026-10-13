@@ -2121,23 +2121,8 @@ async function commandBuildPrepare(
       },
     });
   }
-  const marker = await worktreeSetupMarker(commandContext, ready);
-  const inputsDigest = await worktreeSetupInputsDigest(commandContext, ready);
-  let prepared = false;
-  try {
-    const recorded = JSON.parse(await readFile(marker, "utf8")) as unknown;
-    prepared =
-      recorded !== null &&
-      typeof recorded === "object" &&
-      (recorded as Record<string, unknown>).inputsDigest === inputsDigest &&
-      (recorded as Record<string, unknown>).policySha ===
-        ready.policy.commitSha &&
-      (recorded as Record<string, unknown>).configDigest ===
-        ready.policy.configDigest;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-  if (!prepared) {
+  const state = await worktreeSetupState(commandContext, ready);
+  if (!state.prepared) {
     const result = await commandContext.runner.run({
       command: setup.run[0]!,
       args: setup.run.slice(1),
@@ -2145,16 +2130,21 @@ async function commandBuildPrepare(
       inheritEnv: SAFE_COMMAND_ENV,
       timeoutMs: setup.timeoutSeconds * 1_000,
       maxOutputBytes: 8 * 1024 * 1024,
-      signal: commandContext.signal,
+      ...(commandContext.signal === undefined
+        ? {}
+        : { signal: commandContext.signal }),
     });
     if (result.timedOut || result.exitCode !== 0) {
       throw new OutcomeError(
         "COMMAND_FAILED",
         "Worktree setup command failed",
         {
+          argv: setup.run,
           exitCode: result.exitCode,
           timedOut: result.timedOut,
           outputDigest: digest(`${result.stdout}\0${result.stderr}`),
+          stdoutTail: diagnosticTail(result.stdout),
+          stderrTail: diagnosticTail(result.stderr),
         },
       );
     }
@@ -2165,16 +2155,11 @@ async function commandBuildPrepare(
         "Worktree setup changed the prepared head",
       );
     }
-    await mkdir(path.dirname(marker), { recursive: true });
-    await writeFile(
-      marker,
-      `${JSON.stringify({
-        inputsDigest,
-        policySha: ready.policy.commitSha,
-        configDigest: ready.policy.configDigest,
-      })}\n`,
-      { encoding: "utf8", mode: 0o600 },
-    );
+    await mkdir(path.dirname(state.marker), { recursive: true });
+    await writeFile(state.marker, `${state.record}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
   }
   return success("Build preparation checks passed", {
     issue: ready.issue.number,
@@ -2184,9 +2169,8 @@ async function commandBuildPrepare(
     policySha: ready.policy.commitSha,
     configDigest: ready.policy.configDigest,
     setup: {
-      state: prepared ? "reused" : "completed",
-      allowNetwork: setup.allowNetwork,
-      allowLifecycleScripts: setup.allowLifecycleScripts,
+      state: state.prepared ? "reused" : "completed",
+      argv: setup.run,
     },
     untrustedContract: {
       title: ready.issue.title,
@@ -2195,47 +2179,38 @@ async function commandBuildPrepare(
   });
 }
 
-async function worktreeSetupMarker(
+const DIAGNOSTIC_TAIL_CHARACTERS = 2_048;
+
+function diagnosticTail(output: string): string {
+  return output.slice(-DIAGNOSTIC_TAIL_CHARACTERS);
+}
+
+async function worktreeSetupState(
   commandContext: CommandContext,
   ready: Pick<Awaited<ReturnType<typeof assertBuildReady>>, "policy" | "sha">,
-): Promise<string> {
-  return commandContext.git.statePath(
+): Promise<{ marker: string; record: string; prepared: boolean }> {
+  const marker = await commandContext.git.statePath(
     "worktree-setup",
     `${ready.policy.commitSha}-${ready.policy.configDigest}.json`,
   );
-}
-
-async function worktreeSetupInputsDigest(
-  commandContext: CommandContext,
-  ready: Pick<Awaited<ReturnType<typeof assertBuildReady>>, "policy" | "sha">,
-): Promise<string> {
   const paths = ready.policy.config.worktreeSetup?.paths ?? [];
   const entries = (await commandContext.git.treeEntries(ready.sha)).filter(
     (entry) => matchesAny(paths, entry.slice(entry.indexOf("\t") + 1)),
   );
-  return digest(entries.join("\n"));
-}
-
-async function isWorktreePrepared(
-  commandContext: CommandContext,
-  ready: Pick<Awaited<ReturnType<typeof assertBuildReady>>, "policy" | "sha">,
-): Promise<boolean> {
-  const marker = await worktreeSetupMarker(commandContext, ready);
-  const inputsDigest = await worktreeSetupInputsDigest(commandContext, ready);
+  const record = JSON.stringify({
+    inputsDigest: digest(entries.join("\n")),
+    policySha: ready.policy.commitSha,
+    configDigest: ready.policy.configDigest,
+  });
   try {
-    const recorded = JSON.parse(await readFile(marker, "utf8")) as unknown;
-    return (
-      recorded !== null &&
-      typeof recorded === "object" &&
-      (recorded as Record<string, unknown>).inputsDigest === inputsDigest &&
-      (recorded as Record<string, unknown>).policySha ===
-        ready.policy.commitSha &&
-      (recorded as Record<string, unknown>).configDigest ===
-        ready.policy.configDigest
-    );
+    return {
+      marker,
+      record,
+      prepared: (await readFile(marker, "utf8")).trim() === record,
+    };
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-    throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return { marker, record, prepared: false };
   }
 }
 
@@ -2255,7 +2230,7 @@ async function commandVerifyCommands(
   );
   if (
     ready.policy.config.worktreeSetup !== undefined &&
-    !(await isWorktreePrepared(commandContext, ready))
+    !(await worktreeSetupState(commandContext, ready)).prepared
   ) {
     throw new OutcomeError(
       "BLOCKED",

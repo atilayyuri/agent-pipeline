@@ -300,6 +300,11 @@ ${fail && name === "pre-merge-commit" ? "process.exit(1);" : ""}
 
 describe("real CLI local delivery", () => {
   it("prepares a fresh worktree before validation and reuses matching setup", async () => {
+    const setupArgv = [
+      process.execPath,
+      "-e",
+      "require('node:fs').mkdirSync('node_modules',{recursive:true});require('node:fs').writeFileSync('node_modules/.prepared','ready')",
+    ];
     const f = await fixture({
       commands: {
         test: {
@@ -315,15 +320,9 @@ describe("real CLI local delivery", () => {
         },
       },
       worktreeSetup: {
-        run: [
-          process.execPath,
-          "-e",
-          "require('node:fs').mkdirSync('node_modules',{recursive:true});require('node:fs').writeFileSync('node_modules/.prepared','ready')",
-        ],
+        run: setupArgv,
         paths: [".gitignore"],
         timeoutSeconds: 30,
-        allowNetwork: false,
-        allowLifecycleScripts: false,
       },
     });
     await writeFile(path.join(f.repo, ".gitignore"), "node_modules/\n");
@@ -335,13 +334,50 @@ describe("real CLI local delivery", () => {
     ).toMatchObject({ code: "BLOCKED" });
     expect(
       f.cli("build", "prepare", "--issue", "9", "--lane-nonce", nonce),
-    ).toMatchObject({ ok: true, data: { setup: { state: "completed" } } });
+    ).toMatchObject({
+      ok: true,
+      data: { setup: { state: "completed", argv: setupArgv } },
+    });
     expect(
       f.cli("verify", "commands", "--issue", "9", "--lane-nonce", nonce),
     ).toMatchObject({ ok: true });
     expect(
       f.cli("build", "prepare", "--issue", "9", "--lane-nonce", nonce),
     ).toMatchObject({ ok: true, data: { setup: { state: "reused" } } });
+  }, 30_000);
+
+  it("surfaces bounded setup diagnostics and keeps verification blocked", async () => {
+    const f = await fixture({
+      worktreeSetup: {
+        run: [
+          process.execPath,
+          "-e",
+          "process.stderr.write('x'.repeat(5000)+'registry unreachable');process.exit(7)",
+        ],
+        paths: ["**"],
+        timeoutSeconds: 30,
+      },
+    });
+
+    const failed = f.cli(
+      "build",
+      "prepare",
+      "--issue",
+      "9",
+      "--lane-nonce",
+      nonce,
+    );
+    expect(failed).toMatchObject({
+      ok: false,
+      code: "COMMAND_FAILED",
+      data: { exitCode: 7, timedOut: false },
+    });
+    const stderrTail = String(failed.data.stderrTail);
+    expect(stderrTail).toHaveLength(2_048);
+    expect(stderrTail.endsWith("registry unreachable")).toBe(true);
+    expect(
+      f.cli("verify", "commands", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({ code: "BLOCKED" });
   }, 30_000);
 
   it("preserves ignored local files rather than overwriting them during base synchronization", async () => {

@@ -14,10 +14,12 @@ commands:
     when: always
 worktreeSetup:
   run: [pnpm, install, --frozen-lockfile, --ignore-scripts]
-  paths: [package.json, pnpm-lock.yaml, pnpm-workspace.yaml, "packages/*/package.json"]
+  paths:
+    - package.json
+    - pnpm-lock.yaml
+    - pnpm-workspace.yaml
+    - "packages/*/package.json"
   timeoutSeconds: 900
-  allowNetwork: true
-  allowLifecycleScripts: false
 reviews:
   namespaces:
     - name: general

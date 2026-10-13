@@ -147,7 +147,9 @@ export class GitAdapter {
   }
 
   async worktreePaths(): Promise<string[]> {
-    // No exclusion rules: formatter scope checks must also see ignored files.
+    // `git ls-files --others` without --exclude-standard, -x or -X also lists
+    // ignored files. That is deliberate: formatter writes to ignored files must
+    // fail the scope check, so do not add exclude flags here.
     const output = await this.execute([
       "ls-files",
       "--cached",

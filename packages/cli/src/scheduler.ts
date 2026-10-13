@@ -27,6 +27,7 @@ import {
   type RuntimeName,
   type RuntimeWorkerResult,
 } from "./runtime.js";
+import { withManagedDirtyResumeScope } from "./managed-dirty-resume.js";
 
 export const maximumConcurrency = 8;
 
@@ -492,7 +493,10 @@ async function ensureDirectory(directory: string): Promise<void> {
 async function acquireLock(
   context: RepositoryContext,
   issue: number,
-): Promise<{ directory: string; lock: LaneLock }> {
+): Promise<{
+  directory: string;
+  lock: LaneLock;
+}> {
   await ensureDirectory(context.directory);
   await ensureDirectory(path.join(context.directory, "locks"));
   const directory = path.join(context.directory, "locks", String(issue));
@@ -588,12 +592,6 @@ async function laneWorktree(
       ["branch", "--show-current"],
       role,
     );
-    const status = await git(
-      dependencies,
-      worktree,
-      ["status", "--porcelain"],
-      role,
-    );
     const root = await git(
       dependencies,
       worktree,
@@ -606,12 +604,8 @@ async function laneWorktree(
         "Existing managed worktree identity changed",
       );
     }
-    if (status !== "") {
-      throw new OutcomeError(
-        "DIRTY",
-        "Existing managed worktree is dirty; preserved for explicit recovery",
-      );
-    }
+    // A matching builder lane retains its scoped edits for the next managed
+    // stage. The command layer revalidates the worker-bound resume capability.
     return metadata;
   }
   try {
@@ -821,8 +815,9 @@ async function runLane(
           "This lane has no owned builder checkout to resume",
         );
       }
-      if (!readOnly && !report.worktrees.includes(metadata.worktree))
+      if (!readOnly && !report.worktrees.includes(metadata.worktree)) {
         report.worktrees.push(metadata.worktree);
+      }
       const stageDirectory = path.join(
         context.directory,
         "stages",
@@ -906,6 +901,14 @@ async function runLane(
         leaseExpiresAt = claimExpiry(acquired, metadata.nonce);
       }
       const workerRole = route.next;
+      const managedDirtyResume =
+        workerRole === "builder" &&
+        (await git(
+          dependencies,
+          cwd,
+          ["status", "--porcelain", "--untracked-files=all"],
+          "builder",
+        )) !== "";
       const beforeWorker = await readRoute(
         dependencies,
         issue,
@@ -965,22 +968,73 @@ async function runLane(
               ),
             );
       const workerRecord = path.join(owned.directory, "worker.json");
-      await writeFile(
-        path.join(owned.directory, "owner.json"),
-        JSON.stringify({
-          ...owned.lock,
-          workerState: "active",
-        }),
-        { mode: 0o600 },
-      );
-      await writeFile(
-        workerRecord,
-        JSON.stringify({ status: "launching", stageDirectory, cwd }),
-        {
-          mode: 0o600,
-        },
-      );
+      const workerRunId = randomUUID();
+      const laneNonce = metadata.nonce;
+      let preparedIssueContract: { title: string; body: string } | undefined;
       try {
+        if (managedDirtyResume) {
+          const worktree = await realpath(cwd);
+          const preflight = async (action: "sync" | "prepare") =>
+            await withManagedDirtyResumeScope(
+              {
+                action,
+                issue,
+                laneNonce,
+                worktree,
+                role: "builder",
+                workerRunId,
+                stageDirectory,
+                signal,
+              },
+              async () =>
+                await dependencies.execute(
+                  [
+                    "build",
+                    action,
+                    "--issue",
+                    String(issue),
+                    "--lane-nonce",
+                    laneNonce,
+                    ...(route.pr === undefined
+                      ? []
+                      : ["--pr", String(route.pr)]),
+                  ],
+                  { cwd, role: "builder", signal },
+                ),
+            );
+          checked(await preflight("sync"));
+          const prepared = checked(await preflight("prepare"));
+          if (
+            !object(prepared) ||
+            !object(prepared.untrustedContract) ||
+            typeof prepared.untrustedContract.title !== "string" ||
+            typeof prepared.untrustedContract.body !== "string"
+          ) {
+            throw new OutcomeError(
+              "MALFORMED",
+              "Build preparation returned no matching issue contract",
+            );
+          }
+          preparedIssueContract = {
+            title: prepared.untrustedContract.title,
+            body: prepared.untrustedContract.body,
+          };
+        }
+        await writeFile(
+          path.join(owned.directory, "owner.json"),
+          JSON.stringify({
+            ...owned.lock,
+            workerState: "active",
+          }),
+          { mode: 0o600 },
+        );
+        await writeFile(
+          workerRecord,
+          JSON.stringify({ status: "launching", stageDirectory, cwd }),
+          {
+            mode: 0o600,
+          },
+        );
         const worker = await runRuntimeWorker(
           {
             ...(options.modelSelection === undefined
@@ -1025,6 +1079,10 @@ async function runLane(
             ...(options.maxAiCredits === undefined
               ? {}
               : { maxAiCredits: options.maxAiCredits }),
+            workerRunId,
+            ...(preparedIssueContract === undefined
+              ? {}
+              : { preparedIssueContract }),
           },
           dependencies,
         );
@@ -1066,13 +1124,21 @@ async function runLane(
       } finally {
         if (timer !== undefined) clearInterval(timer);
         if (renewal !== undefined) await renewal;
-        await writeFile(
-          workerRecord,
-          JSON.stringify({ status: "stopped", stageDirectory, cwd }),
-          {
-            mode: 0o600,
-          },
-        );
+        try {
+          await writeFile(
+            workerRecord,
+            JSON.stringify({ status: "stopped", stageDirectory, cwd }),
+            {
+              mode: 0o600,
+            },
+          );
+        } finally {
+          await writeFile(
+            path.join(owned.directory, "owner.json"),
+            JSON.stringify(owned.lock),
+            { mode: 0o600 },
+          );
+        }
       }
     }
     observe(route);

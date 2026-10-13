@@ -12,6 +12,14 @@ commands:
     timeoutSeconds: 900
     required: true
     when: always
+worktreeSetup:
+  run: [pnpm, install, --frozen-lockfile, --ignore-scripts]
+  paths:
+    - package.json
+    - pnpm-lock.yaml
+    - pnpm-workspace.yaml
+    - "packages/*/package.json"
+  timeoutSeconds: 900
 reviews:
   namespaces:
     - name: general
@@ -23,13 +31,13 @@ github:
     - Validate / Validate plugin and contracts
   humanApprovers: [atilayyuri]
 roles:
-  triagers: [atilayyuri]
-  planners: [atilayyuri]
-  planCheckers: [atilayyuri]
-  builders: [atilayyuri]
-  reviewers: [atilayyuri]
-  ciHealers: [atilayyuri]
-  shippers: [atilayyuri]
+  triagers: [atilayyuri-agent-pipeline]
+  planners: [atilayyuri-agent-pipeline]
+  planCheckers: [atilayyuri-agent-pipeline]
+  builders: [atilayyuri-agent-pipeline]
+  reviewers: [atilayyuri-agent-pipeline]
+  ciHealers: [atilayyuri-agent-pipeline]
+  shippers: [atilayyuri-agent-pipeline]
   deployers: []
   releasers: []
 controlPlanePaths:

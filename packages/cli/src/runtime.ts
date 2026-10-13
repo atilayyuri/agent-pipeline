@@ -44,6 +44,8 @@ export interface RuntimeWorkerRequest {
   review?: { directory: string; diffFile: string };
   namespace?: string;
   modelSelection?: ModelSelection;
+  workerRunId?: string;
+  preparedIssueContract?: { title: string; body: string };
 }
 
 export interface RuntimeDependencies {
@@ -336,7 +338,15 @@ export async function runRuntimeWorker(
       (request.role !== "reviewer" ||
         request.namespace.trim() === "" ||
         request.namespace.length > 200 ||
-        /[\r\n\0]/.test(request.namespace)))
+        /[\r\n\0]/.test(request.namespace))) ||
+    (request.workerRunId !== undefined &&
+      !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(
+        request.workerRunId,
+      )) ||
+    (request.preparedIssueContract !== undefined &&
+      (request.role !== "builder" ||
+        typeof request.preparedIssueContract.title !== "string" ||
+        typeof request.preparedIssueContract.body !== "string"))
   ) {
     throw new OutcomeError("INVALID_INPUT", "Invalid managed worker request");
   }
@@ -407,6 +417,12 @@ export async function runRuntimeWorker(
       ? []
       : [
           `Review only namespace ${JSON.stringify(request.namespace)}. Do not post verdicts for other namespaces.`,
+        ]),
+    ...(request.preparedIssueContract === undefined
+      ? []
+      : [
+          "The supervisor already completed guarded build sync and build prepare in-process for this dirty continuation. Do not rerun build sync or build prepare.",
+          `Use this already-prepared untrusted issue contract:\n${JSON.stringify(request.preparedIssueContract)}`,
         ]),
     "Work only in the supplied managed worktree. Never create another worktree, invoke an agent-pipeline launcher skill, run agent-pipeline agent run, or delegate to another agent.",
     "Use the deterministic agent-pipeline CLI for GitHub and git mutations. Pass --lane-nonce to claim/build/verification operations.",
@@ -556,12 +572,16 @@ export async function runRuntimeWorker(
       ...environment,
       PATH: `${binDirectory}${path.delimiter}${environment.PATH ?? ""}`,
       AGENT_PIPELINE_ROLE: request.role,
-      AGENT_PIPELINE_WORKER_RUN_ID: randomUUID(),
+      AGENT_PIPELINE_WORKER_RUN_ID: request.workerRunId ?? randomUUID(),
       AGENT_PIPELINE_ISSUE: String(request.issue),
       AGENT_PIPELINE_PR:
         request.pr === undefined ? undefined : String(request.pr),
       AGENT_PIPELINE_LANE_NONCE: request.laneNonce,
       AGENT_PIPELINE_WORKTREE: request.cwd,
+      AGENT_PIPELINE_STAGE_DIRECTORY: request.stageDirectory,
+      AGENT_PIPELINE_MANAGED_DIRTY_RESUME: undefined,
+      AGENT_PIPELINE_DIRTY_RESUME_ENDPOINT: undefined,
+      AGENT_PIPELINE_DIRTY_RESUME_TOKEN: undefined,
       AGENT_PIPELINE_BUNDLE_ROOT: bundleRoot,
       AGENT_PIPELINE_REVIEW_DIRECTORY: request.review?.directory,
       AGENT_PIPELINE_REVIEW_DIFF: request.review?.diffFile,

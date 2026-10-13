@@ -39,6 +39,14 @@ export class GitAdapter {
     return await this.execute(["rev-parse", "--show-toplevel"]);
   }
 
+  async commonDirectory(): Promise<string> {
+    return await this.execute([
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-common-dir",
+    ]);
+  }
+
   async headSha(): Promise<string> {
     const sha = await this.execute(["rev-parse", "HEAD"]);
     if (!/^[0-9a-f]{40}$/.test(sha))
@@ -82,6 +90,11 @@ export class GitAdapter {
       "--no-renames",
       `${base}...${head}`,
     ]);
+    return output === "" ? [] : output.split("\n").filter(Boolean);
+  }
+
+  async treeEntries(ref: string): Promise<string[]> {
+    const output = await this.execute(["ls-tree", "-r", "--full-tree", ref]);
     return output === "" ? [] : output.split("\n").filter(Boolean);
   }
 

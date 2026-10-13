@@ -28,4 +28,19 @@ describe("tier-scoped review context", () => {
     expect(skill).not.toContain("### Full tier");
     expect(skill).not.toContain("### Trivial tier");
   });
+
+  it.each(["agents/reviewer.md", "skills/review/SKILL.md"])(
+    "keeps evidence freshness owned by the CLI in %s",
+    async (file) => {
+      const brief = await readFile(path.resolve("../../plugin", file), "utf8");
+      expect(brief).toContain(
+        "`review scope` fails closed when build evidence is missing or stale",
+      );
+      expect(brief).toContain("data.verification");
+      expect(brief).toContain("data.headSha");
+      expect(brief).toContain(
+        "do not re-judge evidence freshness from PR text",
+      );
+    },
+  );
 });

@@ -116,11 +116,11 @@ function prJson(
   };
 }
 
-function evidence(config: PipelineConfig) {
+function evidence(config: PipelineConfig, sha = headSha) {
   const unsigned = {
     version: 2 as const,
     kind: "verification" as const,
-    sha: headSha,
+    sha,
     issue: 9,
     actor: "builder",
     role: "builder" as const,
@@ -242,6 +242,7 @@ function shipRunner(
     ],
   ];
   const mutableComments = comments[0]!;
+  let pullRequestBody = prBody;
   let prReads = 0;
   let issueLabels = [issue.label ?? "status:ready-to-ship"];
   let workflowAttempt = 1;
@@ -272,7 +273,7 @@ function shipRunner(
       return result(
         JSON.stringify(
           prJson(
-            prBody ?? `${encodeArtifact("build-record", build)}`,
+            pullRequestBody ?? `${encodeArtifact("build-record", build)}`,
             prReads >= 3 ? {} : null,
           ),
         ),
@@ -450,8 +451,12 @@ function shipRunner(
   });
   return {
     runner,
+    build,
     verification,
     comments: mutableComments,
+    setPullRequestBody: (body: string) => {
+      pullRequestBody = body;
+    },
     setWorkflowAttempt: (attempt: number) => {
       workflowAttempt = attempt;
     },
@@ -1933,6 +1938,11 @@ describe("release-blocking command integrity", () => {
         policySha: baseSha,
         configDigest: configDigest(config),
         evidenceDigest: verification.digest,
+        verification: {
+          sha: headSha,
+          evidenceDigest: verification.digest,
+          verified: true,
+        },
         untrusted: {
           title: "PR",
           issue: {
@@ -1958,7 +1968,7 @@ describe("release-blocking command integrity", () => {
     const root = await workspace("review-scope-full");
     directories.push(root);
     const config = policyConfig();
-    const { runner } = shipRunner(
+    const { runner, verification } = shipRunner(
       config,
       "reviewer",
       [],
@@ -1976,6 +1986,11 @@ describe("release-blocking command integrity", () => {
         rubric: await reviewRubric("full"),
         namespaces: ["source"],
         requiredNamespaces: ["source"],
+        verification: {
+          sha: headSha,
+          evidenceDigest: verification.digest,
+          verified: true,
+        },
         untrusted: {
           title: "PR",
           body: narrativeBody,
@@ -1989,6 +2004,149 @@ describe("release-blocking command integrity", () => {
       },
     });
   });
+
+  it.each(["full", "trivial"] as const)(
+    "reports current-head verification after two pushes on the %s tier",
+    async (tier) => {
+      const root = await workspace(`review-scope-two-pushes-${tier}`);
+      directories.push(root);
+      const config = policyConfig({
+        trivialTier: {
+          enabled: tier === "trivial",
+          namespace: "source",
+          maxFiles: 3,
+          maxLines: 40,
+          neverTrivial: [],
+        },
+      });
+      const fixture = shipRunner(config, "reviewer");
+      const firstHeadSha = "1".repeat(40);
+      const firstVerification = evidence(config, firstHeadSha);
+      const firstBuild = BuildRecordSchema.parse({
+        ...fixture.build,
+        sha: firstHeadSha,
+        evidenceDigest: firstVerification.digest,
+      });
+      const firstBuildMarker = encodeArtifact("build-record", firstBuild);
+      const firstVerificationMarker = encodeArtifact(
+        "verification",
+        firstVerification,
+      );
+      fixture.comments.unshift(
+        {
+          id: 4,
+          body: firstBuildMarker,
+          created_at: firstBuild.createdAt,
+          user: { login: "builder" },
+        },
+        {
+          id: 5,
+          body: firstVerificationMarker,
+          created_at: firstVerification.createdAt,
+          user: { login: "builder" },
+        },
+      );
+      const notes =
+        "## Notes\n\nFollow-up narrative.\n<!-- ordinary comment -->";
+      fixture.setPullRequestBody(
+        [
+          narrativeBody,
+          firstBuildMarker,
+          firstVerificationMarker,
+          "<!-- agent-pipeline:future-record:v2\n{}\n-->",
+          notes,
+        ].join("\n\n"),
+      );
+
+      const outcome = await executeCommand(
+        ["review", "scope", "--pr", "7", "--namespace", "source"],
+        { cwd: root, runner: fixture.runner },
+      );
+      expect(outcome).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: {
+          headSha,
+          tier,
+          namespaces: ["source"],
+          requiredNamespaces: ["source"],
+          evidenceDigest: fixture.verification.digest,
+          verification: {
+            sha: headSha,
+            evidenceDigest: fixture.verification.digest,
+            verified: true,
+          },
+          untrusted: {
+            deviations: "None.",
+            ...(tier === "full"
+              ? { body: [narrativeBody, "", "", "", notes].join("\n\n") }
+              : {}),
+          },
+        },
+      });
+      const data = outcome.data as { untrusted: Record<string, unknown> };
+      expect(JSON.stringify(data.untrusted)).not.toContain("agent-pipeline:");
+      expect(JSON.stringify(data.untrusted)).not.toContain(firstHeadSha);
+      if (tier === "trivial") {
+        expect(data.untrusted).not.toHaveProperty("body");
+      }
+    },
+  );
+
+  it.each([
+    ["build-record", "missing"],
+    ["build-record", "stale"],
+    ["verification", "missing"],
+    ["verification", "stale"],
+  ] as const)(
+    "fails closed when the current trusted %s comment is %s",
+    async (kind, state) => {
+      const root = await workspace(`review-scope-${kind}-${state}`);
+      directories.push(root);
+      const config = policyConfig();
+      const fixture = shipRunner(config, "reviewer");
+      fixture.setPullRequestBody(
+        [
+          narrativeBody,
+          encodeArtifact("build-record", fixture.build),
+          encodeArtifact("verification", fixture.verification),
+        ].join("\n\n"),
+      );
+      const index = fixture.comments.findIndex((comment) =>
+        comment.body.includes(`<!-- agent-pipeline:${kind}:`),
+      );
+      expect(index).toBeGreaterThanOrEqual(0);
+      if (state === "missing") {
+        fixture.comments.splice(index, 1);
+      } else {
+        const firstVerification = evidence(config, "1".repeat(40));
+        fixture.comments[index]!.body =
+          kind === "build-record"
+            ? encodeArtifact("build-record", {
+                ...fixture.build,
+                sha: firstVerification.sha,
+                evidenceDigest: firstVerification.digest,
+              })
+            : encodeArtifact("verification", firstVerification);
+      }
+
+      await expect(
+        executeCommand(["review", "scope", "--pr", "7"], {
+          cwd: root,
+          runner: fixture.runner,
+        }),
+      ).rejects.toMatchObject({
+        outcome: {
+          code: "BLOCKED",
+          message:
+            kind === "build-record"
+              ? "Exactly one current trusted build identity is required"
+              : "Exactly one current trusted verification artifact is required",
+          data: { count: 0 },
+        },
+      });
+    },
+  );
 
   it("measures a real byte reduction in the review scope payload on the trivial tier", async () => {
     const trivialRoot = await workspace("review-scope-size-trivial");
@@ -2071,5 +2229,36 @@ describe("deviations survive a reduced review", () => {
   it("keeps a multi-line disclosure whole", () => {
     const body = "## Deviations\n\n- one\n- two\n\nCloses #9\n";
     expect(deviationsFrom(body)).toBe("- one\n- two");
+  });
+
+  it("removes every artifact without discarding disclosure text after it", () => {
+    const body = [
+      "## Deviations",
+      "",
+      "Used a stream.",
+      "<!-- agent-pipeline:build-record:v1\n{}\n-->",
+      "Kept the original API.",
+      "<!--agent-pipeline:future-record:v2\n{}\n-->",
+      "Closes #9",
+    ].join("\n");
+    expect(deviationsFrom(body)).toBe(
+      "Used a stream.\n\nKept the original API.",
+    );
+  });
+
+  it("does not read disclosure headings embedded in machine records", () => {
+    expect(
+      deviationsFrom(
+        "<!-- agent-pipeline:future-record:v2\n## Deviations\n\nstale\n-->",
+      ),
+    ).toBeUndefined();
+  });
+
+  it("drops an unterminated artifact rather than exposing its payload", () => {
+    expect(
+      deviationsFrom(
+        "## Deviations\n\nNone.\n<!-- agent-pipeline:build-record:v1\nstale",
+      ),
+    ).toBe("None.");
   });
 });

@@ -2628,6 +2628,10 @@ async function commandBuildOpenPr(
   });
 }
 
+function withoutArtifactMarkers(body: string): string {
+  return body.replace(/<!--\s*agent-pipeline:[\s\S]*?(?:-->|$)/g, "");
+}
+
 /**
  * The `## Deviations` section a builder writes into the pull request body.
  *
@@ -2637,15 +2641,14 @@ async function commandBuildOpenPr(
  * make a trivial review a weaker gate rather than a cheaper one.
  */
 export function deviationsFrom(body: string): string | undefined {
-  const match = /^##\s+Deviations\s*$/m.exec(body);
+  const narrative = withoutArtifactMarkers(body);
+  const match = /^##\s+Deviations\s*$/m.exec(narrative);
   if (match?.index === undefined) return undefined;
-  const rest = body.slice(match.index + match[0].length);
+  const rest = narrative.slice(match.index + match[0].length);
   const next = /^##\s+/m.exec(rest);
   const section = (next?.index === undefined ? rest : rest.slice(0, next.index))
-    // The closing reference and the build-record marker follow the section and
-    // are not part of the disclosure.
+    // The closing reference is not part of the disclosure.
     .replace(/^\s*Closes #\d+\s*$/m, "")
-    .replace(/<!-- agent-pipeline:[\s\S]*$/, "")
     .trim();
   return section === "" ? undefined : section;
 }
@@ -2700,6 +2703,11 @@ async function commandReviewScope(
     controlPlane: scope.controlPlane,
     highRisk: scope.highRisk,
     evidenceDigest: verified.evidence.digest,
+    verification: {
+      sha: verified.evidence.sha,
+      evidenceDigest: verified.evidence.digest,
+      verified: true,
+    },
     disallowedReviewers: [
       ...new Set([
         scope.pr.author,
@@ -2718,7 +2726,7 @@ async function commandReviewScope(
       title: scope.pr.title,
       issue: { number: issue.number, title: issue.title, body: issue.body },
       deviations: deviationsFrom(scope.pr.body) ?? null,
-      ...(trivial ? {} : { body: scope.pr.body }),
+      ...(trivial ? {} : { body: withoutArtifactMarkers(scope.pr.body) }),
     },
   });
 }

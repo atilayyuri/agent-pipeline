@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
@@ -270,11 +271,10 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
       },
       dependencies,
     );
-    expect(result.lanes.map((lane) => lane.reason)).toEqual([
-      "worker-failed",
-      "no-progress",
-      "done",
-    ]);
+    expect(
+      result.lanes.map((lane) => lane.reason),
+      JSON.stringify(result.lanes.map((lane) => lane.error ?? null)),
+    ).toEqual(["worker-failed", "no-progress", "done"]);
     expect(result.lanes.map((lane) => lane.steps)).toEqual([1, 1, 1]);
     for (const issue of [1, 2, 3]) {
       expect(
@@ -578,21 +578,68 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
   });
 
   it("enforces an overall lane deadline and still performs read-back and claim release", async () => {
-    const { dependencies, calls } = await fixture({ delay: 5_000 });
+    const { dependencies, calls, log } = await fixture({ delay: 30_000 });
+    // Expire the lane once its worker is running, so the test proves the
+    // deadline cuts a live worker short regardless of how long setup took.
+    dependencies.laneDeadline = (expire) => {
+      const poll = setInterval(() => {
+        if (
+          existsSync(log) &&
+          readFileSync(log, "utf8").includes('"event":"start"')
+        ) {
+          clearInterval(poll);
+          expire();
+        }
+      }, 20);
+      return () => clearInterval(poll);
+    };
     const result = await operateRun(
       {
         issues: [1],
         runtime: "claude",
-        timeoutMs: 600,
-        workerTimeoutMs: 5_000,
+        workerTimeoutMs: 60_000,
       },
       dependencies,
     );
     expect(result.lanes[0]?.reason).toBe("lane-timeout");
     expect(result.workerCount).toBe(1);
+    expect(result.lanes[0]?.workers[0]?.cancelled).toBe(true);
     expect(calls.filter((call) => call.argv[0] === "operate")).toHaveLength(4);
     expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(1);
-    expect(result.elapsedMs).toBeLessThan(3_000);
+    expect(result.elapsedMs).toBeLessThan(30_000);
+  });
+
+  it("reports bounded Git diagnostics when a managed worktree operation fails", async () => {
+    const { dependencies, calls } = await fixture();
+    const stderr = `${"x".repeat(5_000)}fatal: worktree boom\n`;
+    dependencies.gitRunner = () => ({
+      run: (request) =>
+        request.args?.includes("worktree")
+          ? Promise.resolve({
+              exitCode: 128,
+              stdout: "",
+              stderr,
+              signal: null,
+              timedOut: false,
+            })
+          : runner.run(request),
+    });
+    const result = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    expect(result.workerCount).toBe(0);
+    expect(result.lanes[0]?.error).toEqual({
+      code: "GIT_FAILURE",
+      message: "Managed worktree operation failed",
+      data: {
+        operation: "worktree",
+        exitCode: 128,
+        timedOut: false,
+        stderrTail: stderr.slice(-2_048),
+      },
+    });
+    expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(0);
   });
 
   it("inspects and explicitly recovers only dead local lanes without live claims", async () => {

@@ -578,53 +578,6 @@ export class GitAdapter {
       );
     }
     const root = await this.root();
-    const unmerged = (
-      await this.execute(["diff", "--name-only", "--diff-filter=U", "-z"])
-    )
-      .split("\0")
-      .filter(Boolean);
-    const markers: string[] = [];
-    for (const file of unmerged) {
-      try {
-        const text = await readFile(path.join(root, file), "utf8");
-        if (/^(?:<{7}|>{7})(?: |$)/m.test(text)) markers.push(file);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
-    }
-    if (markers.length > 0) {
-      throw new OutcomeError(
-        "BLOCKED",
-        "Conflict markers remain in the conflicted paths",
-        { paths: markers },
-      );
-    }
-    if (unmerged.length > 0) {
-      await this.execute([
-        "--literal-pathspecs",
-        "add",
-        "--all",
-        "--",
-        ...unmerged,
-      ]);
-    }
-    const untracked = await this.execute([
-      "ls-files",
-      "--others",
-      "--exclude-standard",
-      "-z",
-    ]);
-    const unstaged = await this.execute(["diff", "--name-only", "-z"]);
-    if (untracked !== "" || unstaged !== "") {
-      throw new OutcomeError(
-        "BLOCKED",
-        "Conflict resolution may change only the conflicted paths",
-        {
-          untracked: untracked.split("\0").filter(Boolean),
-          unstaged: unstaged.split("\0").filter(Boolean),
-        },
-      );
-    }
     const automatic = await this.runner.run({
       command: "git",
       args: [
@@ -654,6 +607,83 @@ export class GitAdapter {
       .split("\0")
       .filter(Boolean);
     const resolved = [...new Set(conflicted)].sort();
+    const unmerged = (
+      await this.execute(["diff", "--name-only", "--diff-filter=U", "-z"])
+    )
+      .split("\0")
+      .filter(Boolean);
+    // Staging a resolved path removes it from the unmerged list, so the scan
+    // and the staging below cover every recomputed conflict. Only those paths
+    // are staged, so the scanned working-tree content is what gets committed.
+    const candidates = [...new Set([...resolved, ...unmerged])];
+    const markers: string[] = [];
+    const present: string[] = [];
+    for (const file of candidates) {
+      const full = path.join(root, file);
+      try {
+        const stats = await lstat(full);
+        present.push(file);
+        if (
+          stats.isFile() &&
+          /^(?:<{7}|>{7})(?: |$)/m.test(await readFile(full, "utf8"))
+        ) {
+          markers.push(file);
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+    if (markers.length > 0) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Conflict markers remain in the conflicted paths",
+        { paths: markers },
+      );
+    }
+    const indexed =
+      candidates.length === 0
+        ? []
+        : (
+            await this.execute([
+              "--literal-pathspecs",
+              "ls-files",
+              "--cached",
+              "-z",
+              "--",
+              ...candidates,
+            ])
+          )
+            .split("\0")
+            .filter(Boolean);
+    const staged = candidates.filter(
+      (file) => present.includes(file) || indexed.includes(file),
+    );
+    if (staged.length > 0) {
+      await this.execute([
+        "--literal-pathspecs",
+        "add",
+        "--all",
+        "--",
+        ...staged,
+      ]);
+    }
+    const untracked = await this.execute([
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+      "-z",
+    ]);
+    const unstaged = await this.execute(["diff", "--name-only", "-z"]);
+    if (untracked !== "" || unstaged !== "") {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Conflict resolution may change only the conflicted paths",
+        {
+          untracked: untracked.split("\0").filter(Boolean),
+          unstaged: unstaged.split("\0").filter(Boolean),
+        },
+      );
+    }
     const tree = await this.execute(["write-tree"]);
     const changed = (
       await this.execute([

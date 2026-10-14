@@ -800,6 +800,13 @@ describe("real CLI local delivery", () => {
       message: "Conflict markers remain in the conflicted paths",
       data: { paths: ["src/main.txt"] },
     });
+    f.git("add", "src/main.txt");
+    expect(f.cli("build", "sync", ...scope, "--continue")).toMatchObject({
+      code: "BLOCKED",
+      message: "Conflict markers remain in the conflicted paths",
+      data: { paths: ["src/main.txt"] },
+    });
+    expect(f.git("rev-parse", "HEAD")).toBe(before);
     await writeFile(
       path.join(f.repo, "src/main.txt"),
       "remaining lane implementation\nsibling implementation\n",

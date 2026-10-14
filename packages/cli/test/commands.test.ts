@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { createServer } from "node:net";
 import { hostname } from "node:os";
@@ -826,11 +826,14 @@ describe("managed dirty builder continuation", () => {
     expect(concurrent).toEqual([true, false]);
   });
 
-  it("resumes a matching dirty lane through sync, preparation, commit, verification, and publication", async () => {
-    const root = await workspace("managed-dirty-builder");
+  async function dirtyLaneFixture(
+    name: string,
+    config: PipelineConfig,
+    trackedFiles: Record<string, string> = {},
+  ) {
+    const root = await workspace(name);
     directories.push(root);
     const nodeRunner = new NodeProcessRunner();
-    const config = policyConfig({ commands: {} });
     const laneNonce = "11111111-1111-4111-8111-111111111111";
     const tokenNonce = "22222222-2222-4222-8222-222222222222";
     const branch = `agent-pipeline/issue-25-${laneNonce.slice(0, 8)}`;
@@ -851,7 +854,10 @@ describe("managed dirty builder continuation", () => {
       path.join(root, ".agent-pipeline.yml"),
       configToYaml(config),
     );
-    await git(["add", ".agent-pipeline.yml"]);
+    for (const [file, content] of Object.entries(trackedFiles)) {
+      await writeFile(path.join(root, file), content);
+    }
+    await git(["add", ".agent-pipeline.yml", ...Object.keys(trackedFiles)]);
     await git(["commit", "--quiet", "--message", "trusted base"]);
     const base = await git(["rev-parse", "HEAD"]);
     await git(["switch", "--quiet", "--create", branch]);
@@ -875,6 +881,9 @@ describe("managed dirty builder continuation", () => {
     });
     const runner = new RoutingRunner(async (request) => {
       const args = request.args ?? [];
+      if (request.command === process.execPath) {
+        return await nodeRunner.run(request);
+      }
       if (request.command === "git") {
         if (args[0] === "fetch" || args[0] === "push") return result();
         if (args[0] === "ls-remote") {
@@ -938,6 +947,15 @@ describe("managed dirty builder continuation", () => {
       }
       throw new Error(`Unexpected request: ${request.command} ${joined}`);
     });
+    return { root, base, branch, laneNonce, runner };
+  }
+
+  it("resumes a matching dirty lane through sync, preparation, commit, verification, and publication", async () => {
+    const config = policyConfig({ commands: {} });
+    const { root, base, branch, laneNonce, runner } = await dirtyLaneFixture(
+      "managed-dirty-builder",
+      config,
+    );
     const workerRunId = "33333333-3333-4333-8333-333333333333";
     const spoofedEnvironment: Record<string, string> = {
       AGENT_PIPELINE_MANAGED_DIRTY_RESUME: "1",
@@ -1143,6 +1161,110 @@ describe("managed dirty builder continuation", () => {
       command(["build", "push", "--issue", "25", "--lane-nonce", laneNonce]),
     ).resolves.toMatchObject({ data: { branch } });
   });
+
+  function setupConfig(script: string): PipelineConfig {
+    return policyConfig({
+      commands: {},
+      worktreeSetup: {
+        run: [process.execPath, "-e", script],
+        paths: [".gitignore"],
+        timeoutSeconds: 30,
+      },
+    });
+  }
+
+  function dirtyPrepare(
+    root: string,
+    laneNonce: string,
+    runner: RoutingRunner,
+  ) {
+    return withManagedDirtyResumeScope(
+      {
+        action: "prepare",
+        issue: 25,
+        laneNonce,
+        worktree: root,
+        role: "builder",
+        workerRunId: "33333333-3333-4333-8333-333333333333",
+        stageDirectory: path.join(
+          root,
+          ".git",
+          "agent-pipeline",
+          "stages",
+          "25",
+        ),
+        signal: new AbortController().signal,
+      },
+      async () =>
+        await executeCommand(
+          ["build", "prepare", "--issue", "25", "--lane-nonce", laneNonce],
+          {
+            cwd: root,
+            runner,
+            clock: { now: () => new Date("2026-09-10T16:10:00.000Z") },
+          },
+        ),
+    );
+  }
+
+  it("runs missing worktree setup during a dirty resume without touching resumed changes", async () => {
+    const { root, base, laneNonce, runner } = await dirtyLaneFixture(
+      "managed-dirty-setup",
+      setupConfig(
+        "require('node:fs').mkdirSync('node_modules',{recursive:true});require('node:fs').writeFileSync('node_modules/.prepared','ready')",
+      ),
+      { ".gitignore": "node_modules/\n" },
+    );
+
+    await expect(dirtyPrepare(root, laneNonce, runner)).resolves.toMatchObject({
+      data: { sha: base, setup: { state: "completed" } },
+    });
+    await expect(
+      readFile(path.join(root, "node_modules", ".prepared"), "utf8"),
+    ).resolves.toBe("ready");
+    await expect(
+      readFile(path.join(root, "src", "resumed.ts"), "utf8"),
+    ).resolves.toBe("export const resumed = true;\n");
+    await expect(dirtyPrepare(root, laneNonce, runner)).resolves.toMatchObject({
+      data: { setup: { state: "reused" } },
+    });
+  });
+
+  it.each([
+    [
+      "modifies a resumed file",
+      "require('node:fs').writeFileSync('src/resumed.ts','export const resumed = false;\\n')",
+    ],
+    [
+      "adds an unignored file",
+      "require('node:fs').writeFileSync('src/extra.ts','export {};\\n')",
+    ],
+    [
+      "deletes a resumed file",
+      "require('node:fs').rmSync('src/resumed.ts',{force:true})",
+    ],
+  ])(
+    "fails closed without a setup marker when dirty-resume setup %s",
+    async (_case, script) => {
+      const { root, laneNonce, runner } = await dirtyLaneFixture(
+        "managed-dirty-setup-mutation",
+        setupConfig(script),
+        { ".gitignore": "node_modules/\n" },
+      );
+
+      await expect(dirtyPrepare(root, laneNonce, runner)).rejects.toMatchObject(
+        {
+          outcome: {
+            code: "DIRTY",
+            message: "Worktree setup changed the resumed builder changes",
+          },
+        },
+      );
+      await expect(
+        dirtyPrepare(root, laneNonce, runner),
+      ).resolves.toMatchObject({ data: { setup: { state: "completed" } } });
+    },
+  );
 });
 
 describe("compact claim lifecycle commands", () => {
@@ -1848,6 +1970,134 @@ describe("trusted evidence policy", () => {
       executeCommand(["ship", "check", "--pr", "7"], { cwd, runner }),
     ).rejects.toMatchObject({ outcome: { code: "BLOCKED" } });
   });
+
+  it.each([undefined, { mode: "strict" as const }])(
+    "keeps scope and post actor exclusions consistent with authentication %j",
+    async (authentication) => {
+      const cwd = await workspace("strict-review-independence");
+      directories.push(cwd);
+      const config = policyConfig({ authentication });
+      const { runner } = shipRunner(config, "reviewer", [
+        "reviewer",
+        "other-contributor",
+        "builder",
+        "reviewer",
+      ]);
+      const scope = await executeCommand(["review", "scope", "--pr", "7"], {
+        cwd,
+        runner,
+      });
+      expect(scope).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: {
+          authenticationMode: "strict",
+          actorIndependenceEnforced: true,
+          disallowedReviewers: ["builder", "reviewer", "other-contributor"],
+        },
+      });
+      const args = [
+        "review",
+        "post",
+        "--pr",
+        "7",
+        "--sha",
+        headSha,
+        "--namespace",
+        "source",
+        "--verdict",
+        "approve",
+        "--summary",
+        "Review by a contributing actor",
+      ];
+      for (const dryRun of [true, false]) {
+        await expect(
+          executeCommand([...args, ...(dryRun ? ["--dry-run"] : [])], {
+            cwd,
+            runner,
+          }),
+        ).rejects.toMatchObject({
+          outcome: {
+            code: "UNAUTHORIZED",
+            message:
+              "Reviewer participated in claim, build, evidence, PR authorship, or commits",
+          },
+        });
+      }
+      expect(
+        runner.requests.some(
+          (request) =>
+            request.args?.includes("POST") || request.args?.includes("PATCH"),
+        ),
+      ).toBe(false);
+    },
+  );
+
+  it.each(["strict", "shared-login"] as const)(
+    "posts a permitted verdict consistently with scope in %s mode",
+    async (mode) => {
+      const cwd = await workspace(`${mode}-review-scope-post`);
+      directories.push(cwd);
+      const config = policyConfig({ authentication: { mode } });
+      const actor = mode === "shared-login" ? "builder" : "reviewer";
+      config.roles.reviewers = [actor];
+      const { runner, comments } = shipRunner(config, actor, ["builder"]);
+      const environment = {
+        AGENT_PIPELINE_ROLE: "reviewer",
+        AGENT_PIPELINE_WORKER_RUN_ID: "55555555-5555-4555-8555-555555555555",
+      };
+      const scope = await executeCommand(["review", "scope", "--pr", "7"], {
+        cwd,
+        runner,
+        environment,
+      });
+      expect(scope).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: {
+          authenticationMode: mode,
+          actorIndependenceEnforced: mode === "strict",
+          disallowedReviewers: mode === "strict" ? ["builder"] : [],
+        },
+      });
+      const args = [
+        "review",
+        "post",
+        "--pr",
+        "7",
+        "--sha",
+        headSha,
+        "--namespace",
+        "source",
+        "--verdict",
+        "approve",
+        "--summary",
+        "Review in an independent worker context",
+      ];
+      const dryRun = await executeCommand([...args, "--dry-run"], {
+        cwd,
+        runner,
+        environment,
+      });
+      expect(dryRun).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: { planned: true, completed: false, verdict: { actor } },
+      });
+      expect(comments).toHaveLength(3);
+      const posted = await executeCommand(args, { cwd, runner, environment });
+      expect(posted).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: { verdict: { actor, verdict: "approve" } },
+      });
+      expect(comments).toHaveLength(4);
+      expect(comments.at(-1)).toMatchObject({ user: { login: actor } });
+      expect(comments.at(-1)!.body).toContain(
+        '"summary":"Review in an independent worker context"',
+      );
+    },
+  );
 
   it("upserts shared-login verdicts by role, run, and namespace without replacing another run", async () => {
     const cwd = await workspace("shared-login-upsert");
@@ -2704,6 +2954,8 @@ describe("release-blocking command integrity", () => {
           evidenceDigest: verification.digest,
           verified: true,
         },
+        authenticationMode: "strict",
+        actorIndependenceEnforced: true,
         untrusted: {
           title: "PR",
           issue: {

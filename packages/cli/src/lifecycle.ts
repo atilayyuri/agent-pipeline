@@ -18,6 +18,15 @@ export const lifecycleStates = [
 
 export type LifecycleState = (typeof lifecycleStates)[number];
 
+export const triageApplySources = ["needs-triage"] as const;
+export const triageApplyTargets = [
+  "ready-for-agent",
+  "ready-for-human",
+  "parked",
+] as const;
+export const triageApproveSources = ["ready-for-human", "parked"] as const;
+export const triageApproveTargets = ["ready-for-agent", "parked"] as const;
+
 const transitions: Readonly<Record<LifecycleState, readonly LifecycleState[]>> =
   {
     "needs-triage": ["ready-for-human", "ready-for-agent", "parked"],

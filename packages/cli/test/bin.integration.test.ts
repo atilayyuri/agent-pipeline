@@ -67,6 +67,17 @@ describe("built CLI informational flags", () => {
     });
   });
 
+  it("enumerates triage lifecycle states in help for managed triagers", () => {
+    const result = runBin(["triage", "apply", "--help"], "triager");
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain(
+      "triage apply --issue NUMBER --state ready-for-agent|ready-for-human|parked [--dry-run] (from needs-triage)",
+    );
+    expect(result.stdout).toContain(
+      "triage approve --issue NUMBER --state ready-for-agent|parked [--dry-run] (from ready-for-human|parked; human-only)",
+    );
+  });
+
   it("allows managed workers to discover commands without credentials", () => {
     const result = runBin(["verify", "--help"], "builder");
     expect(result.status).toBe(0);

@@ -25,7 +25,7 @@ const option = (name) => args[args.indexOf(name) + 1];
 const now = () => new Date().toISOString();
 const prJson = (pr) => ({
   ...pr,
-  base: { sha: state.baseSha, ref: "main" },
+  base: { sha: pr.baseSha ?? state.baseSha, ref: "main" },
   head: { sha: pr.headSha, ref: pr.headRef ?? "feature" },
   user: { login: "builder" },
   changed_files: 1,
@@ -184,7 +184,7 @@ else if (endpoint?.startsWith("repos/owner/repo/commits/")) {
     "log",
     "--reverse",
     "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B%x1e",
-    `${state.baseSha}..${pr.headSha}`,
+    `${pr.baseSha ?? state.baseSha}..${pr.headSha}`,
   );
   emit([
     log

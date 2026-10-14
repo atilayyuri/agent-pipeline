@@ -280,6 +280,18 @@ Only builders edit source files; CI healers request policy-approved transient re
 Builders use `build sync` to merge an advanced trusted base into their clean, claimed non-default branch without rewriting history.
 Conflicting merges stop after a guarded rollback of that merge attempt; successful synchronization requires fresh evidence.
 
+### Policy used by repair lanes
+
+GitHub refreshes a pull request's recorded base SHA only when its head branch is pushed, so that base can lag behind the default branch.
+Builder verbs always use the live default-branch policy, including when they receive `--pr` for a repair lane.
+This covers `claim acquire`, `claim renew`, `claim release`, `claim status`, `build sync`, `build prepare`, `build commit`, `build push`, and `verify commands`.
+With `--pr`, these verbs also require that the pull request targets the live default branch, and `build sync` and `build prepare` check that it is the claimed issue branch's open pull request.
+A repair claim therefore stays visible to every builder verb before and after the push that refreshes the recorded base, even when `.agent-pipeline.yml` changed on the default branch.
+`build prepare` reads `reviewVerdicts` under the pull request's recorded base policy, because reviewers judged the pull request under that policy.
+`verify write`, the reviewer verbs, and the shipper keep binding to the pull request's recorded base policy.
+After a builder syncs and pushes, the recorded base matches the policy behind the new evidence.
+If the default branch moves again before the push, `verify write` refuses the evidence, and the builder syncs again.
+
 ### Formatting and verification repair
 
 The trusted adapter can declare a top-level formatter independently of verification:

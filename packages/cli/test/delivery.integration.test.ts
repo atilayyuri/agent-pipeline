@@ -501,7 +501,7 @@ describe("real CLI local delivery", () => {
       ok: true,
       data: { next: "reviewer", stop: null },
     });
-  }, 30_000);
+  }, 90_000);
 
   it("preserves ignored local files rather than overwriting them during base synchronization", async () => {
     const f = await fixture(

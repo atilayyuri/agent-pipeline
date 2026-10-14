@@ -41,6 +41,7 @@ import {
   resolveLiveClaims,
   systemClock,
   type Clock,
+  type LiveClaim,
 } from "./claims.js";
 import {
   commandBoard,
@@ -1463,11 +1464,23 @@ async function claimOperation(
     // `lapsed` is reported separately from an empty `live` on purpose: an
     // abandoned lane and a never-claimed one are opposite situations, and a
     // reader that cannot tell them apart cannot pick the right remedy.
+    // Workers have no trustworthy clock, so liveness comes from the CLI clock.
+    const withLiveness = (claim: LiveClaim, isLive: boolean) => ({
+      ...claim,
+      live: isLive,
+      remainingSeconds: isLive
+        ? Math.max(
+            0,
+            Math.floor((Date.parse(claim.expiresAt) - now.getTime()) / 1_000),
+          )
+        : 0,
+    });
     return success("Claim status inspected", {
       issue: issueNumber,
-      winner: live[0],
-      contenders: live.slice(1),
-      lapsed: claimState.lapsed,
+      now: now.toISOString(),
+      winner: live[0] === undefined ? undefined : withLiveness(live[0], true),
+      contenders: live.slice(1).map((claim) => withLiveness(claim, true)),
+      lapsed: claimState.lapsed.map((claim) => withLiveness(claim, false)),
       abandoned: live.length === 0 && claimState.lapsed.length > 0,
       policySha: policy.commitSha,
     });

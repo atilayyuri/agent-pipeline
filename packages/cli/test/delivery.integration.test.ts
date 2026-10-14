@@ -1438,7 +1438,11 @@ process.stdout.write('{"result":"published"}\\n');
     await f.update({ comments: state.comments });
     expect(f.cli("claim", "status", "--issue", "9")).toMatchObject({
       ok: true,
-      data: { abandoned: true },
+      data: {
+        now: expect.any(String),
+        abandoned: true,
+        lapsed: [{ live: false, remainingSeconds: 0 }],
+      },
     });
     expect(
       f.cli("claim", "acquire", "--issue", "9", "--lane-nonce", nonce),
@@ -1447,6 +1451,46 @@ process.stdout.write('{"result":"published"}\\n');
     expect(
       f.cli("triage", "apply", "--issue", "9", "--state", "merged"),
     ).toMatchObject({ code: "UNAUTHORIZED" });
+  }, 30_000);
+
+  it("reports claim liveness from the CLI clock for live and released claims", async () => {
+    const f = await fixture();
+    const live = f.cli("claim", "status", "--issue", "9");
+    expect(live).toMatchObject({
+      ok: true,
+      data: {
+        now: expect.any(String),
+        winner: { laneNonce: nonce, live: true },
+        contenders: [],
+        lapsed: [],
+      },
+    });
+    const winner = live.data.winner as {
+      expiresAt: string;
+      remainingSeconds: number;
+    };
+    expect(winner.remainingSeconds).toBeGreaterThan(0);
+    expect(winner.remainingSeconds).toBe(
+      Math.floor(
+        (Date.parse(winner.expiresAt) - Date.parse(String(live.data.now))) /
+          1_000,
+      ),
+    );
+
+    expect(
+      f.cli("claim", "release", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({ ok: true });
+    const released = f.cli("claim", "status", "--issue", "9");
+    expect(released).toMatchObject({
+      ok: true,
+      data: {
+        now: expect.any(String),
+        contenders: [],
+        lapsed: [],
+        abandoned: false,
+      },
+    });
+    expect(released.data.winner).toBeUndefined();
   }, 30_000);
 
   it("binds release approval to independently healthy merged deployments, not PR head assertions", async () => {

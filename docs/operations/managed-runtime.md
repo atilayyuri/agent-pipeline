@@ -24,6 +24,7 @@ The heartbeat stores its original creation time, acquisition comment ID, latest 
 GitHub's creation and update timestamps validate the snapshot; the first heartbeat must continue its acquisition window.
 Acquisition age and comment ID, not heartbeat edit time, determine the winner.
 `claim status` reports live contenders, lapsed claims, and released claims separately; `abandoned` means there are lapsed claims and no live winner.
+It also reports the CLI's own `now`, and each claim carries `live` and `remainingSeconds` computed from that clock, so a worker never compares `expiresAt` with a guessed time.
 
 Release remains a separate terminal record: an in-flight heartbeat cannot undo it.
 Renewal re-reads the winner before writing, refuses lapsed or non-advancing windows, checks the expected body before replacing a heartbeat, and verifies the winner, exact renewed window, and complete snapshot afterward.

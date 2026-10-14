@@ -2180,9 +2180,14 @@ process.stdout.write('{"result":"published"}\\n');
       expiresAt: new Date(Date.parse(createdAt) + 15 * 60_000).toISOString(),
     });
     await f.update({ comments: state.comments });
-    expect(f.cli("claim", "status", "--issue", "9")).toMatchObject({
+    const abandoned = f.cli("claim", "status", "--issue", "9");
+    expect(typeof abandoned.data.now).toBe("string");
+    expect(abandoned).toMatchObject({
       ok: true,
-      data: { abandoned: true },
+      data: {
+        abandoned: true,
+        lapsed: [{ live: false, remainingSeconds: 0 }],
+      },
     });
     expect(
       f.cli("claim", "acquire", "--issue", "9", "--lane-nonce", nonce),
@@ -2191,6 +2196,47 @@ process.stdout.write('{"result":"published"}\\n');
     expect(
       f.cli("triage", "apply", "--issue", "9", "--state", "merged"),
     ).toMatchObject({ code: "UNAUTHORIZED" });
+  }, 30_000);
+
+  it("reports claim liveness from the CLI clock for live and released claims", async () => {
+    const f = await fixture();
+    const live = f.cli("claim", "status", "--issue", "9");
+    expect(typeof live.data.now).toBe("string");
+    expect(live).toMatchObject({
+      ok: true,
+      data: {
+        winner: { laneNonce: nonce, live: true },
+        contenders: [],
+        lapsed: [],
+      },
+    });
+    const winner = live.data.winner as {
+      expiresAt: string;
+      remainingSeconds: number;
+    };
+    expect(winner.remainingSeconds).toBeGreaterThan(0);
+    expect(winner.remainingSeconds).toBe(
+      Math.floor(
+        (Date.parse(winner.expiresAt) - Date.parse(String(live.data.now))) /
+          1_000,
+      ),
+    );
+
+    expect(
+      f.cli("claim", "release", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({ ok: true });
+    const released = f.cli("claim", "status", "--issue", "9");
+    expect(typeof released.data.now).toBe("string");
+    expect(released).toMatchObject({
+      ok: true,
+      data: {
+        contenders: [],
+        lapsed: [],
+        released: [{ laneNonce: nonce, live: false, remainingSeconds: 0 }],
+        abandoned: false,
+      },
+    });
+    expect(released.data.winner).toBeUndefined();
   }, 30_000);
 
   it("lets a triager self-correct an invalid state from structured allowed states", async () => {

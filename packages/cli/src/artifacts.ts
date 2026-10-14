@@ -76,7 +76,7 @@ export const BuildReviewVerdictSchema = z
 
 export type BuildReviewVerdict = z.infer<typeof BuildReviewVerdictSchema>;
 
-export const ClaimRecordSchema = z
+const legacyClaimRecordSchema = z
   .object({
     version: z.literal(2),
     kind: z.literal("claim"),
@@ -91,6 +91,22 @@ export const ClaimRecordSchema = z
     configDigest: digestSchema,
   })
   .strict();
+
+export const ClaimRenewalRecordSchema = legacyClaimRecordSchema
+  .extend({
+    version: z.literal(3),
+    action: z.literal("renew"),
+    acquisitionCommentId: z.number().int().positive(),
+    renewedAt: timestampSchema,
+    previousExpiresAt: timestampSchema,
+    renewalCount: z.number().int().positive(),
+  })
+  .strict();
+
+export const ClaimRecordSchema = z.discriminatedUnion("version", [
+  legacyClaimRecordSchema,
+  ClaimRenewalRecordSchema,
+]);
 
 export type ClaimRecord = z.infer<typeof ClaimRecordSchema>;
 

@@ -13,6 +13,41 @@ The human is the operator, who converses with the `orchestrator` agent or `orche
 The orchestrator launches the deterministic supervisor rather than becoming a builder or reviewer.
 Own memory means isolated worker context, not persistent memory.
 
+### Claim history and compatibility
+
+Each claim token retains an immutable acquisition comment, at most one mutable heartbeat comment, and an immutable release comment.
+A normal completed run uses two comments without renewal or three with any number of heartbeats.
+Repeated runs retain separate tokens and their history; they do not reuse an old claim.
+New comments include a visible summary rather than only a hidden artifact.
+
+The heartbeat stores its original creation time, acquisition comment ID, latest renewal time, preceding expiry, current expiry, and recorded renewal count.
+GitHub's creation and update timestamps validate the snapshot; the first heartbeat must continue its acquisition window.
+Acquisition age and comment ID, not heartbeat edit time, determine the winner.
+`claim status` reports live contenders, lapsed claims, and released claims separately; `abandoned` means there are lapsed claims and no live winner.
+
+Release remains a separate terminal record: an in-flight heartbeat cannot undo it.
+Renewal re-reads the winner before writing, refuses lapsed or non-advancing windows, checks the expected body before replacing a heartbeat, and verifies the winner, exact renewed window, and complete snapshot afterward.
+GitHub comment replacement is not an atomic compare-and-swap; identical simultaneous replacements coalesce, and conflicting read-back reports `UNKNOWN`.
+If simultaneous first renewals post duplicate heartbeat comments, the lowest comment ID is the token's only heartbeat and later duplicates never extend the claim.
+Renew well before expiry.
+A heartbeat stored outside its window does not extend the claim.
+This covers a GitHub write arriving after the preceding window closes and a GitHub timestamp more than the allowed clock skew from the client timestamp.
+The claim keeps its acquisition window and lapses when that window closes, so status, release, and takeover keep working.
+`claim status` marks such a claim with `heartbeatOutsideWindow`, and the renewal that wrote it reports `STALE`.
+A later renewal that lands in time while the acquisition window is still live extends the claim again, unless the heartbeat comment itself was created outside the allowed clock skew.
+
+Existing version-2 append-only acquisition, renewal, and release comments remain readable and are neither edited nor deleted.
+The next renewal of a live legacy token creates a version-3 heartbeat anchored to its first acquisition; subsequent renewals replace only that heartbeat.
+Its counter starts at one for compact renewals, while earlier renewal history remains in the legacy comments.
+The hidden `agent-pipeline:claim:v1` envelope is unchanged.
+Older CLI versions cannot read version-3 records and fail closed, so upgrade all claim readers and writers before enabling compact renewal.
+An append-only writer racing a compact snapshot also fails closed if it introduces a later acquisition window.
+The append-only format described in ADR 0005 remains a supported legacy read format; live-renewal and lapsed-claim semantics are unchanged.
+
+The durable audit is the original acquisition, latest heartbeat snapshot and counter, and terminal release, not an immutable event log of every heartbeat.
+Lapsed claims remain discoverable for recovery; takeover requires a fresh acquisition.
+No automatic migration removes past comments or trims human discussion.
+
 ### Repository-bound profiles
 
 Configure explicit bindings in `~/.config/agent-pipeline/config.yml`:

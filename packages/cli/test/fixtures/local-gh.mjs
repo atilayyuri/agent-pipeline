@@ -115,11 +115,15 @@ else if (endpoint?.startsWith("repos/owner/repo/commits/")) {
   });
 } else if (/\/issues\/comments\/\d+$/.test(endpoint ?? "")) {
   const id = Number(endpoint.split("/").at(-1));
-  emit(
-    Object.values(state.comments)
-      .flat()
-      .find((entry) => entry.id === id),
-  );
+  const comment = Object.values(state.comments)
+    .flat()
+    .find((entry) => entry.id === id);
+  if (method === "PATCH" && comment !== undefined) {
+    comment.body = input.body;
+    comment.updated_at = now();
+    save();
+  }
+  emit(comment);
 } else if (/\/issues\/\d+\/comments/.test(endpoint ?? "")) {
   const number = /\/issues\/(\d+)/.exec(endpoint)[1];
   const comments = (state.comments[number] ??= []);
@@ -139,6 +143,7 @@ else if (endpoint?.startsWith("repos/owner/repo/commits/")) {
       id: ++state.sequence,
       body: input.body,
       created_at: now(),
+      updated_at: now(),
       user: { login: state.actor },
     };
     comments.push(comment);

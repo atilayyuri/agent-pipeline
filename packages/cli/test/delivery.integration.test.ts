@@ -1494,6 +1494,47 @@ process.stdout.write('{"result":"published"}\\n');
     expect(released.data.winner).toBeUndefined();
   }, 30_000);
 
+  it("lets a triager self-correct an invalid state from structured allowed states", async () => {
+    const f = await fixture();
+    const state = JSON.parse(await readFile(f.statePath, "utf8")) as {
+      issues: Record<string, { labels: string[] }>;
+    };
+    state.issues["9"]!.labels = ["status:needs-triage"];
+    await f.update({ actor: "triager", issues: state.issues });
+
+    const guessed = f.cli(
+      "triage",
+      "apply",
+      "--issue",
+      "9",
+      "--state",
+      "ready",
+    );
+    expect(guessed).toMatchObject({
+      ok: false,
+      code: "INVALID_INPUT",
+      data: {
+        state: "ready",
+        allowedStates: ["ready-for-agent", "ready-for-human", "parked"],
+        fromStates: ["needs-triage"],
+      },
+    });
+    const corrected = (guessed.data.allowedStates as string[])[0]!;
+    expect(
+      f.cli("triage", "apply", "--issue", "9", "--state", corrected),
+    ).toMatchObject({
+      ok: true,
+      data: { from: "needs-triage", to: "ready-for-agent" },
+    });
+    expect(
+      f.cli("triage", "apply", "--issue", "9", "--state", "parked"),
+    ).toMatchObject({
+      ok: false,
+      code: "UNAUTHORIZED",
+      data: { current: "ready-for-agent", fromStates: ["needs-triage"] },
+    });
+  }, 30_000);
+
   it("binds release approval to independently healthy merged deployments, not PR head assertions", async () => {
     const f = await fixture({
       deployment: {

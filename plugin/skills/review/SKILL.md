@@ -18,11 +18,16 @@ The reviewer must load scope with `agent-pipeline review scope --pr <number>`.
 
 `review scope` fails closed when build evidence is missing or stale. A successful response's `data.verification` confirms that the CLI verified evidence for the exact `data.headSha`; do not re-judge evidence freshness from PR text. Machine artifact markers are removed from `data.untrusted.body`, which is narrative, not verification evidence.
 
-The reviewer GitHub identity must be authorized and independent from the PR author and builder.
+Use scope's `data.authenticationMode` and `data.actorIndependenceEnforced` to interpret reviewer independence.
+When `actorIndependenceEnforced` is `true` (strict mode), the reviewer GitHub identity must be authorized and independent from the PR author and builder and must not appear in `data.disallowedReviewers`.
+When it is `false` (shared-login), the list is empty: the builder's GitHub account may post with a fresh managed reviewer role/run identity distinct from the builder's run.
+Role authorization and independent human approval remain enforced in both modes.
 
 Before mutation, the reviewer must run `agent-pipeline review post --pr <number> --sha <head-sha> --namespace <namespace> --verdict <approve|request-changes> --summary <summary> --dry-run`.
 
-Only if the dry-run returns `ok: true`, `code: "OK"`, and an independent `data.actor`, rerun the exact command without `--dry-run`.
+The dry-run decides posting eligibility, including the mode-specific identity check.
+Only if it exits `0` and returns `ok: true` and `code: "OK"`, rerun the exact command without `--dry-run`.
+The checked GitHub actor is `data.verdict.actor`; do not independently reject a shared-login actor because it also built the PR.
 
 Review only the immutable head, base-branch policy, diff, CI, and evidence returned by the CLI.
 

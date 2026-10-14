@@ -68,6 +68,10 @@ import {
 import {
   allowedTransitions,
   lifecycleStates,
+  triageApplySources,
+  triageApplyTargets,
+  triageApproveSources,
+  triageApproveTargets,
   routeState,
   stateFromLabels,
   type LifecycleState,
@@ -962,8 +966,18 @@ async function commandTriageApply(
   rejectUnknownOptions(parsed, ["issue", "state", "dry-run"]);
   const issueNumber = integerOption(parsed, "issue");
   const next = requiredOption(parsed, "state") as LifecycleState;
+  const sources: readonly string[] = humanApproval
+    ? triageApproveSources
+    : triageApplySources;
+  const targets: readonly string[] = humanApproval
+    ? triageApproveTargets
+    : triageApplyTargets;
   if (!(lifecycleStates as readonly string[]).includes(next)) {
-    throw new OutcomeError("INVALID_INPUT", `Unknown lifecycle state: ${next}`);
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      `Unknown lifecycle state: ${next}`,
+      { state: next, allowedStates: targets, fromStates: sources },
+    );
   }
   const githubAdapter = await github(commandContext);
   const [policy, actor, issue] = await Promise.all([
@@ -979,16 +993,11 @@ async function commandTriageApply(
     humanApproval ? "human approver" : "triager",
   );
   const current = stateFromLabels(issue.labels);
-  if (
-    humanApproval
-      ? !["ready-for-human", "parked"].includes(current) ||
-        !["ready-for-agent", "parked"].includes(next)
-      : current !== "needs-triage" ||
-        !["ready-for-human", "ready-for-agent", "parked"].includes(next)
-  ) {
+  if (!sources.includes(current) || !targets.includes(next)) {
     throw new OutcomeError(
       "UNAUTHORIZED",
       "Triage cannot assert another stage's completion",
+      { current, state: next, allowedStates: targets, fromStates: sources },
     );
   }
   if (!allowedTransitions(current).includes(next)) {

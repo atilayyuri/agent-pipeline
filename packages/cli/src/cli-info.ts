@@ -1,3 +1,10 @@
+import {
+  triageApplySources,
+  triageApplyTargets,
+  triageApproveSources,
+  triageApproveTargets,
+} from "./lifecycle.js";
+
 export { CLI_VERSION } from "./version.js";
 
 const commandHelp: Readonly<Record<string, string>> = {
@@ -13,8 +20,9 @@ const commandHelp: Readonly<Record<string, string>> = {
     "handoff capture --issue NUMBER | handoff seal --issue NUMBER --asserted-file PATH | handoff read --issue NUMBER",
   repository: "repository doctor [--config PATH] [--allow-dirty]",
   report: "report --title TITLE (--body TEXT | --body-file PATH) [--dry-run]",
-  triage:
-    "triage inspect --issue NUMBER | triage apply|approve --issue NUMBER --state STATE [--dry-run] (approve is human-only)",
+  triage: `triage inspect --issue NUMBER
+       agent-pipeline triage apply --issue NUMBER --state ${triageApplyTargets.join("|")} [--dry-run] (from ${triageApplySources.join("|")})
+       agent-pipeline triage approve --issue NUMBER --state ${triageApproveTargets.join("|")} [--dry-run] (from ${triageApproveSources.join("|")}; human-only)`,
   "plan-epic":
     "plan-epic inspect|check --issue NUMBER | plan-epic propose --issue NUMBER (--plan-json JSON | --file PATH) [--dry-run] | plan-epic approve --issue NUMBER --digest DIGEST [--decision approve|reject] [--dry-run] (human-only)",
   "check-epic-plan": "check-epic-plan <epic-issue-number> [--dry-run]",

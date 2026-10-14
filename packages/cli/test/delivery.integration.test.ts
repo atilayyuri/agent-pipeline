@@ -3,6 +3,7 @@ import {
   chmod,
   mkdir,
   readFile,
+  rm,
   symlink,
   unlink,
   writeFile,
@@ -595,6 +596,163 @@ describe("real CLI local delivery", () => {
       f.git("ls-remote", f.remote, "refs/heads/main").split(/\s+/)[0],
     ).toBe(base);
   }, 90_000);
+
+  it("keeps a conflicting base merge for in-place resolution and completes it as the builder", async () => {
+    const f = await fixture(
+      {},
+      path.resolve("test/fixtures/dispatch-main.mjs"),
+    );
+    const scope = ["--issue", "9", "--lane-nonce", nonce];
+    await writeFile(
+      path.join(f.repo, "src/main.txt"),
+      "remaining lane implementation\n",
+    );
+    expect(
+      f.cli(
+        "build",
+        "commit",
+        ...scope,
+        "--paths",
+        "src/main.txt",
+        "--message",
+        "Implement remaining lane",
+      ),
+    ).toMatchObject({ ok: true });
+    const before = f.git("rev-parse", "HEAD");
+    const base = await advanceSiblingLane(f, true);
+    expect(
+      f.cli("build", "sync", ...scope, "--keep-conflicts", "--continue"),
+    ).toMatchObject({ code: "INVALID_INPUT" });
+    expect(f.cli("build", "sync", ...scope, "--continue")).toMatchObject({
+      code: "BLOCKED",
+      message: "No kept trusted-base merge is in progress",
+    });
+    expect(f.cli("build", "sync", ...scope, "--keep-conflicts")).toMatchObject({
+      code: "BLOCKED",
+      message: "Base merge conflicted; the merge is kept for resolution",
+      data: {
+        beforeSha: before,
+        baseSha: base,
+        restored: false,
+        kept: true,
+        conflicts: ["src/main.txt"],
+      },
+    });
+    expect(f.git("rev-parse", "MERGE_HEAD")).toBe(base);
+    expect(f.git("rev-parse", "HEAD")).toBe(before);
+    expect(f.cli("build", "push", ...scope)).toMatchObject({
+      code: "DIRTY",
+    });
+    expect(f.cli("build", "sync", ...scope, "--continue")).toMatchObject({
+      code: "BLOCKED",
+      message: "Conflict markers remain in the conflicted paths",
+      data: { paths: ["src/main.txt"] },
+    });
+    await writeFile(
+      path.join(f.repo, "src/main.txt"),
+      "remaining lane implementation\nsibling implementation\n",
+    );
+    await writeFile(path.join(f.repo, "src/extra.txt"), "unrelated\n");
+    expect(f.cli("build", "sync", ...scope, "--continue")).toMatchObject({
+      code: "BLOCKED",
+      message: "Conflict resolution may change only the conflicted paths",
+      data: { untracked: ["src/extra.txt"], unstaged: [] },
+    });
+    f.git("add", "src/extra.txt");
+    expect(f.cli("build", "sync", ...scope, "--continue")).toMatchObject({
+      code: "BLOCKED",
+      message: "Conflict resolution may change only the conflicted paths",
+      data: { outside: ["src/extra.txt"], conflicts: ["src/main.txt"] },
+    });
+    f.git("rm", "--quiet", "--cached", "src/extra.txt");
+    await rm(path.join(f.repo, "src/extra.txt"));
+    const completed = f.cli("build", "sync", ...scope, "--continue");
+    expect(completed).toMatchObject({
+      ok: true,
+      message:
+        "Conflicted trusted-base merge completed; fresh verification evidence is required",
+      data: {
+        beforeSha: before,
+        policySha: base,
+        resolved: ["src/main.txt"],
+      },
+    });
+    const merged = String(completed.data.sha);
+    expect(f.git("rev-parse", "HEAD")).toBe(merged);
+    expect(f.git("rev-list", "--parents", "-n", "1", merged)).toBe(
+      `${merged} ${before} ${base}`,
+    );
+    expect(f.git("log", "-1", "--format=%ae %ce", merged)).toBe(
+      "12345+builder@users.noreply.github.com 12345+builder@users.noreply.github.com",
+    );
+    const message = f.git("log", "-1", "--format=%B", merged);
+    expect(message).toContain(
+      `Merge trusted base ${base}\n\nResolved conflicts:\n  src/main.txt\n\nAgent-pipeline-sync: `,
+    );
+    expect(f.git("status", "--porcelain")).toBe("");
+    expect(() =>
+      f.git("rev-parse", "--verify", "--quiet", "MERGE_HEAD"),
+    ).toThrow();
+    expect(f.cli("verify", "commands", ...scope)).toMatchObject({ ok: true });
+    expect(f.cli("build", "push", ...scope)).toMatchObject({ ok: true });
+  }, 90_000);
+
+  it("refuses to publish commits that the builder identity did not author and commit", async () => {
+    const f = await fixture();
+    const scope = ["--issue", "9", "--lane-nonce", nonce];
+    await writeFile(path.join(f.repo, "src/main.txt"), "operator edit\n");
+    f.git("commit", "--quiet", "-am", "Operator edit");
+    const foreign = f.git("rev-parse", "HEAD");
+    expect(f.cli("build", "push", ...scope)).toMatchObject({
+      code: "BLOCKED",
+      message:
+        "Branch contains commits not authored and committed by the builder identity",
+      data: {
+        commits: [
+          {
+            sha: foreign,
+            author: "builder@example.invalid",
+            committer: "builder@example.invalid",
+          },
+        ],
+      },
+    });
+    expect(
+      f.git("ls-remote", f.remote, "refs/heads/feature").split(/\s+/)[0] ?? "",
+    ).toBe("");
+  }, 30_000);
+
+  it("lets a human approver park an in-flight issue and return it to the agents", async () => {
+    const f = await fixture({}, undefined, false);
+    const state = JSON.parse(await readFile(f.statePath, "utf8")) as {
+      issues: Record<string, { labels: string[] }>;
+    };
+    state.issues["9"]!.labels = ["status:review"];
+    await f.update({ issues: state.issues, actor: "builder" });
+    expect(
+      f.cli("triage", "approve", "--issue", "9", "--state", "parked"),
+    ).toMatchObject({ code: "UNAUTHORIZED" });
+    await f.update({ actor: "human" });
+    expect(
+      f.cli("triage", "approve", "--issue", "9", "--state", "ready-for-agent"),
+    ).toMatchObject({
+      code: "BLOCKED",
+      message: "Lifecycle transition is not allowed: review -> ready-for-agent",
+    });
+    expect(
+      f.cli("triage", "approve", "--issue", "9", "--state", "parked"),
+    ).toMatchObject({ ok: true, data: { from: "review", to: "parked" } });
+    expect(
+      f.cli("triage", "approve", "--issue", "9", "--state", "ready-for-agent"),
+    ).toMatchObject({
+      ok: true,
+      data: {
+        from: "parked",
+        to: "ready-for-agent",
+        labels: ["status:ready-for-agent"],
+      },
+    });
+  }, 30_000);
 
   it("refuses dirty, unclaimed, default-branch and existing-operation synchronization without cleanup", async () => {
     const f = await fixture(

@@ -1852,7 +1852,7 @@ async function assertBuildReady(
   issueNumber: number,
   laneNonce: string,
   prNumber?: number,
-  mode: "clean" | "dirty" | "sync" | "resume" = "clean",
+  mode: "clean" | "dirty" | "sync" | "resume" | "merge" = "clean",
 ): Promise<{
   policy: TrustedPolicy;
   github: GitHubAdapter;
@@ -1929,6 +1929,7 @@ async function assertBuildReady(
   // of the local head; it means the base moved, not that Git is broken.
   if (
     mode !== "sync" &&
+    mode !== "merge" &&
     !(
       (await commandContext.git.hasCommit(policy.commitSha)) &&
       (await commandContext.git.isAncestor(policy.commitSha, sha))
@@ -2220,6 +2221,29 @@ async function commandBuildPush(
       ? undefined
       : integerOption(parsed, "pr"),
   );
+  const identity = await ready.github.currentActorIdentity();
+  if (identity.login !== ready.actor) {
+    throw new OutcomeError(
+      "UNAUTHORIZED",
+      "Push identity differs from the validated builder actor",
+    );
+  }
+  const foreign = await commandContext.git.commitsNotBy(
+    ready.policy.commitSha,
+    ready.sha,
+    `${identity.id}+${identity.login}@users.noreply.github.com`,
+  );
+  if (foreign.length > 0) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Branch contains commits not authored and committed by the builder identity",
+      {
+        commits: foreign,
+        remedy:
+          "The ship gate counts commit authors as contributors, and build push never rewrites history. Rebuild the change on a fresh lane branch",
+      },
+    );
+  }
   await commandContext.git.pushBranch(
     ready.github.repository,
     ready.branch,
@@ -2240,21 +2264,30 @@ async function commandBuildSync(
   commandContext: CommandContext,
   parsed: ParsedArguments,
 ): Promise<Outcome> {
-  rejectUnknownOptions(parsed, ["issue", "lane-nonce", "pr"]);
+  rejectUnknownOptions(parsed, [
+    "issue",
+    "lane-nonce",
+    "pr",
+    "keep-conflicts",
+    "continue",
+  ]);
   const issue = integerOption(parsed, "issue");
   const laneNonce = requiredOption(parsed, "lane-nonce");
   const pr =
     option(parsed, "pr") === undefined
       ? undefined
       : integerOption(parsed, "pr");
+  const keepConflicts = booleanOption(parsed, "keep-conflicts");
+  const resume = booleanOption(parsed, "continue");
   if (
     !Number.isSafeInteger(issue) ||
     (pr !== undefined && !Number.isSafeInteger(pr)) ||
-    !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(laneNonce)
+    !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(laneNonce) ||
+    (keepConflicts && resume)
   ) {
     throw new OutcomeError(
       "INVALID_INPUT",
-      "Base synchronization requires exact issue/PR numbers and a lane UUID",
+      "Base synchronization requires exact issue/PR numbers, a lane UUID and at most one of --keep-conflicts or --continue",
     );
   }
   const ready = await assertBuildReady(
@@ -2262,7 +2295,7 @@ async function commandBuildSync(
     issue,
     laneNonce,
     pr,
-    "sync",
+    resume ? "merge" : "sync",
   );
   if (
     path.resolve(commandContext.cwd) !==
@@ -2290,6 +2323,51 @@ async function commandBuildSync(
         "PR identity does not match the claimed issue branch",
       );
     }
+  }
+  if (resume) {
+    const identity = await ready.github.currentActorIdentity();
+    if (identity.login !== ready.actor) {
+      throw new OutcomeError(
+        "UNAUTHORIZED",
+        "Merge identity differs from the validated builder actor",
+      );
+    }
+    await assertPolicyCurrent(ready.github, ready.policy);
+    const completed = await commandContext.git.completeTrustedBaseMerge(
+      ready.policy.commitSha,
+      ready,
+      identity,
+    );
+    const observed = await assertBuildReady(
+      commandContext,
+      issue,
+      laneNonce,
+      pr,
+      "sync",
+    );
+    if (
+      observed.sha !== completed.sha ||
+      observed.branch !== ready.branch ||
+      observed.claim.tokenNonce !== ready.claim.tokenNonce ||
+      observed.policy.commitSha !== ready.policy.commitSha
+    ) {
+      throw new OutcomeError(
+        "STALE",
+        "Branch, claim or trusted base changed during conflict resolution; re-inspect before publication",
+      );
+    }
+    return success(
+      "Conflicted trusted-base merge completed; fresh verification evidence is required",
+      {
+        issue,
+        branch: ready.branch,
+        beforeSha: ready.sha,
+        sha: completed.sha,
+        resolved: completed.resolved,
+        policySha: ready.policy.commitSha,
+        configDigest: ready.policy.configDigest,
+      },
+    );
   }
   await commandContext.git.assertNoOperation();
   await commandContext.git.fetchCommit(
@@ -2338,6 +2416,7 @@ async function commandBuildSync(
         ready.policy.commitSha,
         ready,
         identity,
+        keepConflicts,
       );
   const observed = await assertBuildReady(
     commandContext,
@@ -4461,7 +4540,7 @@ export async function executeCommand(
       if (third !== undefined)
         throw new OutcomeError(
           "INVALID_INPUT",
-          "build sync accepts only --issue, --lane-nonce and optional --pr",
+          "build sync accepts only --issue, --lane-nonce, optional --pr and --keep-conflicts or --continue",
         );
       return await commandBuildSync(commandContext, parsed);
     }

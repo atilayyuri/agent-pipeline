@@ -24,7 +24,17 @@ export const triageApplyTargets = [
   "ready-for-human",
   "parked",
 ] as const;
-export const triageApproveSources = ["ready-for-human", "parked"] as const;
+export const triageApproveSources = [
+  "ready-for-human",
+  "parked",
+  "claimed",
+  "planned",
+  "building",
+  "review",
+  "repair",
+  "ci-healing",
+  "ready-to-ship",
+] as const;
 export const triageApproveTargets = ["ready-for-agent", "parked"] as const;
 
 const transitions: Readonly<Record<LifecycleState, readonly LifecycleState[]>> =

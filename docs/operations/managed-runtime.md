@@ -331,6 +331,32 @@ Recovery is explicit and refuses ambiguous or still-active ownership.
 Local metadata assists resumption but cannot prove a GitHub claim or authorize a merge.
 These commands do not implement scheduled cross-project notifications or durable announcement deduplication.
 
+### Base-merge conflicts
+
+`build sync --keep-conflicts` leaves a conflicting trusted-base merge in the worktree instead of rolling it back, and its `BLOCKED` outcome lists the conflicted paths.
+Resolve those paths in place; staging them is optional.
+Then run `build sync --continue` with the same `--issue`, `--lane-nonce`, and optional `--pr`.
+It refuses leftover conflict markers, untracked files, unstaged edits, and any change outside the paths that Git reports as conflicted when it recomputes the same merge.
+It commits the merge with the builder identity, so the ship gate does not count whoever resolved the conflict as a contributor.
+The merge commit message lists the resolved paths and keeps the sync marker, and the pull request diff shows the resolution to the independent reviewer.
+If the trusted base moved while the merge was kept, `--continue` reports `STALE`; run `git merge --abort` and synchronize again.
+Fresh verification evidence is required after the merge.
+
+`build push` refuses to publish a commit after the trusted base whose author or committer email is not the builder's GitHub noreply address.
+The ship gate removes commit authors from the eligible human approvers, and `build push` never rewrites history, so such a branch could not ship.
+
+### Recovering an unshippable pull request
+
+A human approver can park an in-flight issue with `triage approve --issue <n> --state parked`.
+This works from `claimed`, `planned`, `building`, `review`, `repair`, `ci-healing`, and `ready-to-ship`.
+The verb checks the `humanApprovers` list, and GitHub records the label change and the approver's login in the issue timeline.
+To rebuild such an issue on a fresh branch:
+
+1. Close the unshippable pull request, because the board links an issue to any open pull request that declares it closes the issue.
+2. Park the issue, then return it with `triage approve --issue <n> --state ready-for-agent`.
+3. Let the old lane claim expire or release it.
+4. Remove the old managed worktree with `git worktree remove`, and delete its record `.git/agent-pipeline/lanes/<n>.json`, so the next managed lane creates a new branch.
+
 ## Installing integrations
 
 Installation is opt-in:

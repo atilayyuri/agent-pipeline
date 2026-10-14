@@ -296,10 +296,31 @@ export class GitAdapter {
     }
   }
 
+  private async readOperationState(
+    directory: string,
+    name: string,
+  ): Promise<string | undefined> {
+    const file = path.join(directory, name);
+    try {
+      const info = await lstat(file);
+      if (!info.isFile() || info.isSymbolicLink()) {
+        throw new OutcomeError(
+          "BLOCKED",
+          "Merge ownership metadata is not a regular file",
+        );
+      }
+      return await readFile(file, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+  }
+
   async mergeTrustedBase(
     baseSha: string,
     expected: { sha: string; branch: string },
     actor: { login: string; id: number },
+    keepConflicts = false,
   ): Promise<{ sha: string; idempotent: boolean }> {
     await this.assertClean();
     await this.assertNoOperation();
@@ -392,25 +413,11 @@ export class GitAdapter {
     }
     if (failed) {
       let restored = false;
+      let kept = false;
       let conflicts: string[] = [];
       try {
-        const readState = async (name: string) => {
-          const file = path.join(directory, name);
-          try {
-            const info = await lstat(file);
-            if (!info.isFile() || info.isSymbolicLink()) {
-              throw new OutcomeError(
-                "BLOCKED",
-                "Merge ownership metadata is not a regular file",
-              );
-            }
-            return await readFile(file, "utf8");
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === "ENOENT")
-              return undefined;
-            throw error;
-          }
-        };
+        const readState = async (name: string) =>
+          await this.readOperationState(directory, name);
         const merge = await readState("MERGE_HEAD");
         if (
           (await this.headSha()) !== expected.sha ||
@@ -437,15 +444,34 @@ export class GitAdapter {
           )
             .split("\0")
             .filter(Boolean);
-          await this.execute(["merge", "--abort"]);
+          if (keepConflicts && conflicts.length > 0) kept = true;
+          else await this.execute(["merge", "--abort"]);
         }
-        await this.assertClean();
-        await this.assertNoOperation();
-        restored =
-          (await this.headSha()) === expected.sha &&
-          (await this.branch()) === expected.branch;
+        if (!kept) {
+          await this.assertClean();
+          await this.assertNoOperation();
+          restored =
+            (await this.headSha()) === expected.sha &&
+            (await this.branch()) === expected.branch;
+        }
       } catch {
         // Never reset history or remove files when exact cleanup cannot be proven.
+      }
+      if (kept) {
+        throw new OutcomeError(
+          "BLOCKED",
+          "Base merge conflicted; the merge is kept for resolution",
+          {
+            beforeSha: expected.sha,
+            baseSha,
+            branch: expected.branch,
+            restored: false,
+            kept: true,
+            conflicts,
+            remedy:
+              "Resolve the conflicted paths in place, then run `build sync --continue`; `git merge --abort` discards the attempt",
+          },
+        );
       }
       throw new OutcomeError(
         "BLOCKED",
@@ -458,6 +484,12 @@ export class GitAdapter {
           branch: expected.branch,
           restored,
           conflicts,
+          ...(restored && conflicts.length > 0
+            ? {
+                remedy:
+                  "Run `build sync --keep-conflicts` to resolve the conflict in place, then `build sync --continue`",
+              }
+            : {}),
         },
       );
     }
@@ -479,6 +511,275 @@ export class GitAdapter {
     await this.assertClean();
     await this.assertNoOperation();
     return { sha, idempotent: false };
+  }
+
+  async completeTrustedBaseMerge(
+    baseSha: string,
+    expected: { sha: string; branch: string },
+    actor: { login: string; id: number },
+  ): Promise<{ sha: string; resolved: string[] }> {
+    const directory = await this.execute(["rev-parse", "--absolute-git-dir"]);
+    const merge = await this.readOperationState(directory, "MERGE_HEAD");
+    if (merge === undefined) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "No kept trusted-base merge is in progress",
+      );
+    }
+    if (merge.trim() !== baseSha) {
+      throw new OutcomeError(
+        "STALE",
+        "The kept merge does not target the current trusted base",
+        {
+          mergeHead: merge.trim(),
+          baseSha,
+          remedy:
+            "Run `git merge --abort`, then `build sync --keep-conflicts` again",
+        },
+      );
+    }
+    const marker = new RegExp(
+      `^Merge trusted base ${baseSha}\n\n(Agent-pipeline-sync: [0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\n`,
+    ).exec((await this.readOperationState(directory, "MERGE_MSG")) ?? "")?.[1];
+    if (marker === undefined) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Refusing to complete a merge that build sync did not start",
+      );
+    }
+    for (const name of [
+      "MERGE_AUTOSTASH",
+      "CHERRY_PICK_HEAD",
+      "REVERT_HEAD",
+      "rebase-merge",
+      "rebase-apply",
+      "sequencer",
+      "BISECT_LOG",
+    ]) {
+      try {
+        await lstat(path.join(directory, name));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
+      }
+      throw new OutcomeError(
+        "BLOCKED",
+        "An existing Git operation requires operator resolution",
+        { operation: name },
+      );
+    }
+    if (
+      (await this.headSha()) !== expected.sha ||
+      (await this.branch()) !== expected.branch
+    ) {
+      throw new OutcomeError(
+        "MOVED",
+        "Owned branch changed while the merge was kept",
+      );
+    }
+    const root = await this.root();
+    const automatic = await this.runner.run({
+      command: "git",
+      args: [
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        "-z",
+        expected.sha,
+        baseSha,
+      ],
+      cwd: this.cwd,
+      inheritEnv: ["PATH", "HOME", "LANG", "LC_ALL", "GIT_CONFIG_GLOBAL"],
+      timeoutMs: 60_000,
+    });
+    if (
+      automatic.timedOut ||
+      (automatic.exitCode !== 0 && automatic.exitCode !== 1)
+    ) {
+      throw new OutcomeError(
+        "GIT_FAILURE",
+        "Git could not recompute the automatic merge",
+        { stderr: automatic.stderr.trim() },
+      );
+    }
+    const [automaticTree, ...conflicted] = automatic.stdout
+      .split("\0")
+      .filter(Boolean);
+    const resolved = [...new Set(conflicted)].sort();
+    const unmerged = (
+      await this.execute(["diff", "--name-only", "--diff-filter=U", "-z"])
+    )
+      .split("\0")
+      .filter(Boolean);
+    // Staging a resolved path removes it from the unmerged list, so the scan
+    // and the staging below cover every recomputed conflict. Only those paths
+    // are staged, so the scanned working-tree content is what gets committed.
+    const candidates = [...new Set([...resolved, ...unmerged])];
+    const markers: string[] = [];
+    const present: string[] = [];
+    for (const file of candidates) {
+      const full = path.join(root, file);
+      try {
+        const stats = await lstat(full);
+        present.push(file);
+        if (
+          stats.isFile() &&
+          /^(?:<{7}|>{7})(?: |$)/m.test(await readFile(full, "utf8"))
+        ) {
+          markers.push(file);
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+    if (markers.length > 0) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Conflict markers remain in the conflicted paths",
+        { paths: markers },
+      );
+    }
+    const indexed =
+      candidates.length === 0
+        ? []
+        : (
+            await this.execute([
+              "--literal-pathspecs",
+              "ls-files",
+              "--cached",
+              "-z",
+              "--",
+              ...candidates,
+            ])
+          )
+            .split("\0")
+            .filter(Boolean);
+    const staged = candidates.filter(
+      (file) => present.includes(file) || indexed.includes(file),
+    );
+    if (staged.length > 0) {
+      await this.execute([
+        "--literal-pathspecs",
+        "add",
+        "--all",
+        "--",
+        ...staged,
+      ]);
+    }
+    const untracked = await this.execute([
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+      "-z",
+    ]);
+    const unstaged = await this.execute(["diff", "--name-only", "-z"]);
+    if (untracked !== "" || unstaged !== "") {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Conflict resolution may change only the conflicted paths",
+        {
+          untracked: untracked.split("\0").filter(Boolean),
+          unstaged: unstaged.split("\0").filter(Boolean),
+        },
+      );
+    }
+    const tree = await this.execute(["write-tree"]);
+    const changed = (
+      await this.execute([
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        automaticTree!,
+        tree,
+      ])
+    )
+      .split("\0")
+      .filter(Boolean);
+    const outside = changed.filter((file) => !resolved.includes(file));
+    if (outside.length > 0) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Conflict resolution may change only the conflicted paths",
+        { outside, conflicts: resolved },
+      );
+    }
+    if (resolved.some((file) => /[\r\n]/.test(file))) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Conflicted paths cannot be recorded in a commit message",
+      );
+    }
+    const message = [
+      `Merge trusted base ${baseSha}`,
+      "",
+      "Resolved conflicts:",
+      ...resolved.map((file) => `  ${file}`),
+      "",
+      marker,
+      "",
+    ].join("\n");
+    await this.execute([
+      "-c",
+      `user.name=${actor.login}`,
+      "-c",
+      `user.email=${actor.id}+${actor.login}@users.noreply.github.com`,
+      "commit",
+      "--cleanup=verbatim",
+      "--message",
+      message,
+    ]);
+    const sha = await this.headSha();
+    const parents = (
+      await this.execute(["rev-list", "--parents", "-n", "1", sha])
+    ).split(/\s+/);
+    if (
+      (await this.branch()) !== expected.branch ||
+      parents.length !== 3 ||
+      parents[1] !== expected.sha ||
+      parents[2] !== baseSha ||
+      (await this.execute(["rev-parse", `${sha}^{tree}`])) !== tree
+    ) {
+      throw new OutcomeError(
+        "UNKNOWN",
+        "Merge history differs from the owned branch, exact trusted base and resolved tree; publication is not authorized",
+      );
+    }
+    await this.assertClean();
+    await this.assertNoOperation();
+    return { sha, resolved };
+  }
+
+  async commitsNotBy(
+    base: string,
+    head: string,
+    email: string,
+  ): Promise<Array<{ sha: string; author: string; committer: string }>> {
+    const output = await this.execute([
+      "log",
+      "-z",
+      "--no-show-signature",
+      "--format=%H%x1f%ae%x1f%ce",
+      head,
+      "--not",
+      base,
+      "--",
+    ]);
+    return output
+      .split("\0")
+      .filter(Boolean)
+      .map((entry) => {
+        const [sha = "", author = "", committer = ""] = entry
+          .trim()
+          .split("\x1f");
+        return { sha, author, committer };
+      })
+      .filter(
+        (commit) =>
+          commit.author.toLowerCase() !== email.toLowerCase() ||
+          commit.committer.toLowerCase() !== email.toLowerCase(),
+      );
   }
 
   async pushBranch(

@@ -74,7 +74,7 @@ describe("built CLI informational flags", () => {
       "triage apply --issue NUMBER --state ready-for-agent|ready-for-human|parked [--dry-run] (from needs-triage)",
     );
     expect(result.stdout).toContain(
-      "triage approve --issue NUMBER --state ready-for-agent|parked [--dry-run] (from ready-for-human|parked; human-only)",
+      "triage approve --issue NUMBER --state ready-for-agent|parked [--dry-run] (from ready-for-human|parked|claimed|planned|building|review|repair|ci-healing|ready-to-ship; human-only)",
     );
   });
 

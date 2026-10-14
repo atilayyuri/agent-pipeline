@@ -1436,10 +1436,11 @@ process.stdout.write('{"result":"published"}\\n');
       expiresAt: new Date(Date.parse(createdAt) + 15 * 60_000).toISOString(),
     });
     await f.update({ comments: state.comments });
-    expect(f.cli("claim", "status", "--issue", "9")).toMatchObject({
+    const abandoned = f.cli("claim", "status", "--issue", "9");
+    expect(typeof abandoned.data.now).toBe("string");
+    expect(abandoned).toMatchObject({
       ok: true,
       data: {
-        now: expect.any(String),
         abandoned: true,
         lapsed: [{ live: false, remainingSeconds: 0 }],
       },
@@ -1456,10 +1457,10 @@ process.stdout.write('{"result":"published"}\\n');
   it("reports claim liveness from the CLI clock for live and released claims", async () => {
     const f = await fixture();
     const live = f.cli("claim", "status", "--issue", "9");
+    expect(typeof live.data.now).toBe("string");
     expect(live).toMatchObject({
       ok: true,
       data: {
-        now: expect.any(String),
         winner: { laneNonce: nonce, live: true },
         contenders: [],
         lapsed: [],
@@ -1481,10 +1482,10 @@ process.stdout.write('{"result":"published"}\\n');
       f.cli("claim", "release", "--issue", "9", "--lane-nonce", nonce),
     ).toMatchObject({ ok: true });
     const released = f.cli("claim", "status", "--issue", "9");
+    expect(typeof released.data.now).toBe("string");
     expect(released).toMatchObject({
       ok: true,
       data: {
-        now: expect.any(String),
         contenders: [],
         lapsed: [],
         abandoned: false,

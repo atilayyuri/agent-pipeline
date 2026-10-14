@@ -76,6 +76,12 @@ export const UserConfigSchema = z
     projects: z.array(projectSchema).default([]),
     credentials: credentialsSchema.optional(),
     runtimePolicy: RuntimePolicySchema.optional(),
+    sweep: z
+      .object({
+        parkedAfterDays: z.number().int().min(1).max(365).optional(),
+      })
+      .strict()
+      .optional(),
     authProfiles: z
       .record(
         z.string().min(1),

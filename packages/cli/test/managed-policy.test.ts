@@ -8,6 +8,10 @@ describe("managed-role CLI policy", () => {
     ["planner", ["plan-epic", "approve", "--issue", "1"]],
     ["orchestrator", ["ship", "enqueue", "--pr", "1"]],
     ["builder", ["decide", "record"]],
+    // A worker that swept would mark strandings announced before the
+    // operator's scheduled sweep could report them.
+    ["builder", ["sweep"]],
+    ["reviewer", ["sweep", "--dry-run"]],
     ["reviewer", ["integration", "install"]],
     ["builder", ["agent", "run", "--role", "reviewer"]],
     ["unknown-role", ["board"]],

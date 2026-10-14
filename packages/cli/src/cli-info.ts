@@ -14,6 +14,8 @@ const commandHelp: Readonly<Record<string, string>> = {
   docs: "docs agents|operator|roadmap|readme",
   config: "config validate [--config PATH] [--schema] | config user [--schema]",
   board: "board [--project OWNER/NAME] [--phase PHASE] [--claims]",
+  sweep:
+    "sweep [--project OWNER/NAME] [--parked-days 1..365] [--dry-run]\nReports lanes with a lapsed claim or parked longer than the threshold (default 7 days), announcing each stranding once. Never merges, reruns, or dispatches.",
   decide:
     "decide next|list|show|record [--tier global|project] [options] | decide scope --portable true|false",
   handoff:

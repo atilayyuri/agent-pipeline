@@ -83,6 +83,14 @@ const commentSchema = z
   })
   .passthrough();
 
+const issueEventSchema = z
+  .object({
+    event: z.string(),
+    created_at: z.string(),
+    label: z.object({ name: z.string() }).passthrough().nullish(),
+  })
+  .passthrough();
+
 const checkRunSchema = z
   .object({
     id: z.number().int().positive(),
@@ -130,6 +138,12 @@ export interface GitHubComment {
   createdAt: string;
   updatedAt?: string;
   author: string;
+}
+
+export interface GitHubLabelEvent {
+  action: "labeled" | "unlabeled";
+  label: string;
+  createdAt: string;
 }
 
 export interface GitHubCheck {
@@ -728,6 +742,33 @@ export class GitHubAdapter {
         : { updatedAt: comment.updated_at }),
       author: comment.user.login,
     }));
+  }
+
+  /** Label additions and removals on an issue, oldest first. */
+  async listIssueLabelEvents(number: number): Promise<GitHubLabelEvent[]> {
+    const text = await this.gh([
+      "api",
+      "--paginate",
+      "--slurp",
+      `repos/${this.repository}/issues/${number}/events?per_page=100`,
+    ]);
+    const pages = this.parse(
+      z.array(z.array(issueEventSchema)),
+      text,
+      "issue events",
+    );
+    return pages.flat().flatMap((event) =>
+      (event.event === "labeled" || event.event === "unlabeled") &&
+      event.label != null
+        ? [
+            {
+              action: event.event,
+              label: event.label.name,
+              createdAt: event.created_at,
+            },
+          ]
+        : [],
+    );
   }
 
   async listChecks(sha: string): Promise<GitHubCheck[]> {

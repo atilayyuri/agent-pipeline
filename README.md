@@ -528,6 +528,17 @@ agent-pipeline board --phase needs-operator
 agent-pipeline board --project owner/alpha --claims
 ```
 
+Report stranded lanes for a scheduled run, announcing each stranding once:
+
+```bash
+agent-pipeline sweep
+agent-pipeline sweep --project owner/alpha --parked-days 14 --dry-run
+```
+
+The sweep reports lanes whose claim lapsed and lanes parked longer than the threshold.
+It never merges, reruns, or dispatches.
+See [sweeping for stranded lanes](docs/operations/managed-runtime.md#sweeping-for-stranded-lanes) for scheduling.
+
 Read and write the decision corpus:
 
 ```bash
@@ -552,7 +563,7 @@ Managed workers require explicit repository authentication configuration.
 An existing expected GitHub CLI login can serve a shared-login profile only when trusted repository policy explicitly permits it.
 Strict role profiles remain the safe default.
 See [repository-bound profiles](docs/operations/managed-runtime.md#repository-bound-profiles) for setup and security limitations.
-The project registry supplies the cross-project board.
+The project registry supplies the cross-project board and the stranded-lane sweep.
 
 `~/.config/agent-pipeline/config.yml` (override the directory with `AGENT_PIPELINE_CONFIG_HOME`, or use `XDG_CONFIG_HOME`):
 
@@ -563,6 +574,8 @@ projects:
   - repository: owner/alpha
     initiative: Alpha
   - repository: owner/beta
+sweep:
+  parkedAfterDays: 7
 ```
 
 An absent file is reported as absent rather than as a failure. A file that exists and does not parse is a failure, because a misconfigured orchestrator identity must never read as none.

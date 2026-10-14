@@ -25,6 +25,7 @@ import {
   configToYaml,
   type PipelineConfig,
 } from "../src/config.js";
+import { resolveClaimState } from "../src/claims.js";
 import { NodeProcessRunner, type ProcessRequest } from "../src/process.js";
 import { reviewRubric } from "../src/review-rubric.js";
 import {
@@ -1281,6 +1282,610 @@ describe("managed dirty builder continuation", () => {
       ).resolves.toMatchObject({ data: { setup: { state: "completed" } } });
     },
   );
+});
+
+describe("compact claim lifecycle commands", () => {
+  const lane = "11111111-1111-4111-8111-111111111111";
+  const otherLane = "22222222-2222-4222-8222-222222222222";
+  const commentListRequest =
+    "api --paginate --slurp repos/owner/repo/issues/9/comments?per_page=100";
+
+  async function fixture() {
+    const root = await workspace("compact-claims");
+    directories.push(root);
+    const config = policyConfig();
+    let time = Date.parse("2026-08-19T10:00:00.000Z");
+    let labels = ["status:ready-for-agent"];
+    const comments: Array<{
+      id: number;
+      body: string;
+      created_at: string;
+      updated_at: string;
+      user: { login: string };
+    }> = [];
+    const hooks: {
+      beforeList?: () => void;
+      beforePatch?: () => void;
+      beforeRead?: () => void;
+    } = {};
+    const runner = new RoutingRunner((request) => {
+      const policy = policyRoute(request, config);
+      if (policy !== undefined) return policy;
+      const args = request.args ?? [];
+      const joined = args.join(" ");
+      if (joined === "api user") return result('{"login":"builder"}');
+      if (joined === "api repos/owner/repo/issues/9") {
+        return result(
+          JSON.stringify({
+            number: 9,
+            title: "Issue",
+            body: "",
+            state: "open",
+            user: { login: "reporter" },
+            labels,
+          }),
+        );
+      }
+      if (args.includes("PUT") && joined.includes("/issues/9/labels")) {
+        labels = (JSON.parse(request.input ?? "{}") as { labels: string[] })
+          .labels;
+        return result(JSON.stringify(labels));
+      }
+      if (joined === commentListRequest) {
+        hooks.beforeList?.();
+        return result(JSON.stringify([comments]));
+      }
+      if (args.includes("POST") && joined.includes("/issues/9/comments")) {
+        const body = (JSON.parse(request.input ?? "{}") as { body: string })
+          .body;
+        const comment = {
+          id: comments.length + 1,
+          body,
+          created_at: new Date(time).toISOString(),
+          updated_at: new Date(time).toISOString(),
+          user: { login: "builder" },
+        };
+        comments.push(comment);
+        return result(JSON.stringify(comment));
+      }
+      const match = /issues\/comments\/(\d+)/.exec(joined);
+      if (match !== null) {
+        const comment = comments.find((entry) => entry.id === Number(match[1]));
+        if (comment === undefined) throw new Error("Missing fixture comment");
+        if (args.includes("PATCH")) {
+          hooks.beforePatch?.();
+          comment.body = (
+            JSON.parse(request.input ?? "{}") as { body: string }
+          ).body;
+          comment.updated_at = new Date(time).toISOString();
+        } else {
+          hooks.beforeRead?.();
+        }
+        return result(JSON.stringify(comment));
+      }
+      throw new Error(`Unexpected request: ${request.command} ${joined}`);
+    });
+    const state = () =>
+      resolveClaimState(
+        comments.map((comment) => ({
+          id: comment.id,
+          body: comment.body,
+          author: comment.user.login,
+          createdAt: comment.created_at,
+          updatedAt: comment.updated_at,
+        })),
+        9,
+        config,
+        baseSha,
+        configDigest(config),
+        new Date(time),
+      );
+    const addRelease = () => {
+      const acquire = decodeArtifact(comments[0]!.body, "claim");
+      if (acquire?.action !== "acquire")
+        throw new Error("Missing fixture acquisition");
+      const createdAt = new Date(time).toISOString();
+      comments.push({
+        id: comments.length + 1,
+        body: encodeArtifact("claim", {
+          ...acquire,
+          action: "release",
+          createdAt,
+        }),
+        created_at: createdAt,
+        updated_at: createdAt,
+        user: { login: "builder" },
+      });
+    };
+    const run = (
+      action: string,
+      laneNonce = lane,
+      extra: string[] = [],
+      overrideRunner = runner,
+      clockOffsetMs = 0,
+    ) =>
+      executeCommand(
+        ["claim", action, "--issue", "9", "--lane-nonce", laneNonce, ...extra],
+        {
+          cwd: root,
+          runner: overrideRunner,
+          clock: { now: () => new Date(time + clockOffsetMs) },
+        },
+      );
+    return {
+      runner,
+      comments,
+      hooks,
+      state,
+      addRelease,
+      run,
+      advance: (seconds: number) => {
+        time += seconds * 1_000;
+      },
+    };
+  }
+
+  it("bounds repeated runs to three readable comments per run, independent of heartbeat count", async () => {
+    const f = await fixture();
+    for (let run = 0; run < 4; run += 1) {
+      await expect(f.run("acquire")).resolves.toMatchObject({ ok: true });
+      const acquisition = f.comments.at(-1)!;
+      const originalBody = acquisition.body;
+      await expect(f.run("acquire")).resolves.toMatchObject({
+        data: { idempotent: true },
+      });
+      for (let heartbeat = 1; heartbeat <= 40; heartbeat += 1) {
+        f.advance(60);
+        await expect(f.run("renew")).resolves.toMatchObject({
+          ok: true,
+          data: {
+            claim: {
+              commentId: acquisition.id,
+              renewalCount: heartbeat,
+            },
+          },
+        });
+      }
+      expect(acquisition.body).toBe(originalBody);
+      f.advance(1);
+      await expect(f.run("release")).resolves.toMatchObject({ ok: true });
+      await expect(f.run("release")).resolves.toMatchObject({
+        data: { idempotent: true },
+      });
+      expect(f.comments).toHaveLength((run + 1) * 3);
+      f.advance(1);
+    }
+    expect(
+      f.comments.every((comment) => comment.body.startsWith("Claim ")),
+    ).toBe(true);
+    expect(
+      f.runner.requests.filter(
+        (request) =>
+          request.args?.includes("POST") &&
+          request.args.some((arg) => arg.endsWith("/comments")),
+      ),
+    ).toHaveLength(12);
+    expect(
+      f.runner.requests.filter((request) => request.args?.includes("PATCH")),
+    ).toHaveLength(156);
+    await expect(f.run("status")).resolves.toMatchObject({
+      data: {
+        winner: undefined,
+        lapsed: [],
+        abandoned: false,
+        released: f.state().released,
+      },
+    });
+    expect(f.state().released).toHaveLength(4);
+  });
+
+  it("refuses lapsed renewal and preserves abandonment until a fresh acquisition", async () => {
+    const f = await fixture();
+    await f.run("acquire");
+    f.advance(60);
+    await f.run("renew");
+    f.advance(900);
+    await expect(f.run("renew")).rejects.toMatchObject({
+      outcome: { code: "UNAUTHORIZED" },
+    });
+    await expect(f.run("status")).resolves.toMatchObject({
+      data: { abandoned: true, lapsed: [{ laneNonce: lane }] },
+    });
+    expect(f.comments).toHaveLength(2);
+    await expect(f.run("acquire", otherLane)).resolves.toMatchObject({
+      ok: true,
+    });
+    expect(f.state().live).toMatchObject([{ laneNonce: otherLane }]);
+    expect(f.state().lapsed).toMatchObject([{ laneNonce: lane }]);
+  });
+
+  it("migrates append-only renewals lazily without editing or deleting legacy history", async () => {
+    const f = await fixture();
+    await f.run("acquire");
+    const acquisition = decodeArtifact(f.comments[0]!.body, "claim");
+    if (acquisition?.action !== "acquire")
+      throw new Error("Missing fixture acquisition");
+    f.advance(840);
+    const legacy = {
+      ...acquisition,
+      createdAt: "2026-08-19T10:14:00.000Z",
+      expiresAt: "2026-08-19T10:29:00.000Z",
+    };
+    f.comments.push({
+      id: 2,
+      body: encodeArtifact("claim", legacy),
+      created_at: legacy.createdAt,
+      updated_at: legacy.createdAt,
+      user: { login: "builder" },
+    });
+    const originalBodies = f.comments.map((comment) => comment.body);
+    f.advance(840);
+    await expect(f.run("renew")).resolves.toMatchObject({
+      data: {
+        claim: { commentId: 1, renewalCommentId: 3, renewalCount: 1 },
+      },
+    });
+    f.advance(840);
+    await f.run("renew");
+    expect(f.comments).toHaveLength(3);
+    expect(f.comments.slice(0, 2).map((comment) => comment.body)).toEqual(
+      originalBodies,
+    );
+    expect(f.state().live[0]?.expiresAt).toBe("2026-08-19T10:57:00.000Z");
+  });
+
+  it("does not write on dry-run, a non-advancing clock, or a competing lane", async () => {
+    const f = await fixture();
+    await f.run("acquire");
+    const before = f.comments.map((comment) => comment.body);
+    await expect(f.run("renew")).rejects.toMatchObject({
+      outcome: { code: "STALE" },
+    });
+    await expect(f.run("acquire", otherLane)).rejects.toMatchObject({
+      outcome: { code: "CONFLICT" },
+    });
+    f.advance(60);
+    const dryRun = await f.run("renew", lane, ["--dry-run"]);
+    expect(dryRun).toMatchObject({ data: { planned: true } });
+    expect(f.comments.map((comment) => comment.body)).toEqual(before);
+  });
+
+  it("fails closed if the claim lapses during renewal preparation", async () => {
+    const f = await fixture();
+    await f.run("acquire");
+    let lists = 0;
+    f.hooks.beforeList = () => {
+      lists += 1;
+      if (lists === 2) f.advance(900);
+    };
+    await expect(f.run("renew")).rejects.toMatchObject({
+      outcome: { code: "STALE" },
+    });
+    expect(f.comments).toHaveLength(1);
+  });
+
+  it("does not resurrect a release that races an in-flight heartbeat replacement", async () => {
+    const f = await fixture();
+    await f.run("acquire");
+    f.advance(60);
+    await f.run("renew");
+    f.advance(60);
+    f.hooks.beforePatch = f.addRelease;
+    await expect(f.run("renew")).rejects.toMatchObject({
+      outcome: { code: "UNKNOWN" },
+    });
+    expect(f.state().live).toEqual([]);
+    expect(f.state().lapsed).toEqual([]);
+    expect(f.state().released).toHaveLength(1);
+  });
+
+  it("refuses an overwritten heartbeat before PATCH", async () => {
+    const f = await fixture();
+    await f.run("acquire");
+    f.advance(60);
+    await f.run("renew");
+    f.advance(60);
+    f.hooks.beforeRead = () => {
+      f.comments[1]!.body = `Concurrent edit\n${f.comments[1]!.body}`;
+      delete f.hooks.beforeRead;
+    };
+    await expect(f.run("renew")).rejects.toMatchObject({
+      outcome: { code: "STALE" },
+    });
+    expect(
+      f.runner.requests.some((request) => request.args?.includes("PATCH")),
+    ).toBe(false);
+  });
+
+  it("verifies the complete heartbeat snapshot after replacement", async () => {
+    const f = await fixture();
+    await f.run("acquire");
+    f.advance(60);
+    await f.run("renew");
+    f.advance(60);
+    let lists = 0;
+    f.hooks.beforeList = () => {
+      lists += 1;
+      if (lists === 3) {
+        f.comments[1]!.body = `Concurrent edit\n${f.comments[1]!.body}`;
+      }
+    };
+    await expect(f.run("renew")).rejects.toMatchObject({
+      outcome: { code: "UNKNOWN" },
+    });
+    expect(f.comments).toHaveLength(2);
+  });
+
+  async function expectTakeoverAfterLapse(
+    f: Awaited<ReturnType<typeof fixture>>,
+  ) {
+    await expect(f.run("status")).resolves.toMatchObject({
+      data: { abandoned: true, lapsed: [{ laneNonce: lane }] },
+    });
+    await expect(f.run("renew")).rejects.toMatchObject({
+      outcome: { code: "UNAUTHORIZED" },
+    });
+    await expect(f.run("release")).rejects.toMatchObject({
+      outcome: { code: "UNAUTHORIZED" },
+    });
+    await expect(f.run("acquire", otherLane)).resolves.toMatchObject({
+      ok: true,
+    });
+    expect(f.state().live).toMatchObject([{ laneNonce: otherLane }]);
+    f.advance(60);
+    await expect(f.run("renew", otherLane)).resolves.toMatchObject({
+      ok: true,
+      data: { claim: { laneNonce: otherLane, renewalCount: 1 } },
+    });
+    await expect(f.run("release", otherLane)).resolves.toMatchObject({
+      ok: true,
+    });
+    expect(f.state()).toMatchObject({
+      live: [],
+      lapsed: [{ laneNonce: lane, heartbeatOutsideWindow: true }],
+      released: [{ laneNonce: otherLane }],
+    });
+  }
+
+  it("lets a heartbeat write that arrives after the prior expiry lapse without breaking the issue", async () => {
+    const f = await fixture();
+    await f.run("acquire");
+    f.advance(60);
+    await f.run("renew");
+    f.advance(60);
+    f.hooks.beforePatch = () => f.advance(900);
+    await expect(f.run("renew")).rejects.toMatchObject({
+      outcome: { code: "STALE" },
+    });
+    delete f.hooks.beforePatch;
+    expect(f.comments).toHaveLength(2);
+    expect(f.state().lapsed).toMatchObject([
+      {
+        laneNonce: lane,
+        renewalCommentId: 2,
+        expiresAt: "2026-08-19T10:15:00.000Z",
+        heartbeatOutsideWindow: true,
+      },
+    ]);
+    await expectTakeoverAfterLapse(f);
+  });
+
+  it("lets a first heartbeat posted beyond clock skew lapse without breaking the issue", async () => {
+    const f = await fixture();
+    await f.run("acquire");
+    f.advance(60);
+    let delayed = false;
+    const slowPost = new RoutingRunner((request) => {
+      if (!delayed && request.args?.includes("POST")) {
+        delayed = true;
+        f.advance(60);
+      }
+      return f.runner.run(request);
+    });
+    await expect(f.run("renew", lane, [], slowPost)).rejects.toMatchObject({
+      outcome: { code: "STALE" },
+    });
+    expect(f.state().live).toMatchObject([
+      {
+        laneNonce: lane,
+        expiresAt: "2026-08-19T10:15:00.000Z",
+        heartbeatOutsideWindow: true,
+      },
+    ]);
+    f.advance(900);
+    await expectTakeoverAfterLapse(f);
+  });
+
+  it("recovers the claim window when a later renewal lands in time", async () => {
+    const f = await fixture();
+    await f.run("acquire");
+    f.advance(60);
+    await f.run("renew");
+    f.advance(60);
+    f.hooks.beforePatch = () => f.advance(60);
+    await expect(f.run("renew")).rejects.toMatchObject({
+      outcome: { code: "STALE" },
+    });
+    delete f.hooks.beforePatch;
+    expect(f.state().live).toMatchObject([
+      { expiresAt: "2026-08-19T10:15:00.000Z", heartbeatOutsideWindow: true },
+    ]);
+    f.advance(60);
+    await expect(f.run("renew")).resolves.toMatchObject({
+      data: {
+        claim: { renewalCommentId: 2, expiresAt: "2026-08-19T10:19:00.000Z" },
+      },
+    });
+    expect(f.state().live[0]).not.toHaveProperty("heartbeatOutsideWindow");
+    expect(f.comments).toHaveLength(2);
+  });
+
+  async function concurrent(
+    f: Awaited<ReturnType<typeof fixture>>,
+    action: string,
+    lanes: string[],
+    barrierRequest = commentListRequest,
+    clockOffsetsMs: number[] = [],
+  ) {
+    let reads = 0;
+    let unblock: (() => void) | undefined;
+    const barrier = new Promise<void>((resolve) => {
+      unblock = resolve;
+    });
+    const runner = new RoutingRunner(async (request) => {
+      if (request.args?.join(" ") === barrierRequest && reads < 2) {
+        reads += 1;
+        const snapshot = await f.runner.run(request);
+        if (reads === 2) unblock!();
+        await barrier;
+        return snapshot;
+      }
+      return f.runner.run(request);
+    });
+    return Promise.allSettled(
+      lanes.map((nonce, index) =>
+        f.run(action, nonce, [], runner, clockOffsetsMs[index]),
+      ),
+    );
+  }
+
+  it("deterministically resolves simultaneous acquisitions and durably releases the loser", async () => {
+    const f = await fixture();
+    const outcomes = await concurrent(f, "acquire", [lane, otherLane]);
+    expect(
+      outcomes.filter((outcome) => outcome.status === "fulfilled"),
+    ).toHaveLength(1);
+    expect(
+      outcomes.find((outcome) => outcome.status === "rejected"),
+    ).toMatchObject({
+      reason: { outcome: { code: "CONFLICT" } },
+    });
+    expect(f.comments).toHaveLength(3);
+    expect(f.state().live).toHaveLength(1);
+    expect(f.state().released).toHaveLength(1);
+  });
+
+  it("coalesces identical simultaneous replacements without extra comments", async () => {
+    const f = await fixture();
+    await f.run("acquire");
+    f.advance(60);
+    await f.run("renew");
+    f.advance(60);
+    const outcomes = await concurrent(
+      f,
+      "renew",
+      [lane, lane],
+      "api repos/owner/repo/issues/comments/2",
+    );
+    expect(outcomes).toMatchObject([
+      { status: "fulfilled", value: { ok: true } },
+      { status: "fulfilled", value: { ok: true } },
+    ]);
+    expect(f.comments).toHaveLength(2);
+    expect(f.state().live).toMatchObject([{ renewalCount: 2 }]);
+  });
+
+  it("fails closed on conflicting simultaneous heartbeat replacements", async () => {
+    const f = await fixture();
+    await f.run("acquire");
+    f.advance(60);
+    await f.run("renew");
+    f.advance(60);
+    const outcomes = await concurrent(
+      f,
+      "renew",
+      [lane, lane],
+      "api repos/owner/repo/issues/comments/2",
+      [0, 500],
+    );
+    expect(
+      outcomes.filter((outcome) => outcome.status === "fulfilled"),
+    ).toHaveLength(1);
+    expect(
+      outcomes.find((outcome) => outcome.status === "rejected"),
+    ).toMatchObject({
+      reason: { outcome: { code: "UNKNOWN" } },
+    });
+    expect(f.comments).toHaveLength(2);
+    expect(f.state().live).toMatchObject([
+      { renewalCount: 2, expiresAt: "2026-08-19T10:17:00.500Z" },
+    ]);
+  });
+
+  it("keeps simultaneous releases terminal and subsequent release idempotent", async () => {
+    const f = await fixture();
+    await f.run("acquire");
+    f.advance(60);
+    const outcomes = await concurrent(f, "release", [lane, lane]);
+    expect(outcomes).toMatchObject([
+      { status: "fulfilled", value: { ok: true } },
+      { status: "fulfilled", value: { ok: true } },
+    ]);
+    expect(f.state().live).toEqual([]);
+    expect(f.state().lapsed).toEqual([]);
+    expect(f.state().released).toHaveLength(1);
+    const count = f.comments.length;
+    await expect(f.run("release")).resolves.toMatchObject({
+      data: { idempotent: true },
+    });
+    expect(f.comments).toHaveLength(count);
+  });
+
+  it("resolves identical simultaneous first renewals to the lowest heartbeat comment", async () => {
+    const f = await fixture();
+    await f.run("acquire");
+    f.advance(60);
+    const outcomes = await concurrent(f, "renew", [lane, lane]);
+    expect(outcomes).toMatchObject([
+      { status: "fulfilled", value: { ok: true } },
+      { status: "fulfilled", value: { ok: true } },
+    ]);
+    expect(f.comments).toHaveLength(3);
+    expect(f.state().live).toMatchObject([
+      { laneNonce: lane, renewalCommentId: 2, renewalCount: 1 },
+    ]);
+    f.advance(60);
+    await expect(f.run("renew")).resolves.toMatchObject({
+      data: { claim: { renewalCommentId: 2, renewalCount: 2 } },
+    });
+    expect(f.comments).toHaveLength(3);
+    await expect(f.run("status")).resolves.toMatchObject({
+      data: { winner: { laneNonce: lane }, abandoned: false },
+    });
+    await expect(f.run("release")).resolves.toMatchObject({ ok: true });
+    await expect(f.run("acquire", otherLane)).resolves.toMatchObject({
+      ok: true,
+    });
+    expect(f.state().live).toMatchObject([{ laneNonce: otherLane }]);
+  });
+
+  it("reports the losing duplicate first renewal as unknown and keeps the issue usable", async () => {
+    const f = await fixture();
+    await f.run("acquire");
+    f.advance(60);
+    const outcomes = await concurrent(
+      f,
+      "renew",
+      [lane, lane],
+      commentListRequest,
+      [0, 500],
+    );
+    expect(
+      outcomes.filter((outcome) => outcome.status === "fulfilled"),
+    ).toHaveLength(1);
+    expect(
+      outcomes.find((outcome) => outcome.status === "rejected"),
+    ).toMatchObject({ reason: { outcome: { code: "UNKNOWN" } } });
+    expect(f.comments).toHaveLength(3);
+    expect(f.state().live).toMatchObject([
+      { laneNonce: lane, renewalCommentId: 2, renewalCount: 1 },
+    ]);
+    await expect(f.run("release")).resolves.toMatchObject({ ok: true });
+    await expect(f.run("acquire", otherLane)).resolves.toMatchObject({
+      ok: true,
+    });
+    expect(f.state().live).toMatchObject([{ laneNonce: otherLane }]);
+  });
 });
 
 describe("trusted evidence policy", () => {

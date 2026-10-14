@@ -593,6 +593,12 @@ Machine artifact markers are stripped from `data.untrusted.body`, while narrativ
 and disclosed deviations are preserved. Reviewers must use the CLI's verification
 result, not re-judge evidence freshness from PR text.
 
+Scope reports `data.authenticationMode` and `data.actorIndependenceEnforced`.
+In strict mode (the default), `data.disallowedReviewers` lists actors that cannot post a verdict.
+In shared-login mode, actor independence is not enforced and that list is empty; role authorization and a fresh managed reviewer run distinct from the builder's run are still required.
+Use `review post --dry-run` as the authoritative eligibility check; the checked actor is `data.verdict.actor`.
+Shared-login does not waive independent human approval for control-plane or high-risk changes.
+
 Inspect CI healing eligibility:
 
 ```bash

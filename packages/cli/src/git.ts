@@ -1,7 +1,7 @@
 import { OutcomeError } from "./outcome.js";
 import type { ProcessRunner } from "./process.js";
 import { lstat, mkdir, readFile, writeFile } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 
 export class GitAdapter {
@@ -144,6 +144,37 @@ export class GitAdapter {
     return [
       ...new Set(`${tracked}\0${untracked}`.split("\0").filter(Boolean)),
     ].sort();
+  }
+
+  async worktreeFingerprint(): Promise<string> {
+    const root = await this.root();
+    const status = await this.execute([
+      "status",
+      "--porcelain=v1",
+      "-z",
+      "--untracked-files=all",
+    ]);
+    const present: string[] = [];
+    for (const file of await this.dirtyPaths()) {
+      try {
+        await lstat(path.join(root, file));
+        present.push(file);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+    const blobs =
+      present.length === 0
+        ? ""
+        : await this.execute([
+            "hash-object",
+            "--no-filters",
+            "--",
+            ...present.map((file) => path.join(root, file)),
+          ]);
+    return createHash("sha256")
+      .update(JSON.stringify([status, present, blobs]))
+      .digest("hex");
   }
 
   async statePath(...segments: string[]): Promise<string> {

@@ -68,6 +68,10 @@ import {
 import {
   allowedTransitions,
   lifecycleStates,
+  triageApplySources,
+  triageApplyTargets,
+  triageApproveSources,
+  triageApproveTargets,
   routeState,
   stateFromLabels,
   type LifecycleState,
@@ -184,6 +188,22 @@ function independentWorker(
     left.worker.runId !== right.worker.runId
   );
 }
+
+function reviewParticipantActors(
+  scope: ReviewScope,
+  verified: VerifiedBuild,
+  pushers: readonly string[],
+): Set<string> {
+  return new Set([
+    scope.pr.author,
+    verified.build.claimant,
+    verified.build.builder,
+    verified.evidence.actor,
+    verified.evidenceComment.author,
+    ...pushers,
+  ]);
+}
+
 function requireRole(
   actor: string,
   actors: readonly string[],
@@ -962,8 +982,18 @@ async function commandTriageApply(
   rejectUnknownOptions(parsed, ["issue", "state", "dry-run"]);
   const issueNumber = integerOption(parsed, "issue");
   const next = requiredOption(parsed, "state") as LifecycleState;
+  const sources: readonly string[] = humanApproval
+    ? triageApproveSources
+    : triageApplySources;
+  const targets: readonly string[] = humanApproval
+    ? triageApproveTargets
+    : triageApplyTargets;
   if (!(lifecycleStates as readonly string[]).includes(next)) {
-    throw new OutcomeError("INVALID_INPUT", `Unknown lifecycle state: ${next}`);
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      `Unknown lifecycle state: ${next}`,
+      { state: next, allowedStates: targets, fromStates: sources },
+    );
   }
   const githubAdapter = await github(commandContext);
   const [policy, actor, issue] = await Promise.all([
@@ -979,16 +1009,11 @@ async function commandTriageApply(
     humanApproval ? "human approver" : "triager",
   );
   const current = stateFromLabels(issue.labels);
-  if (
-    humanApproval
-      ? !["ready-for-human", "parked"].includes(current) ||
-        !["ready-for-agent", "parked"].includes(next)
-      : current !== "needs-triage" ||
-        !["ready-for-human", "ready-for-agent", "parked"].includes(next)
-  ) {
+  if (!sources.includes(current) || !targets.includes(next)) {
     throw new OutcomeError(
       "UNAUTHORIZED",
       "Triage cannot assert another stage's completion",
+      { current, state: next, allowedStates: targets, fromStates: sources },
     );
   }
   if (!allowedTransitions(current).includes(next)) {
@@ -2215,6 +2240,11 @@ async function commandBuildPrepare(
   }
   const state = await worktreeSetupState(commandContext, ready);
   if (!state.prepared) {
+    // A managed dirty resume keeps its uncommitted builder changes; setup
+    // must leave them byte-for-byte unchanged instead of leaving a clean tree.
+    const dirtyFingerprint = (await commandContext.git.isClean())
+      ? undefined
+      : await commandContext.git.worktreeFingerprint();
     const result = await commandContext.runner.run({
       command: setup.run[0]!,
       args: setup.run.slice(1),
@@ -2240,7 +2270,16 @@ async function commandBuildPrepare(
         },
       );
     }
-    await commandContext.git.assertClean();
+    if (dirtyFingerprint === undefined) {
+      await commandContext.git.assertClean();
+    } else if (
+      (await commandContext.git.worktreeFingerprint()) !== dirtyFingerprint
+    ) {
+      throw new OutcomeError(
+        "DIRTY",
+        "Worktree setup changed the resumed builder changes",
+      );
+    }
     if ((await commandContext.git.headSha()) !== ready.sha) {
       throw new OutcomeError(
         "STALE",
@@ -2801,6 +2840,9 @@ async function commandReviewScope(
     githubAdapter.listPullRequestCommitActors(scope.pr.number),
     githubAdapter.getIssue(verified.build.issue),
   ]);
+  const authenticationMode =
+    scope.policy.config.authentication?.mode ?? "strict";
+  const actorIndependenceEnforced = authenticationMode === "strict";
   const trivial = scope.tier.tier === "trivial";
   // A trivial reviewer only ever acts on the one required namespace, so the
   // other applicable namespaces are dead weight in its context. The PR body is
@@ -2834,16 +2876,11 @@ async function commandReviewScope(
       evidenceDigest: verified.evidence.digest,
       verified: true,
     },
-    disallowedReviewers: [
-      ...new Set([
-        scope.pr.author,
-        verified.build.claimant,
-        verified.build.builder,
-        verified.evidence.actor,
-        verified.evidenceComment.author,
-        ...pushers,
-      ]),
-    ],
+    authenticationMode,
+    actorIndependenceEnforced,
+    disallowedReviewers: actorIndependenceEnforced
+      ? [...reviewParticipantActors(scope, verified, pushers)]
+      : [],
     // The body's narrative is dropped on the trivial tier, but its
     // `## Deviations` section is carried through: that section is the builder
     // disclosing it departed from the issue contract, and a review that cannot
@@ -2933,14 +2970,7 @@ async function commandReviewPost(
     githubAdapter.listPullRequestCommitActors(prNumber),
   ]);
   requireRole(actor, scope.policy.config.roles.reviewers, "reviewer");
-  const disallowed = new Set([
-    scope.pr.author,
-    verified.build.claimant,
-    verified.build.builder,
-    verified.evidence.actor,
-    verified.evidenceComment.author,
-    ...pushers,
-  ]);
+  const disallowed = reviewParticipantActors(scope, verified, pushers);
   const identity = workerIdentity(commandContext, scope.policy, "reviewer");
   if (
     scope.policy.config.authentication?.mode === "shared-login"
@@ -3314,14 +3344,7 @@ async function verifyShip(
   const comments = await githubAdapter.listIssueComments(prNumber);
   const latest = latestReviewVerdicts(comments, scope.policy, scope.pr.headSha);
   const pushers = await githubAdapter.listPullRequestCommitActors(prNumber);
-  const disallowed = new Set([
-    scope.pr.author,
-    verified.build.claimant,
-    verified.build.builder,
-    verified.evidence.actor,
-    verified.evidenceComment.author,
-    ...pushers,
-  ]);
+  const disallowed = reviewParticipantActors(scope, verified, pushers);
   const missingVerdicts = scope.requiredNamespaces.filter((namespace) => {
     const verdict = latest.get(namespace);
     return (

@@ -34,6 +34,7 @@ import {
 } from "./artifacts.js";
 
 export const maximumConcurrency = 8;
+const GIT_DIAGNOSTIC_TAIL_CHARACTERS = 2_048;
 
 export interface SchedulerOptions {
   issues: readonly number[];
@@ -81,6 +82,14 @@ export interface SchedulerDependencies extends RuntimeDependencies {
   claimRenewalMs?: number;
   gitRunner?: (role: WorkerRole) => ProcessRunner;
   signal?: AbortSignal;
+  // Arms the overall lane deadline and returns its canceller. Defaults to a
+  // wall-clock timer; tests replace it to fire at a known lane step.
+  laneDeadline?: (expire: () => void, timeoutMs: number) => () => void;
+}
+
+function timerDeadline(expire: () => void, timeoutMs: number): () => void {
+  const timer = setTimeout(expire, timeoutMs);
+  return () => clearTimeout(timer);
 }
 
 export interface LaneReport {
@@ -93,7 +102,7 @@ export interface LaneReport {
   workers: RuntimeWorkerResult[];
   worktrees: string[];
   claimRelease?: string;
-  error?: { code: string; message: string };
+  error?: { code: string; message: string; data?: unknown };
   observed?: {
     next: WorkerRole | null;
     stop: string | null;
@@ -348,9 +357,12 @@ async function git(
       ? {}
       : { signal: dependencies.signal }),
   });
-  if (result.exitCode !== 0) {
+  if (result.exitCode !== 0 || result.timedOut) {
     throw new OutcomeError("GIT_FAILURE", "Managed worktree operation failed", {
       operation: args[0],
+      exitCode: result.exitCode,
+      timedOut: result.timedOut,
+      stderrTail: result.stderr.slice(-GIT_DIAGNOSTIC_TAIL_CHARACTERS),
     });
   }
 
@@ -719,7 +731,7 @@ async function runLane(
 ): Promise<LaneReport> {
   const started = performance.now();
   const deadline = new AbortController();
-  const deadlineTimer = setTimeout(
+  const cancelDeadline = (dependencies.laneDeadline ?? timerDeadline)(
     () => deadline.abort(),
     options.timeoutMs ?? 60 * 60_000,
   );
@@ -1181,10 +1193,13 @@ async function runLane(
       report.error = {
         code: error.outcome.code,
         message: error.outcome.message,
+        ...(error.outcome.data === undefined
+          ? {}
+          : { data: error.outcome.data }),
       };
     }
   } finally {
-    clearTimeout(deadlineTimer);
+    cancelDeadline();
     if (lease !== undefined && metadata !== undefined) {
       try {
         const outcome = await originalExecute(

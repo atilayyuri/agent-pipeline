@@ -184,6 +184,22 @@ function independentWorker(
     left.worker.runId !== right.worker.runId
   );
 }
+
+function reviewParticipantActors(
+  scope: ReviewScope,
+  verified: VerifiedBuild,
+  pushers: readonly string[],
+): Set<string> {
+  return new Set([
+    scope.pr.author,
+    verified.build.claimant,
+    verified.build.builder,
+    verified.evidence.actor,
+    verified.evidenceComment.author,
+    ...pushers,
+  ]);
+}
+
 function requireRole(
   actor: string,
   actors: readonly string[],
@@ -2801,6 +2817,9 @@ async function commandReviewScope(
     githubAdapter.listPullRequestCommitActors(scope.pr.number),
     githubAdapter.getIssue(verified.build.issue),
   ]);
+  const authenticationMode =
+    scope.policy.config.authentication?.mode ?? "strict";
+  const actorIndependenceEnforced = authenticationMode === "strict";
   const trivial = scope.tier.tier === "trivial";
   // A trivial reviewer only ever acts on the one required namespace, so the
   // other applicable namespaces are dead weight in its context. The PR body is
@@ -2834,16 +2853,11 @@ async function commandReviewScope(
       evidenceDigest: verified.evidence.digest,
       verified: true,
     },
-    disallowedReviewers: [
-      ...new Set([
-        scope.pr.author,
-        verified.build.claimant,
-        verified.build.builder,
-        verified.evidence.actor,
-        verified.evidenceComment.author,
-        ...pushers,
-      ]),
-    ],
+    authenticationMode,
+    actorIndependenceEnforced,
+    disallowedReviewers: actorIndependenceEnforced
+      ? [...reviewParticipantActors(scope, verified, pushers)]
+      : [],
     // The body's narrative is dropped on the trivial tier, but its
     // `## Deviations` section is carried through: that section is the builder
     // disclosing it departed from the issue contract, and a review that cannot
@@ -2933,14 +2947,7 @@ async function commandReviewPost(
     githubAdapter.listPullRequestCommitActors(prNumber),
   ]);
   requireRole(actor, scope.policy.config.roles.reviewers, "reviewer");
-  const disallowed = new Set([
-    scope.pr.author,
-    verified.build.claimant,
-    verified.build.builder,
-    verified.evidence.actor,
-    verified.evidenceComment.author,
-    ...pushers,
-  ]);
+  const disallowed = reviewParticipantActors(scope, verified, pushers);
   const identity = workerIdentity(commandContext, scope.policy, "reviewer");
   if (
     scope.policy.config.authentication?.mode === "shared-login"
@@ -3314,14 +3321,7 @@ async function verifyShip(
   const comments = await githubAdapter.listIssueComments(prNumber);
   const latest = latestReviewVerdicts(comments, scope.policy, scope.pr.headSha);
   const pushers = await githubAdapter.listPullRequestCommitActors(prNumber);
-  const disallowed = new Set([
-    scope.pr.author,
-    verified.build.claimant,
-    verified.build.builder,
-    verified.evidence.actor,
-    verified.evidenceComment.author,
-    ...pushers,
-  ]);
+  const disallowed = reviewParticipantActors(scope, verified, pushers);
   const missingVerdicts = scope.requiredNamespaces.filter((namespace) => {
     const verdict = latest.get(namespace);
     return (

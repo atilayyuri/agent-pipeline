@@ -245,6 +245,35 @@ Only builders edit source files; CI healers request policy-approved transient re
 Builders use `build sync` to merge an advanced trusted base into their clean, claimed non-default branch without rewriting history.
 Conflicting merges stop after a guarded rollback of that merge attempt; successful synchronization requires fresh evidence.
 
+### Formatting and verification repair
+
+The trusted adapter can declare a top-level formatter independently of verification:
+
+```yaml
+formatOnCommit:
+  run: [pnpm, exec, prettier, --write, --ignore-unknown]
+  timeoutSeconds: 120
+```
+
+`run` is a nonempty argv array, not a shell command. `timeoutSeconds` is a positive integer up to 86400 and defaults to 900.
+`build commit` appends only the explicit, existing `--paths` files, prefixed with `./` so filenames cannot become options.
+Deleted files are not formatter inputs; a deletion-only commit skips formatting.
+Symlinks and directories are refused as formatter targets.
+The formatter runs in the lane worktree with the same restricted environment as verification, before any staging.
+The commit outcome reports `format.state`, the executed `argv`, and the listed files `rewritten`.
+Without a declaration, commits behave as before and report `format.state: not-configured`.
+
+A failed or timed-out formatter refuses the commit with bounded stdout/stderr tails and an output digest.
+Before/after file metadata and Git scope checks refuse out-of-scope changes, including ignored worktree files; no automatic cleanup or rollback discards those writes.
+These checks are not an OS sandbox and do not authorize the formatter to touch Git-owned state or files outside the worktree.
+Formatters must accept explicit file arguments without broadening them into a repository-wide operation.
+Formatting is not a verification command and never substitutes for the required checks.
+
+Builders may make at most three verification attempts per stage, including the first.
+Only a well-formed `verify commands` failure with `COMMAND_FAILED` and command diagnostics permits a contract-scoped fix, guarded commit, and re-verification.
+Failed attempts produce no usable evidence, and fresh successful evidence is required before publication.
+An unfixable or out-of-contract cause, exhausted attempts, formatter failure, lost claim, moved head, policy change, malformed outcome, or any other nonzero CLI result stops the stage.
+
 The JSON report retains separate completed, parked, and dry-run lane outcomes.
 A successful report does not mean every issue merged.
 Pending CI, queued merge, human approval, missing credentials, no progress, exhausted bounds, and failed workers remain explicit.

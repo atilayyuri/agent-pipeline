@@ -1,5 +1,12 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  readFile,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { configToYaml, type PipelineConfig } from "../src/config.js";
@@ -1201,7 +1208,10 @@ process.stdout.write('{"result":"published"}\\n');
       "--message",
       "Implement issue 9",
     );
-    expect(commit, JSON.stringify(commit)).toMatchObject({ ok: true });
+    expect(commit, JSON.stringify(commit)).toMatchObject({
+      ok: true,
+      data: { format: { state: "not-configured" } },
+    });
     expect(f.git("status", "--porcelain")).toBe("");
     expect(f.git("show", "HEAD:src/main.txt")).toBe("changed");
     expect(f.git("show", "-s", "--format=%an <%ae>|%cn <%ce>", "HEAD")).toBe(
@@ -1213,6 +1223,359 @@ process.stdout.write('{"result":"published"}\\n');
     expect(
       f.git("ls-remote", "origin", "refs/heads/feature").split(/\s+/)[0],
     ).toBe(f.git("rev-parse", "HEAD"));
+  }, 30_000);
+
+  it("formats only explicit files before staging and reports rewrites without inheriting secrets", async () => {
+    const argv = [
+      process.execPath,
+      "-e",
+      "const fs=require('node:fs');if(Object.keys(process.env).some(name=>/TOKEN|SECRET|API_KEY/.test(name)))throw Error('unsafe environment');for(const file of process.argv.slice(1)){const before=fs.readFileSync(file,'utf8');const after=before.trim()+'\\n';if(before!==after)fs.writeFileSync(file,after)}",
+    ];
+    const f = await fixture(
+      { formatOnCommit: { run: argv, timeoutSeconds: 30 } },
+      path.resolve("test/fixtures/dispatch-main.mjs"),
+    );
+    await writeFile(path.join(f.repo, "src/main.txt"), "  changed  \n");
+    await writeFile(path.join(f.repo, "--help.txt"), "already formatted\n");
+    const commit = f.runCli(
+      f.repo,
+      [
+        "build",
+        "commit",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        nonce,
+        "--paths",
+        "src/main.txt,--help.txt",
+        "--message",
+        "Format scoped changes",
+      ],
+      { FORMAT_SECRET: "formatter-must-not-inherit-this" },
+    );
+    expect(commit, JSON.stringify(commit)).toMatchObject({
+      ok: true,
+      data: {
+        paths: ["--help.txt", "src/main.txt"],
+        format: {
+          state: "completed",
+          argv: [...argv, "./--help.txt", "./src/main.txt"],
+          rewritten: ["src/main.txt"],
+        },
+      },
+    });
+    expect(f.git("show", "HEAD:src/main.txt")).toBe("changed");
+    expect(f.git("show", "HEAD:--help.txt")).toBe("already formatted");
+    expect(f.git("status", "--porcelain")).toBe("");
+    const verified = f.cli(
+      "verify",
+      "commands",
+      "--issue",
+      "9",
+      "--lane-nonce",
+      nonce,
+    );
+    expect(verified, JSON.stringify(verified)).toMatchObject({
+      ok: true,
+      data: { evidence: { commands: [{ name: "test" }] } },
+    });
+    expect(
+      (verified.data.evidence as { commands: unknown[] }).commands,
+    ).toHaveLength(1);
+  }, 30_000);
+
+  it("uses only the trusted formatter declaration, not the edited worktree adapter", async () => {
+    const f = await fixture(
+      {},
+      path.resolve("test/fixtures/dispatch-main.mjs"),
+    );
+    const config = testConfig({
+      formatOnCommit: {
+        run: [process.execPath, "-e", "process.exit(7)"],
+        timeoutSeconds: 30,
+      },
+    });
+    await writeFile(
+      path.join(f.repo, ".agent-pipeline.yml"),
+      configToYaml(config),
+    );
+    const commit = f.cli(
+      "build",
+      "commit",
+      "--issue",
+      "9",
+      "--lane-nonce",
+      nonce,
+      "--paths",
+      ".agent-pipeline.yml",
+      "--message",
+      "Declare future formatting",
+    );
+    expect(commit, JSON.stringify(commit)).toMatchObject({
+      ok: true,
+      data: { format: { state: "not-configured" } },
+    });
+    expect(f.git("status", "--porcelain")).toBe("");
+  }, 30_000);
+
+  it("refuses a failed formatter with bounded diagnostics before staging", async () => {
+    const argv = [
+      process.execPath,
+      "-e",
+      "process.stdout.write('o'.repeat(5000));process.stderr.write('e'.repeat(5000)+'format error');process.exit(7)",
+    ];
+    const f = await fixture(
+      { formatOnCommit: { run: argv, timeoutSeconds: 30 } },
+      path.resolve("test/fixtures/dispatch-main.mjs"),
+    );
+    await writeFile(path.join(f.repo, "src/main.txt"), "changed\n");
+    const before = f.git("rev-parse", "HEAD");
+    const failed = f.cli(
+      "build",
+      "commit",
+      "--issue",
+      "9",
+      "--lane-nonce",
+      nonce,
+      "--paths",
+      "src/main.txt",
+      "--message",
+      "Refused formatting",
+    );
+    expect(failed).toMatchObject({
+      ok: false,
+      code: "COMMAND_FAILED",
+      data: {
+        argv: [...argv, "./src/main.txt"],
+        exitCode: 7,
+        timedOut: false,
+      },
+    });
+    expect(String(failed.data.outputDigest)).toMatch(/^[0-9a-f]{64}$/);
+    expect(String(failed.data.stdoutTail)).toHaveLength(2_048);
+    expect(String(failed.data.stderrTail)).toHaveLength(2_048);
+    expect(String(failed.data.stderrTail).endsWith("format error")).toBe(true);
+    expect(f.git("rev-parse", "HEAD")).toBe(before);
+    expect(f.git("diff", "--cached")).toBe("");
+    expect(await readFile(path.join(f.repo, "src/main.txt"), "utf8")).toBe(
+      "changed\n",
+    );
+  }, 30_000);
+
+  it("refuses a timed-out formatter before staging", async () => {
+    const f = await fixture(
+      {
+        formatOnCommit: {
+          run: [
+            process.execPath,
+            "-e",
+            "process.stderr.write('format stalled');setInterval(()=>{},1000)",
+          ],
+          timeoutSeconds: 1,
+        },
+      },
+      path.resolve("test/fixtures/dispatch-main.mjs"),
+    );
+    await writeFile(path.join(f.repo, "src/main.txt"), "changed\n");
+    const before = f.git("rev-parse", "HEAD");
+    expect(
+      f.cli(
+        "build",
+        "commit",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        nonce,
+        "--paths",
+        "src/main.txt",
+        "--message",
+        "Refused timeout",
+      ),
+    ).toMatchObject({
+      ok: false,
+      code: "COMMAND_FAILED",
+      data: { timedOut: true, stderrTail: "format stalled" },
+    });
+    expect(f.git("rev-parse", "HEAD")).toBe(before);
+    expect(f.git("diff", "--cached")).toBe("");
+  }, 30_000);
+
+  it.each([
+    "tracked",
+    "untracked",
+    "new ignored",
+    "existing ignored",
+    "leading whitespace",
+  ])(
+    "refuses out-of-scope formatter writes to %s files without staging or discarding them",
+    async (kind) => {
+      const outside =
+        kind === "tracked"
+          ? "src/main.txt"
+          : kind === "untracked"
+            ? "src/outside.txt"
+            : kind === "leading whitespace"
+              ? " outside.txt"
+              : "ignored.txt";
+      const f = await fixture(
+        {
+          formatOnCommit: {
+            run: [
+              process.execPath,
+              "-e",
+              `require('node:fs').writeFileSync(${JSON.stringify(outside)},'outside\\n')`,
+            ],
+            timeoutSeconds: 30,
+          },
+        },
+        path.resolve("test/fixtures/dispatch-main.mjs"),
+      );
+      await writeFile(path.join(f.repo, ".gitignore"), "ignored.txt\n");
+      f.git("add", ".gitignore");
+      f.git("commit", "--quiet", "-m", "Ignore formatter fixture");
+      if (kind === "existing ignored")
+        await writeFile(path.join(f.repo, outside), "ignored before\n");
+      await writeFile(path.join(f.repo, "src/feature.txt"), "issue changes\n");
+      const before = f.git("rev-parse", "HEAD");
+      expect(
+        f.cli(
+          "build",
+          "commit",
+          "--issue",
+          "9",
+          "--lane-nonce",
+          nonce,
+          "--paths",
+          "src/feature.txt",
+          "--message",
+          "Refuse unscoped formatter",
+        ),
+      ).toMatchObject({
+        ok: false,
+        code: "BLOCKED",
+        data: { outside: [outside] },
+      });
+      expect(f.git("rev-parse", "HEAD")).toBe(before);
+      expect(f.git("diff", "--cached")).toBe("");
+      expect(await readFile(path.join(f.repo, outside), "utf8")).toBe(
+        "outside\n",
+      );
+      expect(await readFile(path.join(f.repo, "src/feature.txt"), "utf8")).toBe(
+        "issue changes\n",
+      );
+    },
+    30_000,
+  );
+
+  it("skips deleted inputs and commits deletion-only changes without running the formatter", async () => {
+    const f = await fixture(
+      {
+        formatOnCommit: {
+          run: [process.execPath, "-e", "process.exit(7)"],
+          timeoutSeconds: 30,
+        },
+      },
+      path.resolve("test/fixtures/dispatch-main.mjs"),
+    );
+    await unlink(path.join(f.repo, "src/main.txt"));
+    expect(
+      f.cli(
+        "build",
+        "commit",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        nonce,
+        "--paths",
+        "src/main.txt",
+        "--message",
+        "Delete source",
+      ),
+    ).toMatchObject({
+      ok: true,
+      data: { format: { state: "skipped", rewritten: [] } },
+    });
+    expect(f.git("status", "--porcelain")).toBe("");
+    expect(f.git("ls-files")).not.toContain("src/main.txt");
+  }, 30_000);
+
+  it("refuses a formatter-moved head before staging issue changes", async () => {
+    const f = await fixture(
+      {
+        formatOnCommit: {
+          run: [
+            process.execPath,
+            "-e",
+            "require('node:child_process').execFileSync('git',['commit','--allow-empty','--quiet','-m','formatter changed head'])",
+          ],
+          timeoutSeconds: 30,
+        },
+      },
+      path.resolve("test/fixtures/dispatch-main.mjs"),
+    );
+    await writeFile(path.join(f.repo, "src/main.txt"), "changed\n");
+    const before = f.git("rev-parse", "HEAD");
+    expect(
+      f.cli(
+        "build",
+        "commit",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        nonce,
+        "--paths",
+        "src/main.txt",
+        "--message",
+        "Refused moved head",
+      ),
+    ).toMatchObject({ ok: false, code: "STALE" });
+    expect(f.git("rev-parse", "HEAD")).not.toBe(before);
+    expect(f.git("show", "HEAD:src/main.txt")).toBe("base");
+    expect(f.git("diff", "--cached")).toBe("");
+    expect(await readFile(path.join(f.repo, "src/main.txt"), "utf8")).toBe(
+      "changed\n",
+    );
+  }, 30_000);
+
+  it("refuses symlink targets rather than formatting outside the worktree", async () => {
+    const f = await fixture(
+      {
+        formatOnCommit: {
+          run: [
+            process.execPath,
+            "-e",
+            "require('node:fs').writeFileSync(process.argv[1],'rewritten')",
+          ],
+          timeoutSeconds: 30,
+        },
+      },
+      path.resolve("test/fixtures/dispatch-main.mjs"),
+    );
+    const outside = path.join(f.home, "private.txt");
+    await writeFile(outside, "preserved\n");
+    await symlink(outside, path.join(f.repo, "src/link.txt"));
+    const before = f.git("rev-parse", "HEAD");
+    expect(
+      f.cli(
+        "build",
+        "commit",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        nonce,
+        "--paths",
+        "src/link.txt",
+        "--message",
+        "Refused symlink",
+      ),
+    ).toMatchObject({
+      ok: false,
+      code: "BLOCKED",
+      data: { path: "src/link.txt" },
+    });
+    expect(await readFile(outside, "utf8")).toBe("preserved\n");
+    expect(f.git("rev-parse", "HEAD")).toBe(before);
+    expect(f.git("diff", "--cached")).toBe("");
   }, 30_000);
 
   it("keeps renewed claims valid through verification, publication and review preparation", async () => {

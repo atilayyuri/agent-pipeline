@@ -14,6 +14,22 @@ afterEach(async () => {
 });
 
 describe("managed runtime processes", () => {
+  it("permits only a bounded repair loop for diagnosed verification failures", async () => {
+    const brief = await readFile(
+      path.join(bundleRoot, "plugin/agents/builder.md"),
+      "utf8",
+    );
+
+    expect(brief).toContain("Allow at most 3 verification attempts per stage");
+    expect(brief).toContain(
+      "Only a well-formed `verify commands` outcome with code `COMMAND_FAILED`",
+    );
+    expect(brief).toContain("permits repair");
+    expect(brief).toContain(
+      "The sole exception is the bounded `verify commands` / `COMMAND_FAILED` repair loop",
+    );
+  });
+
   it.each(["claude", "copilot"] as const)(
     "launches a fresh bounded %s worker without sibling or ambient GitHub credentials",
     async (runtime) => {

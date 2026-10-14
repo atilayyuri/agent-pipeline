@@ -2991,10 +2991,15 @@ async function commandReviewScope(
     );
   }
   const verified = await verifiedBuild(githubAdapter, scope);
-  const [pushers, issue] = await Promise.all([
-    githubAdapter.listPullRequestCommitActors(scope.pr.number),
+  const [commits, issue] = await Promise.all([
+    githubAdapter.listPullRequestCommits(scope.pr.number, scope.pr.headSha),
     githubAdapter.getIssue(verified.build.issue),
   ]);
+  const pushers = commits.flatMap((commit) =>
+    [commit.author.login, commit.committer.login].filter(
+      (login): login is string => login !== null,
+    ),
+  );
   const authenticationMode =
     scope.policy.config.authentication?.mode ?? "strict";
   const actorIndependenceEnforced = authenticationMode === "strict";
@@ -3031,6 +3036,7 @@ async function commandReviewScope(
       evidenceDigest: verified.evidence.digest,
       verified: true,
     },
+    commits,
     authenticationMode,
     actorIndependenceEnforced,
     disallowedReviewers: actorIndependenceEnforced

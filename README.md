@@ -589,6 +589,9 @@ agent-pipeline review scope --pr 456
 Scope fails closed when current-head build evidence is missing or stale.
 On success, `data.verification` contains `{ sha, evidenceDigest, verified: true }`
 for the exact `data.headSha`; the existing `data.evidenceDigest` is retained.
+`data.commits` lists the PR commits oldest first, ending at `data.headSha`, each with
+`sha`, `parents`, `author`, `committer`, and `subject`. Scope fails closed if that
+history is empty, exceeds 249 commits, or does not end at the reviewed head.
 Machine artifact markers are stripped from `data.untrusted.body`, while narrative
 and disclosed deviations are preserved. Reviewers must use the CLI's verification
 result, not re-judge evidence freshness from PR text.

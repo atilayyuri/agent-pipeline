@@ -1628,6 +1628,13 @@ process.stdout.write('{"result":"published"}\\n');
       issue: { number: 9, title: "Change file", body: "Update main" },
       deviations: "None.",
     });
+    const commits = scope.data.commits as Array<Record<string, unknown>>;
+    expect(commits.at(-1)).toMatchObject({
+      sha: headSha,
+      author: { login: "builder" },
+    });
+    expect(commits.at(-1)?.parents).toHaveLength(1);
+    expect(commits.at(-1)?.subject).not.toBe("");
     f.git("switch", "--quiet", "main");
     const prepared = f.cli("review", "prepare", "--pr", "7", "--sha", headSha);
     expect(prepared, JSON.stringify(prepared)).toMatchObject({ ok: true });

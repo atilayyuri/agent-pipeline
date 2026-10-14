@@ -1225,6 +1225,63 @@ process.stdout.write('{"result":"published"}\\n');
     ).toBe(f.git("rev-parse", "HEAD"));
   }, 30_000);
 
+  it("reports MOVED when the trusted base is newer than the local object store, then syncs", async () => {
+    const f = await fixture();
+    await writeFile(path.join(f.repo, "src/main.txt"), "changed\n");
+    expect(
+      f.cli(
+        "build",
+        "commit",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        nonce,
+        "--paths",
+        "src/main.txt",
+        "--message",
+        "Implement issue 9",
+      ),
+    ).toMatchObject({ ok: true });
+    const remoteOnly = f.git(
+      "-C",
+      f.remote,
+      "-c",
+      "user.name=GitHub",
+      "-c",
+      "user.email=github@example.invalid",
+      "commit-tree",
+      `${f.baseSha}^{tree}`,
+      "-p",
+      f.baseSha,
+      "-m",
+      "Advance main on GitHub only",
+    );
+    f.git("-C", f.remote, "update-ref", "refs/heads/main", remoteOnly);
+    await f.update({ baseSha: remoteOnly });
+    expect(() =>
+      f.git("rev-parse", "--verify", "--quiet", `${remoteOnly}^{commit}`),
+    ).toThrow();
+    const push = f.cli("build", "push", "--issue", "9", "--lane-nonce", nonce);
+    expect(push, JSON.stringify(push)).toMatchObject({
+      ok: false,
+      code: "MOVED",
+      message: "Builder head is not descended from trusted policy SHA",
+    });
+    const synced = f.cli(
+      "build",
+      "sync",
+      "--issue",
+      "9",
+      "--lane-nonce",
+      nonce,
+    );
+    expect(synced, JSON.stringify(synced)).toMatchObject({ ok: true });
+    expect(
+      f.cli("build", "push", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({ ok: true });
+    expect(f.git("merge-base", "--is-ancestor", remoteOnly, "HEAD")).toBe("");
+  }, 30_000);
+
   it("formats only explicit files before staging and reports rewrites without inheriting secrets", async () => {
     const argv = [
       process.execPath,

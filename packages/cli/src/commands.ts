@@ -1860,9 +1860,14 @@ async function assertBuildReady(
     );
   }
   const sha = await commandContext.git.headSha();
+  // A trusted base missing from the local object store cannot be an ancestor
+  // of the local head; it means the base moved, not that Git is broken.
   if (
     mode !== "sync" &&
-    !(await commandContext.git.isAncestor(policy.commitSha, sha))
+    !(
+      (await commandContext.git.hasCommit(policy.commitSha)) &&
+      (await commandContext.git.isAncestor(policy.commitSha, sha))
+    )
   ) {
     throw new OutcomeError(
       "MOVED",

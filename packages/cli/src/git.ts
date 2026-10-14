@@ -98,6 +98,20 @@ export class GitAdapter {
     return output === "" ? [] : output.split("\n").filter(Boolean);
   }
 
+  async hasCommit(sha: string): Promise<boolean> {
+    const result = await this.runner.run({
+      command: "git",
+      args: ["cat-file", "-e", `${sha}^{commit}`],
+      cwd: this.cwd,
+      inheritEnv: ["PATH", "HOME", "LANG", "LC_ALL", "GIT_CONFIG_GLOBAL"],
+      timeoutMs: 30_000,
+    });
+    if (result.timedOut) {
+      throw new OutcomeError("GIT_FAILURE", "Git object check timed out");
+    }
+    return result.exitCode === 0;
+  }
+
   async isAncestor(ancestor: string, descendant: string): Promise<boolean> {
     const result = await this.runner.run({
       command: "git",

@@ -500,7 +500,12 @@ describe("builder repair findings", () => {
       const args = request.args ?? [];
       const joined = args.join(" ");
       if (request.command === "git") {
-        if (args[0] === "status" || args[0] === "merge-base") return result();
+        if (
+          args[0] === "status" ||
+          args[0] === "merge-base" ||
+          args[0] === "cat-file"
+        )
+          return result();
         if (joined === "rev-parse --absolute-git-dir")
           return result(path.join(root, ".git"));
         if (joined === "rev-parse HEAD")

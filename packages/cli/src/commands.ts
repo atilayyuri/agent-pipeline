@@ -267,6 +267,28 @@ async function assertPolicyCurrent(
   }
 }
 
+// Builders act under the live trusted policy even on a repair PR. GitHub
+// refreshes a PR's recorded base only when its head is pushed, so binding
+// builder verbs to that base would block the sync that brings the branch onto
+// the moved base. Review and ship stay bound to the PR's recorded base.
+async function resolveBuilderPolicy(
+  githubAdapter: GitHubAdapter,
+  prNumber: number | undefined,
+): Promise<TrustedPolicy> {
+  const policy = await resolveDefaultPolicy(githubAdapter);
+  if (prNumber !== undefined) {
+    const pr = await githubAdapter.getPullRequest(prNumber);
+    if (pr.baseRef !== policy.refName) {
+      throw new OutcomeError(
+        "MOVED",
+        "Pull request does not target the live default branch",
+        { expected: policy.refName, actual: pr.baseRef },
+      );
+    }
+  }
+  return policy;
+}
+
 async function reviewScope(
   githubAdapter: GitHubAdapter,
   prNumber: number,
@@ -1466,13 +1488,7 @@ async function claimOperation(
     option(parsed, "pr") === undefined
       ? undefined
       : integerOption(parsed, "pr");
-  const policy =
-    prNumber === undefined
-      ? await resolveDefaultPolicy(githubAdapter)
-      : await resolvePullRequestBasePolicy(
-          githubAdapter,
-          await githubAdapter.getPullRequest(prNumber),
-        );
+  const policy = await resolveBuilderPolicy(githubAdapter, prNumber);
   const [issue, comments] = await Promise.all([
     githubAdapter.getIssue(issueNumber),
     githubAdapter.listIssueComments(issueNumber),
@@ -1593,9 +1609,7 @@ async function claimOperation(
       policySha: policy.commitSha,
       configDigest: policy.configDigest,
     };
-    if (prNumber === undefined) {
-      await assertPolicyCurrent(githubAdapter, policy);
-    }
+    await assertPolicyCurrent(githubAdapter, policy);
     if (booleanOption(parsed, "dry-run")) {
       return planned("Claim release", { release });
     }
@@ -1646,9 +1660,7 @@ async function claimOperation(
         },
       );
     }
-    if (prNumber === undefined) {
-      await assertPolicyCurrent(githubAdapter, policy);
-    }
+    await assertPolicyCurrent(githubAdapter, policy);
     const currentComments = await githubAdapter.listIssueComments(issueNumber);
     const renewalTime = commandContext.clock.now();
     const current = resolveLiveClaims(
@@ -1790,9 +1802,7 @@ async function claimOperation(
     policySha: policy.commitSha,
     configDigest: policy.configDigest,
   };
-  if (prNumber === undefined) {
-    await assertPolicyCurrent(githubAdapter, policy);
-  }
+  await assertPolicyCurrent(githubAdapter, policy);
   if (booleanOption(parsed, "dry-run")) {
     return planned("Claim acquisition", { acquire });
   }
@@ -1886,13 +1896,7 @@ async function assertBuildReady(
   }
   if (mode === "resume") await commandContext.git.assertNoOperation();
   const githubAdapter = await github(commandContext);
-  const policy =
-    prNumber === undefined
-      ? await resolveDefaultPolicy(githubAdapter)
-      : await resolvePullRequestBasePolicy(
-          githubAdapter,
-          await githubAdapter.getPullRequest(prNumber),
-        );
+  const policy = await resolveBuilderPolicy(githubAdapter, prNumber);
   const [actor, issue, comments] = await Promise.all([
     githubAdapter.currentActor(),
     githubAdapter.getIssue(issueNumber),
@@ -2280,7 +2284,7 @@ async function commandBuildSync(
       pull.state.toLowerCase() !== "open" ||
       pull.author !== ready.actor ||
       pull.headRef !== ready.branch ||
-      pull.baseSha !== ready.policy.commitSha ||
+      pull.baseRef !== ready.policy.refName ||
       build?.issue !== issue ||
       build.builder !== ready.actor ||
       build.laneNonce !== laneNonce
@@ -2385,7 +2389,7 @@ async function buildReviewVerdicts(
       pull.state.toLowerCase() !== "open" ||
       pull.author !== ready.actor ||
       pull.headRef !== ready.branch ||
-      pull.baseSha !== ready.policy.commitSha ||
+      pull.baseRef !== ready.policy.refName ||
       build?.issue !== ready.issue.number ||
       build.builder !== ready.actor ||
       build.laneNonce !== ready.claim.laneNonce
@@ -2395,9 +2399,11 @@ async function buildReviewVerdicts(
         "PR identity does not match the claimed issue branch",
       );
     }
+    // Reviewers judged the PR under its recorded base policy, so their verdicts
+    // are read under that policy even when the builder's live policy moved.
     const latest = latestReviewVerdicts(
       await ready.github.listIssueComments(prNumber),
-      ready.policy,
+      await resolvePullRequestBasePolicy(ready.github, pull),
       pull.headSha,
     );
     for (const { artifact } of latest.values()) {

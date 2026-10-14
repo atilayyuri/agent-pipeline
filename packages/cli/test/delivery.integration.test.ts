@@ -9,7 +9,11 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { configToYaml, type PipelineConfig } from "../src/config.js";
+import {
+  configToYaml,
+  parseConfigText,
+  type PipelineConfig,
+} from "../src/config.js";
 import { decodeArtifact, encodeArtifact } from "../src/artifacts.js";
 import { classifyLane, phaseOf } from "../src/board.js";
 import { cleanup, testConfig, workspace } from "./helpers.js";
@@ -497,6 +501,154 @@ describe("real CLI local delivery", () => {
     expect(published.comments["7"]!.at(-1)!.body).toContain(
       `Head: \`${String(repaired.data.sha)}\`\n\n${summary}`,
     );
+    expect(f.cli("operate", "next-state", "7")).toMatchObject({
+      ok: true,
+      data: { next: "reviewer", stop: null },
+    });
+  }, 90_000);
+
+  it("repairs a PR whose recorded base predates a trusted policy change on main", async () => {
+    const f = await fixture();
+    const scope = ["--issue", "9", "--lane-nonce", nonce];
+    await writeFile(path.join(f.repo, "src/main.txt"), "implementation\n");
+    const committed = f.cli(
+      "build",
+      "commit",
+      ...scope,
+      "--paths",
+      "src/main.txt",
+      "--message",
+      "Implement issue",
+    );
+    expect(committed).toMatchObject({ ok: true });
+    const verified = f.cli("verify", "commands", ...scope);
+    expect(verified).toMatchObject({ ok: true });
+    expect(f.cli("build", "push", ...scope)).toMatchObject({ ok: true });
+    expect(
+      f.cli(
+        "build",
+        "open-pr",
+        ...scope,
+        "--evidence",
+        String(verified.data.output),
+        "--title",
+        "Change",
+        "--body",
+        "Implementation",
+        "--deviations",
+        "None.",
+      ),
+    ).toMatchObject({ ok: true });
+    expect(f.cli("claim", "release", ...scope)).toMatchObject({ ok: true });
+    await f.update({ actor: "reviewer" });
+    expect(
+      f.cli(
+        "review",
+        "post",
+        "--pr",
+        "7",
+        "--sha",
+        String(committed.data.sha),
+        "--namespace",
+        "source",
+        "--verdict",
+        "request-changes",
+        "--summary",
+        "Explain the change",
+      ),
+    ).toMatchObject({ ok: true });
+    await f.update({ actor: "builder" });
+
+    const current = parseConfigText(
+      f.git("show", `${f.baseSha}:.agent-pipeline.yml`),
+      "base policy",
+    );
+    const policyChange = path.join(f.root, "policy-change");
+    f.git("worktree", "add", "--quiet", "--detach", policyChange, f.baseSha);
+    await writeFile(
+      path.join(policyChange, ".agent-pipeline.yml"),
+      configToYaml({
+        ...current,
+        issuePolicy: { ...current.issuePolicy, claimTtlSeconds: 1_200 },
+      }),
+    );
+    f.git("-C", policyChange, "commit", "--quiet", "-am", "Change policy");
+    const movedBase = f.git("-C", policyChange, "rev-parse", "HEAD");
+    f.git("-C", policyChange, "push", "--quiet", f.remote, "HEAD:main");
+    const moved = JSON.parse(await readFile(f.statePath, "utf8")) as {
+      prs: Record<string, { headSha: string; baseSha?: string }>;
+    };
+    moved.prs["7"]!.baseSha = f.baseSha;
+    await f.update({ baseSha: movedBase, prs: moved.prs });
+
+    const repair = [...scope, "--pr", "7"];
+    const reacquired = f.cli("claim", "acquire", ...repair);
+    expect(reacquired).toMatchObject({ ok: true });
+    const claim = reacquired.data.claim as {
+      createdAt: string;
+      expiresAt: string;
+    };
+    expect(
+      Date.parse(claim.expiresAt) - Date.parse(claim.createdAt),
+    ).toBeGreaterThan(900_000);
+    const synced = f.cli("build", "sync", ...repair);
+    expect(synced, JSON.stringify(synced)).toMatchObject({
+      ok: true,
+      message: "Trusted base merged; fresh verification evidence is required",
+      data: { policySha: movedBase },
+    });
+    expect(f.cli("claim", "renew", ...repair)).toMatchObject({ ok: true });
+    expect(f.cli("build", "prepare", ...repair)).toMatchObject({
+      ok: true,
+      data: {
+        policySha: movedBase,
+        reviewVerdicts: [
+          {
+            sha: committed.data.sha,
+            policySha: f.baseSha,
+            verdict: "request-changes",
+            untrustedSummary: "Explain the change",
+          },
+        ],
+      },
+    });
+    await writeFile(
+      path.join(f.repo, "src/main.txt"),
+      "implementation\n# Explained.\n",
+    );
+    const repaired = f.cli(
+      "build",
+      "commit",
+      ...repair,
+      "--paths",
+      "src/main.txt",
+      "--message",
+      "Explain the change",
+    );
+    expect(repaired).toMatchObject({ ok: true });
+    const fresh = f.cli("verify", "commands", ...repair);
+    expect(fresh).toMatchObject({ ok: true });
+    expect(f.cli("build", "push", ...repair)).toMatchObject({ ok: true });
+
+    const pushed = JSON.parse(await readFile(f.statePath, "utf8")) as {
+      prs: Record<string, { headSha: string; baseSha?: string }>;
+    };
+    pushed.prs["7"]!.headSha = String(repaired.data.sha);
+    pushed.prs["7"]!.baseSha = movedBase;
+    await f.update({ prs: pushed.prs });
+    expect(f.cli("claim", "renew", ...repair)).toMatchObject({ ok: true });
+    const written = f.cli(
+      "verify",
+      "write",
+      "--pr",
+      "7",
+      "--evidence",
+      String(fresh.data.output),
+      "--lane-nonce",
+      nonce,
+    );
+    expect(written, JSON.stringify(written)).toMatchObject({ ok: true });
+    expect(f.cli("claim", "release", ...repair)).toMatchObject({ ok: true });
     expect(f.cli("operate", "next-state", "7")).toMatchObject({
       ok: true,
       data: { next: "reviewer", stop: null },

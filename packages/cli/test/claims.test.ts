@@ -557,18 +557,80 @@ describe("lane claim resolution", () => {
     ]);
   });
 
-  it("fails closed on duplicate or unanchored compact heartbeat comments", () => {
+  function expectLapsedAtAcquisition(comments: GitHubComment[]) {
+    const state = resolve(comments);
+    expect(state.live).toEqual([]);
+    expect(state.released).toEqual([]);
+    expect(state.lapsed).toEqual([
+      expect.objectContaining({
+        tokenNonce: tokenOne,
+        commentId: 1,
+        renewalCommentId: 2,
+        expiresAt: "2026-08-19T10:15:00.000Z",
+        heartbeatOutsideWindow: true,
+      }),
+    ]);
+    const takeover = resolve([
+      ...comments,
+      {
+        id: 4,
+        author: "builder",
+        createdAt: "2026-08-19T10:20:00.000Z",
+        body: encodeArtifact(
+          "claim",
+          claim(
+            "builder",
+            laneTwo,
+            tokenTwo,
+            "2026-08-19T10:20:00.000Z",
+            "2026-08-19T10:35:00.000Z",
+          ),
+        ),
+      },
+    ]);
+    expect(takeover.live).toMatchObject([
+      { tokenNonce: tokenTwo, commentId: 4 },
+    ]);
+    expect(takeover.lapsed).toMatchObject([{ tokenNonce: tokenOne }]);
+  }
+
+  it("resolves duplicate heartbeats to the lowest comment ID", () => {
     const comments = compactComments();
-    expect(() => resolve([...comments, { ...comments[1]!, id: 3 }])).toThrow(
-      /Multiple heartbeat/,
+    const duplicate = {
+      ...comments[1]!,
+      id: 3,
+      body: encodeArtifact("claim", {
+        ...heartbeat(),
+        expiresAt: "2026-08-19T10:28:00.000Z",
+        renewalCount: 3,
+      }),
+    };
+    for (const ordered of [
+      [...comments, duplicate],
+      [duplicate, comments[1]!, comments[0]!],
+    ]) {
+      expect(resolve(ordered).live).toEqual([
+        expect.objectContaining({
+          tokenNonce: tokenOne,
+          renewalCommentId: 2,
+          renewalCount: 2,
+          expiresAt: "2026-08-19T10:29:00.000Z",
+        }),
+      ]);
+      expect(resolve(ordered).live[0]).not.toHaveProperty(
+        "heartbeatOutsideWindow",
+      );
+    }
+  });
+
+  it("fails closed on an unanchored compact heartbeat", () => {
+    expect(() => resolve([compactComments()[1]!])).toThrow(
+      /original acquisition/,
     );
-    expect(() => resolve([comments[1]!])).toThrow(/original acquisition/);
   });
 
   it.each([
     ["missing update time", undefined],
-    ["forged update time", "2026-08-19T10:13:00.000Z"],
-    ["late update after lapse", "2026-08-19T10:16:00.000Z"],
     ["future update", "2099-08-19T10:14:00.000Z"],
   ])("rejects a heartbeat with %s", (_name, updatedAt) => {
     const comments = compactComments();
@@ -577,13 +639,48 @@ describe("lane claim resolution", () => {
     expect(() => resolve(comments)).toThrow(/heartbeat/);
   });
 
-  it("rejects a heartbeat that was renewed only after the preceding window lapsed", () => {
+  it.each([
+    ["update time beyond clock skew", "2026-08-19T10:13:00.000Z"],
+    ["late update after lapse", "2026-08-19T10:16:00.000Z"],
+  ])(
+    "lets a heartbeat with %s lapse at its acquisition expiry",
+    (_name, updatedAt) => {
+      const comments = compactComments();
+      comments[1]!.updatedAt = updatedAt;
+      expectLapsedAtAcquisition(comments);
+    },
+  );
+
+  it("lets a first heartbeat posted beyond clock skew lapse at its acquisition expiry", () => {
     const comments = compactComments();
-    comments[1]!.body = comments[1]!.body.replace(
-      '"previousExpiresAt":"2026-08-19T10:16:00.000Z"',
-      '"previousExpiresAt":"2026-08-19T10:14:00.000Z"',
-    );
-    expect(() => resolve(comments)).toThrow(/heartbeat/);
+    comments[1]!.createdAt = "2026-08-19T10:02:00.000Z";
+    comments[1]!.updatedAt = "2026-08-19T10:02:00.000Z";
+    comments[1]!.body = encodeArtifact("claim", {
+      ...heartbeat(),
+      createdAt: "2026-08-19T10:01:00.000Z",
+      renewedAt: "2026-08-19T10:01:00.000Z",
+      previousExpiresAt: "2026-08-19T10:15:00.000Z",
+      expiresAt: "2026-08-19T10:16:00.000Z",
+      renewalCount: 1,
+    });
+    expect(resolve(comments, "2026-08-19T10:05:00.000Z").live).toEqual([
+      expect.objectContaining({
+        expiresAt: "2026-08-19T10:15:00.000Z",
+        heartbeatOutsideWindow: true,
+      }),
+    ]);
+    expectLapsedAtAcquisition(comments);
+  });
+
+  it("lets a heartbeat renewed only after the preceding window closed lapse", () => {
+    const comments = compactComments();
+    comments[1]!.updatedAt = "2026-08-19T10:16:00.000Z";
+    comments[1]!.body = encodeArtifact("claim", {
+      ...heartbeat(),
+      renewedAt: "2026-08-19T10:16:00.000Z",
+      expiresAt: "2026-08-19T10:31:00.000Z",
+    });
+    expectLapsedAtAcquisition(comments);
   });
 
   it.each([
@@ -606,7 +703,7 @@ describe("lane claim resolution", () => {
     expect(() => resolve(comments)).toThrow(/acquisition window/);
   });
 
-  it("refuses a heartbeat first created after the acquisition lapsed", () => {
+  it("does not let a heartbeat first created after the acquisition lapsed revive it", () => {
     const comments = compactComments();
     comments[1]!.createdAt = "2026-08-19T10:16:00.000Z";
     comments[1]!.updatedAt = "2026-08-19T10:17:00.000Z";
@@ -617,7 +714,7 @@ describe("lane claim resolution", () => {
       previousExpiresAt: "2026-08-19T10:18:00.000Z",
       expiresAt: "2026-08-19T10:32:00.000Z",
     });
-    expect(() => resolve(comments)).toThrow(/acquisition window/);
+    expectLapsedAtAcquisition(comments);
   });
 
   it("validates the compact record version and counters strictly", () => {

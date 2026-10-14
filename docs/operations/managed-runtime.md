@@ -27,8 +27,14 @@ Acquisition age and comment ID, not heartbeat edit time, determine the winner.
 
 Release remains a separate terminal record: an in-flight heartbeat cannot undo it.
 Renewal re-reads the winner before writing, refuses lapsed or non-advancing windows, checks the expected body before replacing a heartbeat, and verifies the winner, exact renewed window, and complete snapshot afterward.
-GitHub comment replacement is not an atomic compare-and-swap; identical simultaneous replacements coalesce, while conflicting read-back or duplicate first-heartbeat comments fail closed, rather than selecting a snapshot arbitrarily.
-Renew well before expiry: a GitHub write arriving after the preceding window closes is invalid even if its client timestamp was earlier.
+GitHub comment replacement is not an atomic compare-and-swap; identical simultaneous replacements coalesce, and conflicting read-back reports `UNKNOWN`.
+If simultaneous first renewals post duplicate heartbeat comments, the lowest comment ID is the token's only heartbeat and later duplicates never extend the claim.
+Renew well before expiry.
+A heartbeat stored outside its window does not extend the claim.
+This covers a GitHub write arriving after the preceding window closes and a GitHub timestamp more than the allowed clock skew from the client timestamp.
+The claim keeps its acquisition window and lapses when that window closes, so status, release, and takeover keep working.
+`claim status` marks such a claim with `heartbeatOutsideWindow`, and the renewal that wrote it reports `STALE`.
+A later renewal that lands in time while the acquisition window is still live extends the claim again, unless the heartbeat comment itself was created outside the allowed clock skew.
 
 Existing version-2 append-only acquisition, renewal, and release comments remain readable and are neither edited nor deleted.
 The next renewal of a live legacy token creates a version-3 heartbeat anchored to its first acquisition; subsequent renewals replace only that heartbeat.

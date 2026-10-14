@@ -33,6 +33,11 @@ export interface LiveClaim {
   commentId: number;
   renewalCommentId?: number;
   renewalCount?: number;
+  /**
+   * The heartbeat snapshot was stored outside the window it claims to
+   * continue, so the claim keeps only its acquisition window.
+   */
+  heartbeatOutsideWindow?: true;
 }
 
 function timestamp(value: string, field: string): number {
@@ -70,7 +75,11 @@ export function resolveClaimState(
 ): ClaimState {
   const trusted = new Set(config.roles.builders);
   const nowMs = now.getTime();
-  const records: Array<{ comment: GitHubComment; record: ClaimRecord }> = [];
+  const records: Array<{
+    comment: GitHubComment;
+    record: ClaimRecord;
+    outsideWindow: boolean;
+  }> = [];
   for (const comment of comments) {
     if (!comment.body.includes("<!-- agent-pipeline:claim:v1\n")) continue;
     if (!trusted.has(comment.author)) continue;
@@ -92,7 +101,8 @@ export function resolveClaimState(
     const expires = timestamp(parsed.expiresAt, "expiresAt");
     const githubCreated = timestamp(comment.createdAt, "GitHub createdAt");
     const skewMs = config.issuePolicy.maxClockSkewSeconds * 1_000;
-    if (Math.abs(created - githubCreated) > skewMs) {
+    const createdOutsideSkew = Math.abs(created - githubCreated) > skewMs;
+    if (createdOutsideSkew && parsed.action !== "renew") {
       throw new OutcomeError(
         "MALFORMED",
         "Trusted claim marker timestamp does not match GitHub",
@@ -106,6 +116,7 @@ export function resolveClaimState(
     }
     const ttlMs = config.issuePolicy.claimTtlSeconds * 1_000;
     let windowStart = created;
+    let outsideWindow = false;
     if (parsed.action === "renew") {
       windowStart = timestamp(parsed.renewedAt, "renewedAt");
       const previousExpires = timestamp(
@@ -120,19 +131,24 @@ export function resolveClaimState(
       }
       const githubUpdated = timestamp(comment.updatedAt, "GitHub updatedAt");
       if (
-        windowStart < created ||
-        windowStart >= previousExpires ||
         expires <= previousExpires ||
         githubUpdated < githubCreated ||
-        githubUpdated >= previousExpires ||
-        githubUpdated > nowMs + skewMs ||
-        Math.abs(windowStart - githubUpdated) > skewMs
+        githubUpdated > nowMs + skewMs
       ) {
         throw new OutcomeError(
           "MALFORMED",
           "Trusted claim heartbeat window or timestamp is invalid",
         );
       }
+      // Latency and clock skew can land a genuine renewal outside its window.
+      // Such a snapshot must not extend the claim, but it must not make the
+      // whole issue unreadable either, or no lane could recover or take over.
+      outsideWindow =
+        createdOutsideSkew ||
+        windowStart < created ||
+        windowStart >= previousExpires ||
+        githubUpdated >= previousExpires ||
+        Math.abs(windowStart - githubUpdated) > skewMs;
     }
     if (expires <= windowStart || expires - windowStart > ttlMs) {
       throw new OutcomeError(
@@ -140,7 +156,17 @@ export function resolveClaimState(
         "Trusted claim marker TTL is invalid",
       );
     }
-    records.push({ comment, record: parsed });
+    records.push({ comment, record: parsed, outsideWindow });
+  }
+  // Simultaneous first renewals can each post a heartbeat. The lowest comment
+  // ID is the token's only heartbeat; later duplicates never extend the claim.
+  const heartbeatIds = new Map<string, number>();
+  for (const { comment, record } of records) {
+    if (record.action !== "renew") continue;
+    const current = heartbeatIds.get(record.tokenNonce);
+    if (current === undefined || comment.id < current) {
+      heartbeatIds.set(record.tokenNonce, comment.id);
+    }
   }
   records.sort(
     (left, right) =>
@@ -149,7 +175,7 @@ export function resolveClaimState(
       left.comment.id - right.comment.id,
   );
   const acquisitions = new Map<string, LiveClaim>();
-  const heartbeats = new Map<string, number>();
+  const lateHeartbeats = new Set<number>();
   const releases = new Map<
     string,
     { comment: GitHubComment; record: ClaimRecord }
@@ -187,26 +213,24 @@ export function resolveClaimState(
           "Claim heartbeat lacks its original acquisition",
         );
       }
+      if (heartbeatIds.get(record.tokenNonce) !== comment.id) continue;
       if (
-        timestamp(comment.createdAt, "GitHub createdAt") >=
-          timestamp(existing.expiresAt, "expiresAt") ||
-        (record.renewalCount === 1 &&
-          (timestamp(record.renewedAt, "renewedAt") !==
-            timestamp(record.createdAt, "createdAt") ||
-            record.previousExpiresAt !== existing.expiresAt))
+        record.renewalCount === 1 &&
+        (timestamp(record.renewedAt, "renewedAt") !==
+          timestamp(record.createdAt, "createdAt") ||
+          record.previousExpiresAt !== existing.expiresAt)
       ) {
         throw new OutcomeError(
           "MALFORMED",
           "Claim heartbeat does not continue its acquisition window",
         );
       }
-      if (heartbeats.has(record.tokenNonce)) {
-        throw new OutcomeError(
-          "CONFLICT",
-          "Multiple heartbeat comments exist for one claim token",
-        );
+      if (
+        timestamp(comment.createdAt, "GitHub createdAt") >=
+        timestamp(existing.expiresAt, "expiresAt")
+      ) {
+        lateHeartbeats.add(comment.id);
       }
-      heartbeats.set(record.tokenNonce, comment.id);
     } else {
       releases.set(record.tokenNonce, { comment, record });
     }
@@ -214,8 +238,13 @@ export function resolveClaimState(
   // Heartbeat edits must not change acquisition priority or undo an immutable
   // release, including when an in-flight renewal finishes after the release.
   const active = new Map(acquisitions);
-  for (const { comment, record } of records) {
-    if (record.action !== "renew") continue;
+  for (const { comment, record, outsideWindow } of records) {
+    if (
+      record.action !== "renew" ||
+      heartbeatIds.get(record.tokenNonce) !== comment.id
+    ) {
+      continue;
+    }
     const acquisition = acquisitions.get(record.tokenNonce)!;
     if (
       timestamp(record.previousExpiresAt, "previousExpiresAt") <
@@ -226,11 +255,13 @@ export function resolveClaimState(
         "Claim heartbeat precedes a later acquisition window",
       );
     }
+    const extending = !outsideWindow && !lateHeartbeats.has(comment.id);
     active.set(record.tokenNonce, {
       ...acquisition,
-      expiresAt: record.expiresAt,
+      expiresAt: extending ? record.expiresAt : acquisition.expiresAt,
       renewalCommentId: comment.id,
       renewalCount: record.renewalCount,
+      ...(extending ? {} : { heartbeatOutsideWindow: true as const }),
     });
   }
   const released: ClaimState["released"] = [];

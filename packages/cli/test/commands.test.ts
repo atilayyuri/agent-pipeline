@@ -1616,7 +1616,38 @@ describe("compact claim lifecycle commands", () => {
     expect(f.comments).toHaveLength(2);
   });
 
-  it("fails closed when a heartbeat write arrives after the prior expiry", async () => {
+  async function expectTakeoverAfterLapse(
+    f: Awaited<ReturnType<typeof fixture>>,
+  ) {
+    await expect(f.run("status")).resolves.toMatchObject({
+      data: { abandoned: true, lapsed: [{ laneNonce: lane }] },
+    });
+    await expect(f.run("renew")).rejects.toMatchObject({
+      outcome: { code: "UNAUTHORIZED" },
+    });
+    await expect(f.run("release")).rejects.toMatchObject({
+      outcome: { code: "UNAUTHORIZED" },
+    });
+    await expect(f.run("acquire", otherLane)).resolves.toMatchObject({
+      ok: true,
+    });
+    expect(f.state().live).toMatchObject([{ laneNonce: otherLane }]);
+    f.advance(60);
+    await expect(f.run("renew", otherLane)).resolves.toMatchObject({
+      ok: true,
+      data: { claim: { laneNonce: otherLane, renewalCount: 1 } },
+    });
+    await expect(f.run("release", otherLane)).resolves.toMatchObject({
+      ok: true,
+    });
+    expect(f.state()).toMatchObject({
+      live: [],
+      lapsed: [{ laneNonce: lane, heartbeatOutsideWindow: true }],
+      released: [{ laneNonce: otherLane }],
+    });
+  }
+
+  it("lets a heartbeat write that arrives after the prior expiry lapse without breaking the issue", async () => {
     const f = await fixture();
     await f.run("acquire");
     f.advance(60);
@@ -1624,10 +1655,69 @@ describe("compact claim lifecycle commands", () => {
     f.advance(60);
     f.hooks.beforePatch = () => f.advance(900);
     await expect(f.run("renew")).rejects.toMatchObject({
-      outcome: { code: "MALFORMED" },
+      outcome: { code: "STALE" },
     });
+    delete f.hooks.beforePatch;
     expect(f.comments).toHaveLength(2);
-    expect(() => f.state()).toThrow(/heartbeat/);
+    expect(f.state().lapsed).toMatchObject([
+      {
+        laneNonce: lane,
+        renewalCommentId: 2,
+        expiresAt: "2026-08-19T10:15:00.000Z",
+        heartbeatOutsideWindow: true,
+      },
+    ]);
+    await expectTakeoverAfterLapse(f);
+  });
+
+  it("lets a first heartbeat posted beyond clock skew lapse without breaking the issue", async () => {
+    const f = await fixture();
+    await f.run("acquire");
+    f.advance(60);
+    let delayed = false;
+    const slowPost = new RoutingRunner((request) => {
+      if (!delayed && request.args?.includes("POST")) {
+        delayed = true;
+        f.advance(60);
+      }
+      return f.runner.run(request);
+    });
+    await expect(f.run("renew", lane, [], slowPost)).rejects.toMatchObject({
+      outcome: { code: "STALE" },
+    });
+    expect(f.state().live).toMatchObject([
+      {
+        laneNonce: lane,
+        expiresAt: "2026-08-19T10:15:00.000Z",
+        heartbeatOutsideWindow: true,
+      },
+    ]);
+    f.advance(900);
+    await expectTakeoverAfterLapse(f);
+  });
+
+  it("recovers the claim window when a later renewal lands in time", async () => {
+    const f = await fixture();
+    await f.run("acquire");
+    f.advance(60);
+    await f.run("renew");
+    f.advance(60);
+    f.hooks.beforePatch = () => f.advance(60);
+    await expect(f.run("renew")).rejects.toMatchObject({
+      outcome: { code: "STALE" },
+    });
+    delete f.hooks.beforePatch;
+    expect(f.state().live).toMatchObject([
+      { expiresAt: "2026-08-19T10:15:00.000Z", heartbeatOutsideWindow: true },
+    ]);
+    f.advance(60);
+    await expect(f.run("renew")).resolves.toMatchObject({
+      data: {
+        claim: { renewalCommentId: 2, expiresAt: "2026-08-19T10:19:00.000Z" },
+      },
+    });
+    expect(f.state().live[0]).not.toHaveProperty("heartbeatOutsideWindow");
+    expect(f.comments).toHaveLength(2);
   });
 
   async function concurrent(
@@ -1741,16 +1831,60 @@ describe("compact claim lifecycle commands", () => {
     expect(f.comments).toHaveLength(count);
   });
 
-  it("fails closed when simultaneous first renewals create duplicate heartbeat snapshots", async () => {
+  it("resolves identical simultaneous first renewals to the lowest heartbeat comment", async () => {
     const f = await fixture();
     await f.run("acquire");
     f.advance(60);
     const outcomes = await concurrent(f, "renew", [lane, lane]);
     expect(outcomes).toMatchObject([
-      { status: "rejected", reason: { outcome: { code: "CONFLICT" } } },
-      { status: "rejected", reason: { outcome: { code: "CONFLICT" } } },
+      { status: "fulfilled", value: { ok: true } },
+      { status: "fulfilled", value: { ok: true } },
     ]);
-    expect(() => f.state()).toThrow(/Multiple heartbeat/);
+    expect(f.comments).toHaveLength(3);
+    expect(f.state().live).toMatchObject([
+      { laneNonce: lane, renewalCommentId: 2, renewalCount: 1 },
+    ]);
+    f.advance(60);
+    await expect(f.run("renew")).resolves.toMatchObject({
+      data: { claim: { renewalCommentId: 2, renewalCount: 2 } },
+    });
+    expect(f.comments).toHaveLength(3);
+    await expect(f.run("status")).resolves.toMatchObject({
+      data: { winner: { laneNonce: lane }, abandoned: false },
+    });
+    await expect(f.run("release")).resolves.toMatchObject({ ok: true });
+    await expect(f.run("acquire", otherLane)).resolves.toMatchObject({
+      ok: true,
+    });
+    expect(f.state().live).toMatchObject([{ laneNonce: otherLane }]);
+  });
+
+  it("reports the losing duplicate first renewal as unknown and keeps the issue usable", async () => {
+    const f = await fixture();
+    await f.run("acquire");
+    f.advance(60);
+    const outcomes = await concurrent(
+      f,
+      "renew",
+      [lane, lane],
+      commentListRequest,
+      [0, 500],
+    );
+    expect(
+      outcomes.filter((outcome) => outcome.status === "fulfilled"),
+    ).toHaveLength(1);
+    expect(
+      outcomes.find((outcome) => outcome.status === "rejected"),
+    ).toMatchObject({ reason: { outcome: { code: "UNKNOWN" } } });
+    expect(f.comments).toHaveLength(3);
+    expect(f.state().live).toMatchObject([
+      { laneNonce: lane, renewalCommentId: 2, renewalCount: 1 },
+    ]);
+    await expect(f.run("release")).resolves.toMatchObject({ ok: true });
+    await expect(f.run("acquire", otherLane)).resolves.toMatchObject({
+      ok: true,
+    });
+    expect(f.state().live).toMatchObject([{ laneNonce: otherLane }]);
   });
 });
 

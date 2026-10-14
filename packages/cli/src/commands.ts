@@ -1710,14 +1710,36 @@ async function claimOperation(
       );
     }
     const renewedComments = await githubAdapter.listIssueComments(issueNumber);
-    const renewed = resolveLiveClaims(
+    const renewedState = resolveClaimState(
       renewedComments,
       issueNumber,
       policy.config,
       policy.commitSha,
       policy.configDigest,
       commandContext.clock.now(),
-    )[0];
+    );
+    const stored = [...renewedState.live, ...renewedState.lapsed].find(
+      (claim) => claim.tokenNonce === own.tokenNonce,
+    );
+    if (
+      stored?.heartbeatOutsideWindow === true &&
+      renewedComments.some(
+        (comment) =>
+          comment.id === stored.renewalCommentId &&
+          comment.author === actor &&
+          comment.body === body,
+      )
+    ) {
+      throw new OutcomeError(
+        "STALE",
+        "Renewal was stored outside the claim window and did not extend it",
+        {
+          remedy:
+            "Renew again while the claim is live, or acquire again once it lapses",
+        },
+      );
+    }
+    const renewed = renewedState.live[0];
     if (
       renewed?.tokenNonce !== own.tokenNonce ||
       renewed.expiresAt !== renewal.expiresAt ||

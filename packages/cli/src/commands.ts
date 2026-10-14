@@ -2215,6 +2215,11 @@ async function commandBuildPrepare(
   }
   const state = await worktreeSetupState(commandContext, ready);
   if (!state.prepared) {
+    // A managed dirty resume keeps its uncommitted builder changes; setup
+    // must leave them byte-for-byte unchanged instead of leaving a clean tree.
+    const dirtyFingerprint = (await commandContext.git.isClean())
+      ? undefined
+      : await commandContext.git.worktreeFingerprint();
     const result = await commandContext.runner.run({
       command: setup.run[0]!,
       args: setup.run.slice(1),
@@ -2240,7 +2245,16 @@ async function commandBuildPrepare(
         },
       );
     }
-    await commandContext.git.assertClean();
+    if (dirtyFingerprint === undefined) {
+      await commandContext.git.assertClean();
+    } else if (
+      (await commandContext.git.worktreeFingerprint()) !== dirtyFingerprint
+    ) {
+      throw new OutcomeError(
+        "DIRTY",
+        "Worktree setup changed the resumed builder changes",
+      );
+    }
     if ((await commandContext.git.headSha()) !== ready.sha) {
       throw new OutcomeError(
         "STALE",

@@ -341,7 +341,7 @@ agent-pipeline operate recover --issue 12
 Inspection does not dispatch, rerun, or merge.
 Recovery is explicit and refuses ambiguous or still-active ownership.
 Local metadata assists resumption but cannot prove a GitHub claim or authorize a merge.
-These commands do not implement scheduled cross-project notifications or durable announcement deduplication.
+These commands do not notify anyone; the sweep below does.
 
 ### Base-merge conflicts
 
@@ -368,6 +368,73 @@ To rebuild such an issue on a fresh branch:
 2. Park the issue, then return it with `triage approve --issue <n> --state ready-for-agent`.
 3. Let the old lane claim expire or release it.
 4. Remove the old managed worktree with `git worktree remove`, and delete its record `.git/agent-pipeline/lanes/<n>.json`, so the next managed lane creates a new branch.
+
+### Sweeping for stranded lanes
+
+`agent-pipeline sweep` reads every registered project, or only `--project OWNER/NAME`, and reports two kinds of stranded lane:
+
+- An in-flight or available lane whose latest claim lapsed and that has no live claim.
+- A parked lane whose latest `status:parked` label event is at least `sweep.parkedAfterDays` days old (default 7), or `--parked-days N` for one run.
+
+A parked lane with no `status:parked` label event is reported without `parkedSince` rather than treated as fresh.
+The sweep reports and never acts: it does not merge, rerun, dispatch, relabel, or comment.
+
+Its only write is a local record of strandings it has announced.
+The record lives at `$AGENT_PIPELINE_STATE_HOME/sweep.json`, else `$XDG_STATE_HOME/agent-pipeline/sweep.json`, else `~/.local/state/agent-pipeline/sweep.json`.
+`data.announcements` lists strandings no earlier run reported.
+`data.stranded` lists every current stranding with the time it was first announced.
+A lane that recovers is dropped from the record, so a later claim lapse or a later parking is announced again.
+A project the sweep cannot read appears under `data.unreachable` on every run and is never reported as clean.
+Its earlier announcements stay recorded, so they are not repeated once it is readable again.
+`--dry-run` reports without recording.
+Managed role workers cannot run the sweep, because a worker's sweep would mark strandings announced before the operator saw them.
+
+The command is not a daemon.
+Schedule it under the operator's own GitHub CLI login.
+A project whose auth profile reads its token from an environment variable needs that variable in the scheduled job too; without it, the sweep reports the project as unreachable.
+This wrapper prints only when there is a new stranding or an unreadable project, so a cron mail or log stays quiet otherwise.
+Set `PATH` to wherever `agent-pipeline`, `gh`, and `jq` are installed, because cron and launchd start with a minimal one:
+
+```sh
+#!/bin/sh
+PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+out=$(agent-pipeline sweep) || { printf '%s\n' "$out"; exit 1; }
+printf '%s\n' "$out" |
+  jq -e '.data.announcements + .data.unreachable | length > 0' >/dev/null &&
+  printf '%s\n' "$out"
+exit 0
+```
+
+With cron, run it hourly:
+
+```text
+0 * * * * $HOME/bin/agent-pipeline-sweep
+```
+
+On macOS, a LaunchAgent at `~/Library/LaunchAgents/net.agent-pipeline.sweep.plist` runs it hourly and appends to a log:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>net.agent-pipeline.sweep</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/you/bin/agent-pipeline-sweep</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>3600</integer>
+  <key>StandardOutPath</key>
+  <string>/Users/you/Library/Logs/agent-pipeline-sweep.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/you/Library/Logs/agent-pipeline-sweep.log</string>
+</dict>
+</plist>
+```
+
+Load it with `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/net.agent-pipeline.sweep.plist`.
 
 ## Installing integrations
 

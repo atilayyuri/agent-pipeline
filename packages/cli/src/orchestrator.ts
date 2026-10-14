@@ -85,11 +85,75 @@ function planned(message: string, data: unknown): Outcome {
   return success(`${message} (dry run)`, data);
 }
 
-function reasonOf(error: unknown): string {
+export function reasonOf(error: unknown): string {
   if (error instanceof OutcomeError) {
     return `${error.outcome.code}: ${error.outcome.message}`;
   }
   return error instanceof Error ? error.message : String(error);
+}
+
+export interface ProjectTarget {
+  repository: string;
+  initiative?: string;
+}
+
+/**
+ * Which repositories a cross-project read covers: the one named, else the
+ * registry, else the local origin. Shared so every cross-project verb reads
+ * the same population.
+ */
+export async function resolveProjectTargets(
+  commandContext: OrchestratorContext,
+  requested: string | undefined,
+  userConfig: UserConfig | undefined,
+): Promise<ProjectTarget[]> {
+  if (requested !== undefined) {
+    const registered = userConfig && findProject(userConfig, requested);
+    return [
+      {
+        repository: requested,
+        ...(registered?.initiative === undefined
+          ? {}
+          : { initiative: registered.initiative }),
+      },
+    ];
+  }
+  if (userConfig !== undefined && userConfig.projects.length > 0) {
+    return userConfig.projects.map((project) => ({
+      repository: project.repository,
+      ...(project.initiative === undefined
+        ? {}
+        : { initiative: project.initiative }),
+    }));
+  }
+  const local = await commandContext.git.remoteRepository();
+  if (local === undefined) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "No project registry and no GitHub origin remote to fall back on",
+      {
+        remedy:
+          "Register projects in the user configuration, or run inside a repository with a GitHub origin",
+      },
+    );
+  }
+  return [{ repository: local }];
+}
+
+export async function readLaneClaims(
+  adapter: GitHubAdapter,
+  issue: number,
+  policy: TrustedPolicy,
+  now: Date,
+) {
+  return resolveClaimState(
+    await adapter.listIssueComments(issue),
+    issue,
+    policy.config,
+    policy.commitSha,
+    policy.configDigest,
+    now,
+  );
 }
 
 /**
@@ -125,39 +189,11 @@ export async function commandBoard(
   }
 
   const userConfig = (await loadUserConfig(commandContext.environment))?.config;
-  const requested = option(parsed, "project");
-  let targets: { repository: string; initiative?: string }[];
-  if (requested !== undefined) {
-    const registered = userConfig && findProject(userConfig, requested);
-    targets = [
-      {
-        repository: requested,
-        ...(registered?.initiative === undefined
-          ? {}
-          : { initiative: registered.initiative }),
-      },
-    ];
-  } else if (userConfig !== undefined && userConfig.projects.length > 0) {
-    targets = userConfig.projects.map((project) => ({
-      repository: project.repository,
-      ...(project.initiative === undefined
-        ? {}
-        : { initiative: project.initiative }),
-    }));
-  } else {
-    const local = await commandContext.git.remoteRepository();
-    if (local === undefined) {
-      throw new OutcomeError(
-        "BLOCKED",
-        "No project registry and no GitHub origin remote to fall back on",
-        {
-          remedy:
-            "Register projects in the user configuration, or run inside a repository with a GitHub origin",
-        },
-      );
-    }
-    targets = [{ repository: local }];
-  }
+  const targets = await resolveProjectTargets(
+    commandContext,
+    option(parsed, "project"),
+    userConfig,
+  );
 
   const projects: BoardProject[] = [];
   const unreachable: BoardUnreachable[] = [];
@@ -189,12 +225,10 @@ export async function commandBoard(
           // a claim is worth an extra read per lane, and the policy behind it is
           // fetched once per project rather than once per lane.
           resolvedPolicy ??= await policy();
-          const state = resolveClaimState(
-            await adapter.listIssueComments(resource.number),
+          const state = await readLaneClaims(
+            adapter,
             resource.number,
-            resolvedPolicy.config,
-            resolvedPolicy.commitSha,
-            resolvedPolicy.configDigest,
+            resolvedPolicy,
             commandContext.clock.now(),
           );
           lane.claim =

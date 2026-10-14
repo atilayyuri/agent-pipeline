@@ -53,6 +53,7 @@ import {
   type BoardAccess,
   type OrchestratorGitHub,
 } from "./orchestrator.js";
+import { commandSweep } from "./sweep.js";
 import {
   configToYaml,
   createDefaultConfig,
@@ -4430,6 +4431,17 @@ export async function executeCommand(
   }
   parsed.positionals = [];
   const commandContext = context(environment);
+  const boardAccess = (repository: string): Promise<BoardAccess> => {
+    const adapter = new GitHubAdapter(
+      commandContext.runner,
+      repository,
+      commandContext.cwd,
+    );
+    return Promise.resolve({
+      adapter,
+      policy: () => resolveDefaultPolicy(adapter),
+    });
+  };
 
   if (group === "init" && second === undefined)
     return await commandInit(commandContext, parsed);
@@ -4441,21 +4453,10 @@ export async function executeCommand(
   if (group === "board" && second === undefined) {
     // The adapter scopes every call by API path rather than by cwd, so one
     // process can read many repositories without changing directory.
-    return await commandBoard(
-      commandContext,
-      parsed,
-      (repository): Promise<BoardAccess> => {
-        const adapter = new GitHubAdapter(
-          commandContext.runner,
-          repository,
-          commandContext.cwd,
-        );
-        return Promise.resolve({
-          adapter,
-          policy: () => resolveDefaultPolicy(adapter),
-        });
-      },
-    );
+    return await commandBoard(commandContext, parsed, boardAccess);
+  }
+  if (group === "sweep" && second === undefined) {
+    return await commandSweep(commandContext, parsed, boardAccess);
   }
   if (
     group === "decide" &&

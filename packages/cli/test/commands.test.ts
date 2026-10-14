@@ -153,6 +153,30 @@ function evidence(config: PipelineConfig, sha = headSha) {
   });
 }
 
+function pullRequestCommits(commitActors: readonly string[]) {
+  const shas = [
+    ...commitActors.map((_, index) =>
+      (index + 1).toString(16).padStart(40, "c"),
+    ),
+    headSha,
+  ];
+  const identity = (name: string) => ({ name, email: `${name}@example.com` });
+  return shas.map((sha, index) => {
+    const login = commitActors[index];
+    return {
+      sha,
+      parents: [{ sha: index === 0 ? baseSha : shas[index - 1]! }],
+      commit: {
+        author: identity(login ?? "head"),
+        committer: identity(login ?? "head"),
+        message: `Commit ${index + 1}\n\nBody`,
+      },
+      author: login === undefined ? null : { login },
+      committer: login === undefined ? null : { login },
+    };
+  });
+}
+
 function shipRunner(
   config: PipelineConfig,
   currentActor = "shipper",
@@ -356,14 +380,7 @@ function shipRunner(
       joined ===
       "api --paginate --slurp repos/owner/repo/pulls/7/commits?per_page=100"
     ) {
-      return result(
-        JSON.stringify([
-          commitActors.map((login) => ({
-            author: { login },
-            committer: { login },
-          })),
-        ]),
-      );
+      return result(JSON.stringify([pullRequestCommits(commitActors)]));
     }
     if (args[0] === "api" && args[1] === "graphql") {
       const query =
@@ -3206,6 +3223,81 @@ describe("release-blocking command integrity", () => {
       "utf8",
     );
     expect(trivialBytes).toBeLessThan(fullBytes);
+  });
+});
+
+describe("review scope commit history", () => {
+  const commitsEndpoint =
+    "api --paginate --slurp repos/owner/repo/pulls/7/commits?per_page=100";
+  const scopeWithCommits = async (name: string, commits?: unknown[]) => {
+    const root = await workspace(name);
+    directories.push(root);
+    const { runner } = shipRunner(policyConfig(), "reviewer");
+    const routed =
+      commits === undefined
+        ? runner
+        : new RoutingRunner((request) =>
+            (request.args ?? []).join(" ") === commitsEndpoint
+              ? result(JSON.stringify([commits]))
+              : runner.run(request),
+          );
+    return executeCommand(["review", "scope", "--pr", "7"], {
+      cwd: root,
+      runner: routed,
+    });
+  };
+
+  it("returns the PR commits oldest first, ending at the reviewed head", async () => {
+    const outcome = await scopeWithCommits("review-scope-commits");
+    expect(outcome).toMatchObject({
+      data: {
+        commits: [
+          {
+            sha: headSha,
+            parents: [baseSha],
+            author: { name: "head", email: "head@example.com", login: null },
+            committer: { name: "head", email: "head@example.com", login: null },
+            subject: "Commit 1",
+          },
+        ],
+      },
+    });
+  });
+
+  it("fails closed when the commit history is empty", async () => {
+    await expect(
+      scopeWithCommits("review-scope-commits-empty", []),
+    ).rejects.toMatchObject({
+      outcome: { code: "MALFORMED", data: { count: 0 } },
+    });
+  });
+
+  it("fails closed when the history may be truncated at the GitHub limit", async () => {
+    const commits = pullRequestCommits(
+      Array.from({ length: 249 }, (_, index) => `author-${index}`),
+    );
+    expect(commits).toHaveLength(250);
+    await expect(
+      scopeWithCommits("review-scope-commits-truncated", commits),
+    ).rejects.toMatchObject({
+      outcome: { code: "MALFORMED", data: { count: 250, max: 249 } },
+    });
+  });
+
+  it("fails closed when the history does not end at the reviewed head", async () => {
+    const commits = pullRequestCommits(["builder"]).slice(0, 1);
+    await expect(
+      scopeWithCommits("review-scope-commits-moved", commits),
+    ).rejects.toMatchObject({ outcome: { code: "STALE" } });
+  });
+
+  it("fails closed when a commit entry is malformed", async () => {
+    const [head] = pullRequestCommits([]);
+    await expect(
+      scopeWithCommits("review-scope-commits-malformed", [
+        { ...head, commit: { message: "No identity" } },
+      ]),
+    ).rejects.toMatchObject({ outcome: { code: "MALFORMED" } });
   });
 });
 

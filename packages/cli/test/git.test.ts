@@ -4,6 +4,33 @@ import { FakeProcessRunner } from "../src/process.js";
 import { result } from "./helpers.js";
 
 describe("Git authentication purpose", () => {
+  it("inventories tracked, untracked and ignored worktree files for formatter scope checks", async () => {
+    const runner = new FakeProcessRunner([
+      result(" leading.txt\0src/main.ts\0ignored/cache.txt\0src/main.ts\0"),
+    ]);
+    expect(await new GitAdapter(runner, ".").worktreePaths()).toEqual([
+      " leading.txt",
+      "ignored/cache.txt",
+      "src/main.ts",
+    ]);
+    expect(runner.requests[0]).toMatchObject({
+      command: "git",
+      args: ["ls-files", "--cached", "--others", "--full-name", "-z"],
+    });
+    expect(runner.requests[0]?.githubAuth).toBeUndefined();
+  });
+
+  it("preserves leading whitespace in scoped dirty file inventories", async () => {
+    const runner = new FakeProcessRunner([
+      result(" tracked.txt\0"),
+      result(" untracked.txt\0"),
+    ]);
+    expect(await new GitAdapter(runner, ".").dirtyPaths()).toEqual([
+      " tracked.txt",
+      " untracked.txt",
+    ]);
+  });
+
   it("fetches only an exact trusted base with an explicit transport marker", async () => {
     const sha = "c".repeat(40);
     const runner = new FakeProcessRunner([result(), result(sha)]);

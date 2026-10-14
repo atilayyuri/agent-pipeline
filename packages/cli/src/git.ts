@@ -32,7 +32,7 @@ export class GitAdapter {
         stderr: result.stderr.trim(),
       });
     }
-    return result.stdout.trim();
+    return args.includes("-z") ? result.stdout : result.stdout.trim();
   }
 
   async root(): Promise<string> {
@@ -144,6 +144,20 @@ export class GitAdapter {
     return [
       ...new Set(`${tracked}\0${untracked}`.split("\0").filter(Boolean)),
     ].sort();
+  }
+
+  async worktreePaths(): Promise<string[]> {
+    // `git ls-files --others` without --exclude-standard, -x or -X also lists
+    // ignored files. That is deliberate: formatter writes to ignored files must
+    // fail the scope check, so do not add exclude flags here.
+    const output = await this.execute([
+      "ls-files",
+      "--cached",
+      "--others",
+      "--full-name",
+      "-z",
+    ]);
+    return [...new Set(output.split("\0").filter(Boolean))].sort();
   }
 
   async worktreeFingerprint(): Promise<string> {

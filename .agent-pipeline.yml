@@ -20,6 +20,9 @@ worktreeSetup:
     - pnpm-workspace.yaml
     - "packages/*/package.json"
   timeoutSeconds: 900
+formatOnCommit:
+  run: [pnpm, exec, prettier, --write, --ignore-unknown]
+  timeoutSeconds: 120
 reviews:
   namespaces:
     - name: general

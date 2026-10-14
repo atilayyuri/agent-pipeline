@@ -3,6 +3,17 @@ import { OutcomeError } from "./outcome.js";
 import type { ProcessRunner } from "./process.js";
 
 const actorSchema = z.object({ login: z.string().min(1) }).passthrough();
+// GitHub's pull request commits endpoint lists at most 250 commits, so a full
+// page of 250 cannot prove the history reaches the reviewed head.
+const maxPullRequestCommits = 250;
+
+export type ReviewCommit = {
+  sha: string;
+  parents: string[];
+  author: { name: string; email: string; login: string | null };
+  committer: { name: string; email: string; login: string | null };
+  subject: string;
+};
 const labelSchema = z.union([
   z.string(),
   z.object({ name: z.string().min(1) }).passthrough(),
@@ -865,6 +876,77 @@ export class GitHubAdapter {
           .filter((actor): actor is string => actor !== undefined),
       ),
     ];
+  }
+
+  async listPullRequestCommits(
+    number: number,
+    headSha: string,
+  ): Promise<ReviewCommit[]> {
+    const text = await this.gh([
+      "api",
+      "--paginate",
+      "--slurp",
+      `repos/${this.repository}/pulls/${number}/commits?per_page=100`,
+    ]);
+    const identity = z
+      .object({ name: z.string(), email: z.string() })
+      .passthrough();
+    const pages = this.parse(
+      z.array(
+        z.array(
+          z
+            .object({
+              sha: z.string().regex(/^[0-9a-f]{40}$/),
+              parents: z.array(
+                z
+                  .object({ sha: z.string().regex(/^[0-9a-f]{40}$/) })
+                  .passthrough(),
+              ),
+              commit: z
+                .object({
+                  author: identity,
+                  committer: identity,
+                  message: z.string(),
+                })
+                .passthrough(),
+              author: actorSchema.nullable().optional(),
+              committer: actorSchema.nullable().optional(),
+            })
+            .passthrough(),
+        ),
+      ),
+      text,
+      "pull request commits",
+    );
+    const commits = pages.flat();
+    if (commits.length === 0 || commits.length >= maxPullRequestCommits) {
+      throw new OutcomeError(
+        "MALFORMED",
+        "Pull request commit history is empty or exceeds the listable bound",
+        { count: commits.length, max: maxPullRequestCommits - 1 },
+      );
+    }
+    if (commits.at(-1)!.sha !== headSha) {
+      throw new OutcomeError(
+        "STALE",
+        "Pull request commit history does not end at the reviewed head",
+      );
+    }
+    return commits.map((commit) => ({
+      sha: commit.sha,
+      parents: commit.parents.map((parent) => parent.sha),
+      author: {
+        name: commit.commit.author.name,
+        email: commit.commit.author.email,
+        login: commit.author?.login ?? null,
+      },
+      committer: {
+        name: commit.commit.committer.name,
+        email: commit.commit.committer.email,
+        login: commit.committer?.login ?? null,
+      },
+      subject: (commit.commit.message.split("\n", 1)[0] ?? "").slice(0, 200),
+    }));
   }
 
   async mergeQueueState(

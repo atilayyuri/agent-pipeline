@@ -121,6 +121,29 @@
       ],
       "additionalProperties": false
     },
+    "formatOnCommit": {
+      "type": "object",
+      "properties": {
+        "run": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "timeoutSeconds": {
+          "default": 900,
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 86400
+        }
+      },
+      "required": [
+        "run"
+      ],
+      "additionalProperties": false
+    },
     "reviews": {
       "type": "object",
       "properties": {

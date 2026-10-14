@@ -179,7 +179,33 @@ else if (endpoint?.startsWith("repos/owner/repo/commits/")) {
     })),
   ]);
 } else if (/\/pulls\/\d+\/commits/.test(endpoint ?? "")) {
-  emit([[{ author: { login: "builder" }, committer: { login: "builder" } }]]);
+  const pr = state.prs[endpoint.split("/")[4]];
+  const log = git(
+    "log",
+    "--reverse",
+    "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B%x1e",
+    `${state.baseSha}..${pr.headSha}`,
+  );
+  emit([
+    log
+      .split("\x1e")
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+      .map((entry) => {
+        const [sha, parents, an, ae, cn, ce, message] = entry.split("\x1f");
+        return {
+          sha,
+          parents: parents.split(" ").map((parent) => ({ sha: parent })),
+          commit: {
+            author: { name: an, email: ae },
+            committer: { name: cn, email: ce },
+            message,
+          },
+          author: { login: "builder" },
+          committer: { login: "builder" },
+        };
+      }),
+  ]);
 } else if (endpoint?.includes("/pulls?")) {
   emit([Object.values(state.prs).map(prJson)]);
 } else if (/\/pulls\/\d+$/.test(endpoint ?? "")) {

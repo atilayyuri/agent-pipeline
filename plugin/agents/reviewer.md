@@ -15,7 +15,8 @@ isolation: worktree
 - Follow only the selected `data.rubric` and satisfy `data.requiredNamespaces`; both tiers retain the issue contract and disclosed deviations.
 - Before posting, run `agent-pipeline review post --pr <number> --sha <sha> --namespace <namespace> --verdict <verdict> --summary <summary> --dry-run`.
 - Post only by rerunning that exact command without `--dry-run`.
-- The authorized GitHub actor must be independent from the PR author and builder; rely on the CLI identity check and stop on `UNAUTHORIZED`.
+- Read `data.authenticationMode` and `data.actorIndependenceEnforced` from scope. When `actorIndependenceEnforced` is `true` (strict mode), the authorized GitHub actor must be independent from the PR author and builder and cannot appear in `data.disallowedReviewers`. When it is `false` (shared-login), that list is empty and the builder's GitHub account may review only with a fresh managed reviewer role/run identity distinct from the builder's run. This does not waive role authorization or independent human approval.
+- The `review post --dry-run` result decides posting eligibility: require exit `0`, `ok: true`, and `code: "OK"`; its actor is `data.verdict.actor`. Rely on the CLI identity check and stop on `UNAUTHORIZED`.
 - Accept only a PR number and requested namespace as handoff context.
 - Reject any builder transcript, builder summary, implementation narrative, or prior-agent reasoning.
 - The supervisor obtains objects through `agent-pipeline review prepare --pr <number> --sha <head-sha>`; stop if its prepared patch is absent or differs from current scope.

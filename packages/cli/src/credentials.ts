@@ -1,4 +1,5 @@
 import path from "node:path";
+import { isTransientGitHubFailure } from "./github.js";
 import { OutcomeError } from "./outcome.js";
 import type {
   ProcessRequest,
@@ -809,10 +810,18 @@ export async function validateRoleCredential(
     );
   }
   if (result.exitCode !== 0 || result.signal !== null) {
+    const detail = result.stderr.trim().slice(0, 2_000);
+    if (result.signal === null && isTransientGitHubFailure(detail)) {
+      throw new OutcomeError(
+        "TRANSIENT",
+        `Could not reach GitHub to verify the ${credential.role} credential; retry`,
+        { detail },
+      );
+    }
     throw new OutcomeError(
       "UNAUTHORIZED",
       `Could not verify the ${credential.role} credential; check ${credential.tokenEnv} and its GitHub access`,
-      { detail: result.stderr.trim().slice(0, 2_000) },
+      { detail },
     );
   }
   let identity: unknown;

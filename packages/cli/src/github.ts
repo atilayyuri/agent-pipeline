@@ -2,6 +2,10 @@ import { z } from "zod";
 import { OutcomeError } from "./outcome.js";
 import type { ProcessRunner } from "./process.js";
 
+export function isTransientGitHubFailure(detail: string): boolean {
+  return /timeout|temporar|rate limit|502|503|504/i.test(detail);
+}
+
 const actorSchema = z.object({ login: z.string().min(1) }).passthrough();
 // GitHub's pull request commits endpoint lists at most 250 commits, so a full
 // page of 250 cannot prove the history reaches the reviewed head.
@@ -254,7 +258,7 @@ export class GitHubAdapter {
     }
     if (result.exitCode !== 0) {
       const detail = result.stderr.trim().slice(0, 2_000);
-      const transient = /timeout|temporar|rate limit|502|503|504/i.test(detail);
+      const transient = isTransientGitHubFailure(detail);
       const unauthorized = /\b401\b|\b403\b|unauthorized|forbidden/i.test(
         detail,
       );

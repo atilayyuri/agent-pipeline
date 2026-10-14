@@ -1378,6 +1378,134 @@ describe("trusted evidence policy", () => {
     ).rejects.toMatchObject({ outcome: { code: "BLOCKED" } });
   });
 
+  it.each([undefined, { mode: "strict" as const }])(
+    "keeps scope and post actor exclusions consistent with authentication %j",
+    async (authentication) => {
+      const cwd = await workspace("strict-review-independence");
+      directories.push(cwd);
+      const config = policyConfig({ authentication });
+      const { runner } = shipRunner(config, "reviewer", [
+        "reviewer",
+        "other-contributor",
+        "builder",
+        "reviewer",
+      ]);
+      const scope = await executeCommand(["review", "scope", "--pr", "7"], {
+        cwd,
+        runner,
+      });
+      expect(scope).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: {
+          authenticationMode: "strict",
+          actorIndependenceEnforced: true,
+          disallowedReviewers: ["builder", "reviewer", "other-contributor"],
+        },
+      });
+      const args = [
+        "review",
+        "post",
+        "--pr",
+        "7",
+        "--sha",
+        headSha,
+        "--namespace",
+        "source",
+        "--verdict",
+        "approve",
+        "--summary",
+        "Review by a contributing actor",
+      ];
+      for (const dryRun of [true, false]) {
+        await expect(
+          executeCommand([...args, ...(dryRun ? ["--dry-run"] : [])], {
+            cwd,
+            runner,
+          }),
+        ).rejects.toMatchObject({
+          outcome: {
+            code: "UNAUTHORIZED",
+            message:
+              "Reviewer participated in claim, build, evidence, PR authorship, or commits",
+          },
+        });
+      }
+      expect(
+        runner.requests.some(
+          (request) =>
+            request.args?.includes("POST") || request.args?.includes("PATCH"),
+        ),
+      ).toBe(false);
+    },
+  );
+
+  it.each(["strict", "shared-login"] as const)(
+    "posts a permitted verdict consistently with scope in %s mode",
+    async (mode) => {
+      const cwd = await workspace(`${mode}-review-scope-post`);
+      directories.push(cwd);
+      const config = policyConfig({ authentication: { mode } });
+      const actor = mode === "shared-login" ? "builder" : "reviewer";
+      config.roles.reviewers = [actor];
+      const { runner, comments } = shipRunner(config, actor, ["builder"]);
+      const environment = {
+        AGENT_PIPELINE_ROLE: "reviewer",
+        AGENT_PIPELINE_WORKER_RUN_ID: "55555555-5555-4555-8555-555555555555",
+      };
+      const scope = await executeCommand(["review", "scope", "--pr", "7"], {
+        cwd,
+        runner,
+        environment,
+      });
+      expect(scope).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: {
+          authenticationMode: mode,
+          actorIndependenceEnforced: mode === "strict",
+          disallowedReviewers: mode === "strict" ? ["builder"] : [],
+        },
+      });
+      const args = [
+        "review",
+        "post",
+        "--pr",
+        "7",
+        "--sha",
+        headSha,
+        "--namespace",
+        "source",
+        "--verdict",
+        "approve",
+        "--summary",
+        "Review in an independent worker context",
+      ];
+      const dryRun = await executeCommand([...args, "--dry-run"], {
+        cwd,
+        runner,
+        environment,
+      });
+      expect(dryRun).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: { planned: true, completed: false, verdict: { actor } },
+      });
+      expect(comments).toHaveLength(3);
+      const posted = await executeCommand(args, { cwd, runner, environment });
+      expect(posted).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: { verdict: { actor, verdict: "approve" } },
+      });
+      expect(comments).toHaveLength(4);
+      expect(comments.at(-1)).toMatchObject({ user: { login: actor } });
+      expect(comments.at(-1)!.body).toContain(
+        '"summary":"Review in an independent worker context"',
+      );
+    },
+  );
+
   it("upserts shared-login verdicts by role, run, and namespace without replacing another run", async () => {
     const cwd = await workspace("shared-login-upsert");
     directories.push(cwd);
@@ -2233,6 +2361,8 @@ describe("release-blocking command integrity", () => {
           evidenceDigest: verification.digest,
           verified: true,
         },
+        authenticationMode: "strict",
+        actorIndependenceEnforced: true,
         untrusted: {
           title: "PR",
           issue: {

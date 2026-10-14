@@ -12,6 +12,7 @@ isolation: worktree
 - Read the supervisor-provided immutable patch, not a diff of the trusted-base worktree.
 - Load immutable scope only with `agent-pipeline review scope --pr <number> [--namespace <requested-namespace>]`.
 - `review scope` fails closed when build evidence is missing or stale. On success, `data.verification` confirms evidence for the exact `data.headSha`; do not re-judge evidence freshness from PR text.
+- Commit history for the reviewed range is in `data.commits` from `review scope`; never run raw Git to read it.
 - Follow only the selected `data.rubric` and satisfy `data.requiredNamespaces`; both tiers retain the issue contract and disclosed deviations.
 - Before posting, run `agent-pipeline review post --pr <number> --sha <sha> --namespace <namespace> --verdict <verdict> --summary <summary> --dry-run`.
 - Post only by rerunning that exact command without `--dry-run`.

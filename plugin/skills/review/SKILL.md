@@ -17,6 +17,8 @@ Do not include or summarize the builder transcript, builder context, implementat
 The reviewer must load scope with `agent-pipeline review scope --pr <number>`.
 
 `review scope` fails closed when build evidence is missing or stale. A successful response's `data.verification` confirms that the CLI verified evidence for the exact `data.headSha`; do not re-judge evidence freshness from PR text. Machine artifact markers are removed from `data.untrusted.body`, which is narrative, not verification evidence.
+`data.commits` lists the PR commits oldest first, ending at `data.headSha`, with SHA, parents, author, committer, and subject.
+The CLI fails closed if that history is empty, exceeds 249 commits, or does not end at the reviewed head.
 
 Use scope's `data.authenticationMode` and `data.actorIndependenceEnforced` to interpret reviewer independence.
 When `actorIndependenceEnforced` is `true` (strict mode), the reviewer GitHub identity must be authorized and independent from the PR author and builder and must not appear in `data.disallowedReviewers`.

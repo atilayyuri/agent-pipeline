@@ -99,16 +99,29 @@ describe("GitHub adapter contracts", () => {
     }
   });
 
-  it("classifies transient gh failures", async () => {
+  it.each([
+    "HTTP 503 temporarily unavailable",
+    'Get "https://api.github.com/user": read tcp 10.0.0.2:65466->140.82.121.6:443: read: connection reset by peer',
+    "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com",
+  ])("classifies the transient gh failure %j", async (stderr) => {
     const github = new GitHubAdapter(
-      new FakeProcessRunner([
-        result("", 1, "HTTP 503 temporarily unavailable"),
-      ]),
+      new FakeProcessRunner([result("", 1, stderr)]),
       "owner/repo",
       ".",
     );
     await expect(github.currentActor()).rejects.toMatchObject({
       outcome: { code: "TRANSIENT", retryable: true },
+    });
+  });
+
+  it("keeps a rejected token unauthorized", async () => {
+    const github = new GitHubAdapter(
+      new FakeProcessRunner([result("", 1, "gh: Bad credentials (HTTP 401)")]),
+      "owner/repo",
+      ".",
+    );
+    await expect(github.currentActor()).rejects.toMatchObject({
+      outcome: { code: "UNAUTHORIZED", retryable: false },
     });
   });
 

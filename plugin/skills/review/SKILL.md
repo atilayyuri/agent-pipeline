@@ -35,9 +35,10 @@ Review only the immutable head, base-branch policy, diff, CI, and evidence retur
 
 ## Range shape
 
-A commit range on one branch with no pull request is reviewed by passing `--issue <n> --branch <b> --base <sha> --head <sha>` in place of `--pr <number>` to `review scope`, `review prepare`, and `review post`, which then takes no `--sha`.
+A commit range on one branch with no pull request is reviewed by passing `--issue <n> --branch <b> --base <sha> --head <sha>` in place of `--pr <number>` to `review scope`, `review prepare`, `review check`, and `review post`, which then takes no `--sha`.
 The two shapes never substitute for each other, and `data.shape` reports which one scope read.
-A range verdict binds `data.range.contentDigest`, so a rebase that keeps the content keeps the verdict and any content change voids it.
+A range verdict binds `data.range.contentDigest`, which covers each changed line and the line where each hunk lands.
+A rebase that keeps both keeps the verdict; a content change or lines inserted above a hunk void it.
 `agent-pipeline review check` with the same range flags is the read-only gate that a range has every required independent approval.
 
 ## Depth by tier

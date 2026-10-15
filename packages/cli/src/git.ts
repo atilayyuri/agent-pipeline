@@ -49,15 +49,19 @@ const PINNED_DIFF = [
 ] as const;
 
 const INDEX_LINE = /^index [0-9a-f]+\.\.[0-9a-f]+(?: [0-7]{6})?$/;
-const HUNK_HEADER = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/;
+const HUNK_HEADER = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/;
 
 /**
  * Canonicalizes a pinned `git diff` so that only the judged content remains.
  *
  * In a section with text hunks the `index` line is dropped (whole-file blob ids
- * change when a rebase moves unrelated lines of the same file) and each hunk
- * header keeps only its line counts. A section with no text hunks, such as a
- * binary change, keeps its full-index `index` line so the blob ids bind it.
+ * change when a rebase edits unrelated lines of the same file) and each hunk
+ * header drops only its function-context suffix. The start lines stay: hunk
+ * text alone cannot tell identical blocks apart, so without them an approved
+ * change could move to another block and keep its digest. A rebase that shifts
+ * lines above a hunk therefore needs a new review. A section with no text
+ * hunks, such as a binary change, keeps its full-index `index` line so the blob
+ * ids bind it.
  * Input is latin1-decoded bytes, so the mapping back to bytes is lossless.
  */
 export function normalizeRangeDiff(diff: string): string {
@@ -86,7 +90,7 @@ export function normalizeRangeDiff(diff: string): string {
     for (const line of section.slice(firstHunk)) {
       const hunk = HUNK_HEADER.exec(line);
       if (hunk !== null) {
-        output.push(`@@ -${hunk[1] ?? "1"} +${hunk[2] ?? "1"} @@`);
+        output.push(hunk[0]);
       } else if (line.startsWith("@@")) {
         throw new OutcomeError("MALFORMED", "Range diff has an invalid hunk");
       } else {

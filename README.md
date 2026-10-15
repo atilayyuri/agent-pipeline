@@ -628,7 +628,8 @@ agent-pipeline review check --issue 12 --branch epic/7 --base BASE_SHA --head HE
 
 The range flags and `--pr` are mutually exclusive, and `data.shape` reports `range` or `pull-request`.
 Range artifacts (`range-record`, `range-evidence`, `range-verdict`) are posted on the issue, and the range is read only from local Git objects.
-They bind `data.range.contentDigest`, a SHA-256 over a pinned, normalized `base..head` diff, so a rebase that preserves content keeps them and a content change voids them.
+They bind `data.range.contentDigest`, a SHA-256 over a pinned, normalized `base..head` diff that keeps each hunk's start lines.
+A rebase that keeps the changed lines and where they land keeps them; a content change or lines inserted above a hunk void them.
 They are current while their `configDigest` matches the live default-branch policy.
 The range must be linear, `base` must be an ancestor of `head`, and `head` must be on the local branch.
 `review check` succeeds only when every required namespace has a latest independent `approve` for the current content digest; otherwise it is `BLOCKED` with `data.missingVerdicts`.

@@ -74,7 +74,7 @@ describe("Git adapter integration", () => {
     });
   });
 
-  it("binds a range by content so a content-preserving rebase keeps its digest", async () => {
+  it("binds a range by content so a rebase that keeps hunk positions keeps its digest", async () => {
     const { root, adapter, commit } = await rangeRepository();
     const base = await git(root, ["rev-parse", "HEAD"]);
     await git(root, ["switch", "--quiet", "-c", "epic"]);
@@ -89,11 +89,11 @@ describe("Git adapter integration", () => {
       "child two",
     ]);
 
-    // Moving the base inserts lines above the hunk and edits another file,
-    // which shifts hunk start lines and changes every blob id of a.txt.
+    // Moving the base appends lines below the hunk and edits another file,
+    // which changes every blob id of a.txt but not where the hunk lands.
     await git(root, ["switch", "--quiet", "main"]);
     const movedBase = await commit(
-      { "a.txt": `top 1\ntop 2\n${lines(30)}`, "b.txt": "moved\n" },
+      { "a.txt": `${lines(30)}bottom 1\nbottom 2\n`, "b.txt": "moved\n" },
       "unrelated base move",
     );
     await git(root, ["switch", "--quiet", "epic"]);
@@ -114,13 +114,45 @@ describe("Git adapter integration", () => {
     );
 
     await rm(path.join(root, ".gitattributes"));
+
+    // Lines inserted above the hunk move it, which needs a new review.
+    await git(root, ["switch", "--quiet", "main"]);
+    const shiftedBase = await commit(
+      { "a.txt": `top 1\n${lines(30)}bottom 1\nbottom 2\n` },
+      "base move above the hunk",
+    );
+    await git(root, ["switch", "--quiet", "epic"]);
+    await git(root, ["rebase", "--quiet", "main"]);
+    const shiftedHead = await git(root, ["rev-parse", "HEAD"]);
+    const shifted = await adapter.rangeContentDigest(shiftedBase, shiftedHead);
+    expect(shifted).not.toBe(before.contentDigest);
+
     const amended = await commit(
       { "c.txt": "new file, edited\n" },
       "one line of content changes",
     );
     expect(
-      (await adapter.inspectRange("epic", movedBase, amended)).contentDigest,
-    ).not.toBe(before.contentDigest);
+      (await adapter.inspectRange("epic", shiftedBase, amended)).contentDigest,
+    ).not.toBe(shifted);
+  });
+
+  it("tells the same change to identical blocks apart", async () => {
+    const { root, adapter, commit } = await rangeRepository();
+    const same = "same\n".repeat(20);
+    await commit({ "blocks.txt": same }, "identical blocks");
+    const base = await git(root, ["rev-parse", "HEAD"]);
+    const edit = (line: number) =>
+      same
+        .split("\n")
+        .map((text, index) => (index === line - 1 ? "changed" : text))
+        .join("\n");
+    await git(root, ["switch", "--quiet", "-c", "first"]);
+    const first = await commit({ "blocks.txt": edit(5) }, "edit block one");
+    await git(root, ["switch", "--quiet", "-c", "second", base]);
+    const second = await commit({ "blocks.txt": edit(15) }, "edit block two");
+    expect(await adapter.rangeContentDigest(base, first)).not.toBe(
+      await adapter.rangeContentDigest(base, second),
+    );
   });
 
   it("binds binary content by blob id and leaves its line count unknown", async () => {
@@ -183,7 +215,7 @@ describe("Git adapter integration", () => {
 });
 
 describe("range diff normalization", () => {
-  it("drops text blob ids and hunk positions but keeps binary blob ids", () => {
+  it("drops text blob ids and hunk context labels but keeps positions and binary blob ids", () => {
     const text = [
       "diff --git a/a.txt b/a.txt",
       `index ${"1".repeat(40)}..${"2".repeat(40)} 100644`,
@@ -206,11 +238,11 @@ describe("range diff normalization", () => {
         "diff --git a/a.txt b/a.txt",
         "--- a/a.txt",
         "+++ b/a.txt",
-        "@@ -7 +7 @@",
+        "@@ -22,7 +24,7 @@",
         " line",
         "-old",
         "+new",
-        "@@ -1 +1 @@",
+        "@@ -40 +42 @@",
         "-x",
         "+y",
         "diff --git a/image.bin b/image.bin",

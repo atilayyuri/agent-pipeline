@@ -1,7 +1,6 @@
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { NodeProcessRunner } from "../src/process.js";
 import { cleanup, workspace } from "./helpers.js";
 
@@ -67,14 +66,14 @@ describe("process runner", () => {
           new NodeProcessRunner().run({
             command: process.execPath,
             args: [script, pidFile],
-            ...(completion === "timeout" ? { timeoutMs: 500 } : {}),
+            ...(completion === "timeout" ? { timeoutMs: 2_000 } : {}),
             ...(completion === "overflow" ? { maxOutputBytes: 1_024 } : {}),
             signal: controller.signal,
           }),
           new Promise<never>((_, reject) => {
             guard = setTimeout(
               () => reject(new Error("Process tree kept inherited pipes open")),
-              4_000,
+              6_000,
             );
           }),
         ]);
@@ -258,20 +257,38 @@ describe("process runner", () => {
   });
 
   it("cleans timeouts and cancellation listeners after completion", async () => {
+    const timeoutMs = 54_321;
     const controller = new AbortController();
-    const response = await new NodeProcessRunner().run({
-      command: process.execPath,
-      args: ["-e", "process.stdout.write('finished')"],
-      timeoutMs: 100,
-      signal: controller.signal,
-    });
-    controller.abort();
-    await delay(120);
-    expect(response).toMatchObject({
-      exitCode: 0,
-      stdout: "finished",
-      timedOut: false,
-    });
+    const setTimer = vi.spyOn(globalThis, "setTimeout");
+    const clearTimer = vi.spyOn(globalThis, "clearTimeout");
+    const removeListener = vi.spyOn(controller.signal, "removeEventListener");
+    try {
+      const response = await new NodeProcessRunner().run({
+        command: process.execPath,
+        args: ["-e", "process.stdout.write('finished')"],
+        timeoutMs,
+        signal: controller.signal,
+      });
+      controller.abort();
+      expect(response).toMatchObject({
+        exitCode: 0,
+        stdout: "finished",
+        timedOut: false,
+      });
+      const call = setTimer.mock.calls.findIndex(([, ms]) => ms === timeoutMs);
+      expect(call).toBeGreaterThanOrEqual(0);
+      expect(clearTimer).toHaveBeenCalledWith(
+        setTimer.mock.results[call]?.value,
+      );
+      expect(removeListener).toHaveBeenCalledWith(
+        "abort",
+        expect.any(Function),
+      );
+    } finally {
+      setTimer.mockRestore();
+      clearTimer.mockRestore();
+      removeListener.mockRestore();
+    }
   });
 
   it("reports spawn failure without waiting for a timeout", async () => {

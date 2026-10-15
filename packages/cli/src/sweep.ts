@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { link, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -138,12 +138,12 @@ function processAlive(pid: number): boolean {
   }
 }
 
-async function readLock(
-  lock: string,
-): Promise<z.infer<typeof SweepLockSchema> | undefined> {
+type HeldFile = { text: string; pid?: number; token?: string };
+
+async function readHeld(file: string): Promise<HeldFile | undefined> {
   let text: string;
   try {
-    text = await readFile(lock, "utf8");
+    text = await readFile(file, "utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
@@ -155,7 +155,49 @@ async function readLock(
     document = undefined;
   }
   const parsed = SweepLockSchema.safeParse(document);
-  return parsed.success ? parsed.data : undefined;
+  return parsed.success ? { text, ...parsed.data } : { text };
+}
+
+function abandoned(held: HeldFile): boolean {
+  return held.pid === undefined || !processAlive(held.pid);
+}
+
+/**
+ * Removes `file` only while it still holds the abandoned `text`. Breaking is
+ * itself claimed: a breaker file named for that exact content is linked from
+ * the caller's `claim`, so of several sweeps that saw the same abandoned lock
+ * only one removes it, and none can remove a lock that replaced it. A breaker
+ * left by a process that exited is broken the same way, one level down.
+ * Answers whether `file` was removed.
+ */
+export async function breakAbandoned(
+  file: string,
+  text: string,
+  claim: string,
+): Promise<boolean> {
+  const name = createHash("sha256").update(text).digest("hex").slice(0, 16);
+  const breaker = `${file}.${name}.break`;
+  try {
+    await link(claim, breaker);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    const other = await readHeld(breaker);
+    if (
+      other !== undefined &&
+      abandoned(other) &&
+      (await breakAbandoned(breaker, other.text, claim))
+    ) {
+      return await breakAbandoned(file, text, claim);
+    }
+    return false;
+  }
+  try {
+    if ((await readHeld(file))?.text !== text) return false;
+    await rm(file, { force: true });
+    return true;
+  } finally {
+    await rm(breaker, { force: true });
+  }
 }
 
 /**
@@ -189,16 +231,19 @@ export async function withSweepStateLock<T>(
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       }
-      const holder = await readLock(lock);
-      if (holder === undefined || !processAlive(holder.pid)) {
-        await rm(lock, { force: true });
+      const holder = await readHeld(lock);
+      if (holder === undefined) continue;
+      if (
+        abandoned(holder) &&
+        (await breakAbandoned(lock, holder.text, pending))
+      ) {
         continue;
       }
       if (Date.now() >= deadline) {
         throw new OutcomeError(
           "CONFLICT",
           "Another sweep is recording its announcements",
-          { lock, pid: holder.pid },
+          { lock, pid: holder.pid ?? null },
           true,
         );
       }
@@ -210,7 +255,7 @@ export async function withSweepStateLock<T>(
   try {
     return await work();
   } finally {
-    if ((await readLock(lock))?.token === token) {
+    if ((await readHeld(lock))?.token === token) {
       await rm(lock, { force: true });
     }
   }
@@ -350,6 +395,7 @@ export async function commandSweep(
   commandContext: OrchestratorContext,
   parsed: ParsedArguments,
   resolveProject: (repository: string) => Promise<BoardAccess>,
+  lockOptions?: { waitMs?: number; pollMs?: number },
 ): Promise<Outcome> {
   rejectUnknownOptions(parsed, ["project", "parked-days", "dry-run"]);
   const dryRun = booleanOption(parsed, "dry-run");
@@ -437,16 +483,32 @@ export async function commandSweep(
   let report = announce(initial).report;
   if (!dryRun) {
     try {
-      report = await withSweepStateLock(stateFile, async () => {
-        const state = await readSweepState(stateFile);
-        const merged = announce(state);
-        report = merged.report;
-        if (JSON.stringify(merged.next) !== JSON.stringify(state)) {
-          await writeSweepState(stateFile, merged.next);
-        }
-        return merged.report;
-      });
+      report = await withSweepStateLock(
+        stateFile,
+        async () => {
+          const state = await readSweepState(stateFile);
+          const merged = announce(state);
+          report = merged.report;
+          if (JSON.stringify(merged.next) !== JSON.stringify(state)) {
+            await writeSweepState(stateFile, merged.next);
+          }
+          return merged.report;
+        },
+        lockOptions,
+      );
     } catch (error) {
+      if (error instanceof OutcomeError && error.outcome.code === "CONFLICT") {
+        // Nothing was recorded, so the findings are reported as a dry run would.
+        throw new OutcomeError(
+          "CONFLICT",
+          error.message,
+          {
+            ...(error.outcome.data as object),
+            report: { ...report, dryRun: true },
+          },
+          error.outcome.retryable,
+        );
+      }
       if (error instanceof OutcomeError) throw error;
       throw new OutcomeError(
         "UNKNOWN",

@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -11,6 +12,7 @@ import { GitHubAdapter } from "../src/github.js";
 import type { BoardAccess } from "../src/orchestrator.js";
 import { OutcomeError } from "../src/outcome.js";
 import {
+  breakAbandoned,
   commandSweep,
   sweepStatePath,
   withSweepStateLock,
@@ -446,6 +448,136 @@ describe("stranded-lane sweep", () => {
       withSweepStateLock(file, () => Promise.resolve("ran"), { waitMs: 0 }),
     ).resolves.toBe("ran");
     await expect(stat(`${file}.lock`)).rejects.toThrow();
+  });
+
+  it("lets only one of several sweeps break an abandoned lock", async () => {
+    const environment = await homes();
+    const file = sweepStatePath(environment);
+    await mkdir(path.dirname(file), { recursive: true });
+    const exited = spawnSync(process.execPath, ["-e", ""]).pid;
+    let active = 0;
+    let most = 0;
+    const work = async () => {
+      active += 1;
+      most = Math.max(most, active);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      active -= 1;
+    };
+    for (let round = 0; round < 20; round += 1) {
+      await writeFile(
+        `${file}.lock`,
+        JSON.stringify({
+          pid: exited,
+          token: "55555555-5555-4555-8555-555555555555",
+        }),
+      );
+      await Promise.all(
+        Array.from({ length: 4 }, () =>
+          withSweepStateLock(file, work, { pollMs: 1 }),
+        ),
+      );
+    }
+
+    expect(most).toBe(1);
+    expect(await readdir(path.dirname(file))).toEqual([]);
+  });
+
+  it("does not break a lock that replaced the abandoned one", async () => {
+    const environment = await homes();
+    const file = sweepStatePath(environment);
+    await mkdir(path.dirname(file), { recursive: true });
+    const exited = spawnSync(process.execPath, ["-e", ""]).pid;
+    const live = JSON.stringify({
+      pid: process.pid,
+      token: "66666666-6666-4666-8666-666666666666",
+    });
+    await writeFile(`${file}.lock`, live);
+    const claim = `${file}.claim`;
+    await writeFile(
+      claim,
+      JSON.stringify({
+        pid: process.pid,
+        token: "88888888-8888-4888-8888-888888888888",
+      }),
+    );
+
+    await expect(
+      breakAbandoned(
+        `${file}.lock`,
+        JSON.stringify({
+          pid: exited,
+          token: "55555555-5555-4555-8555-555555555555",
+        }),
+        claim,
+      ),
+    ).resolves.toBe(false);
+    expect(await readFile(`${file}.lock`, "utf8")).toBe(live);
+    expect((await readdir(path.dirname(file))).sort()).toEqual([
+      "sweep.json.claim",
+      "sweep.json.lock",
+    ]);
+  });
+
+  it("breaks a breaker left by a process that exited mid-break", async () => {
+    const environment = await homes();
+    const file = sweepStatePath(environment);
+    await mkdir(path.dirname(file), { recursive: true });
+    const exited = spawnSync(process.execPath, ["-e", ""]).pid;
+    const abandonedLock = JSON.stringify({
+      pid: exited,
+      token: "55555555-5555-4555-8555-555555555555",
+    });
+    const name = createHash("sha256")
+      .update(abandonedLock)
+      .digest("hex")
+      .slice(0, 16);
+    await writeFile(`${file}.lock`, abandonedLock);
+    await writeFile(
+      `${file}.lock.${name}.break`,
+      JSON.stringify({
+        pid: exited,
+        token: "77777777-7777-4777-8777-777777777777",
+      }),
+    );
+
+    await expect(
+      withSweepStateLock(file, () => Promise.resolve("ran"), { waitMs: 0 }),
+    ).resolves.toBe("ran");
+    expect(await readdir(path.dirname(file))).toEqual([]);
+  });
+
+  it("reports the findings without recording them when the lock stays held", async () => {
+    const environment = await homes();
+    const { access } = project("owner/repo", lapsedFixture);
+    const file = sweepStatePath(environment);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(
+      `${file}.lock`,
+      JSON.stringify({
+        pid: process.pid,
+        token: "66666666-6666-4666-8666-666666666666",
+      }),
+    );
+
+    await expect(
+      commandSweep(
+        context(environment, now),
+        parseArguments(["--project", "owner/repo"]),
+        () => Promise.resolve(access),
+        { waitMs: 20, pollMs: 5 },
+      ),
+    ).rejects.toMatchObject({
+      outcome: {
+        code: "CONFLICT",
+        data: {
+          report: {
+            dryRun: true,
+            announcements: [{ key: `owner/repo#1:lapsed-claim:${tokenOne}` }],
+          },
+        },
+      },
+    });
+    await expect(stat(file)).rejects.toThrow();
   });
 
   it("waits for a live sweep state lock and then reports the conflict", async () => {

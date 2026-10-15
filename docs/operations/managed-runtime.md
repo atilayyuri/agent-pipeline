@@ -388,7 +388,9 @@ A lane that recovers is dropped from the record, so a later claim lapse or a lat
 A project the sweep cannot read appears under `data.unreachable` on every run and is never reported as clean.
 Its earlier announcements stay recorded, so they are not repeated once it is readable again.
 Two sweeps that run at once take turns updating the record through a lock file beside it, so each stranding is announced once.
-A lock left by a process that no longer exists is removed, and a lock held for more than 15 seconds fails the sweep with a retryable `CONFLICT`.
+A lock left by a process that no longer exists is removed.
+Only one sweep may remove a given abandoned lock, and it first checks that the lock has not been replaced, so a sweep never removes another sweep's live lock.
+A lock held for more than 15 seconds fails the sweep with a retryable `CONFLICT` whose data carries the sweep report, unrecorded, as a dry run would return it.
 `--dry-run` reports without recording.
 Managed role workers cannot run the sweep, because a worker's sweep would mark strandings announced before the operator saw them.
 

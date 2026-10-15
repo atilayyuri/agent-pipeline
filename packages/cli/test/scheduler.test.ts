@@ -31,6 +31,7 @@ async function fixture(
     progressAfter?: number;
     review?: boolean;
     barrier?: number;
+    cancelDelay?: number;
   } = {},
 ) {
   const root = await workspace("scheduler");
@@ -67,6 +68,7 @@ const record = (event) => appendFileSync(${JSON.stringify(log)}, JSON.stringify(
   preparedFindings: process.argv.some(value => value.includes('"untrustedSummary":"Add a regression test"'))
 })+'\\n');
 record('start');
+if (${options.cancelDelay ?? 0} > 0) process.on('SIGTERM', () => setTimeout(() => process.exit(1), ${options.cancelDelay ?? 0}));
 const begin = () => setTimeout(() => {
   const attempts = readFileSync(${JSON.stringify(log)}, 'utf8')
     .trim()
@@ -531,7 +533,11 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
   });
 
   it("cancels the active worker on an uncertain renewal and never retries it", async () => {
-    const { dependencies, calls } = await fixture({ delay: 5_000 });
+    // The worker outlives several renewal intervals after cancellation.
+    const { dependencies, calls } = await fixture({
+      delay: 5_000,
+      cancelDelay: 400,
+    });
     const execute = dependencies.execute;
     let renewals = 0;
     dependencies.execute = (argv, scope) => {

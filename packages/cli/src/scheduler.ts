@@ -952,7 +952,9 @@ async function runLane(
           ? undefined
           : setInterval(
               () => {
-                if (renewal !== undefined) return;
+                // A failed renewal is never retried, even while the worker
+                // is still shutting down after the abort.
+                if (renewal !== undefined || renewalFailed) return;
                 renewal = dependencies
                   .execute(claimArgs("renew", lease!, metadata!.nonce), {
                     cwd: metadata!.worktree,

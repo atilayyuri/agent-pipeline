@@ -1955,6 +1955,21 @@ async function commandEpicMaterialize(
       { epic, taskIds: unknown },
     );
   }
+  const recorded = trustedEpicChildren(comments, epic, policy.config)
+    .filter(({ artifact }) => artifact.planDigest === planDigest)
+    .at(-1)?.artifact;
+  // Only open issues are scanned, so a recorded child that was closed by hand
+  // would otherwise be recreated as a second child for the same task.
+  const missing = (recorded?.children ?? []).filter(
+    ({ taskId, issue }) => existing.get(taskId) !== issue,
+  );
+  if (missing.length > 0) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "A recorded child of this epic is no longer an open child linked to its task; reopen it before materializing again",
+      { epic, children: missing },
+    );
+  }
   const plannedChildren = order.map((task) => ({
     taskId: task.id,
     issue: existing.get(task.id) ?? adoptable.get(task.id),
@@ -2017,9 +2032,6 @@ async function commandEpicMaterialize(
     }
     children.push({ taskId: task.id, issue });
   }
-  const recorded = trustedEpicChildren(comments, epic, policy.config)
-    .filter(({ artifact }) => artifact.planDigest === planDigest)
-    .at(-1)?.artifact;
   const unchanged =
     recorded !== undefined &&
     stableJson(recorded.children) === stableJson(children);

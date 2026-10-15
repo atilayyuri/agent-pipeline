@@ -597,6 +597,31 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
     expect(rejected.message).toContain("PIPELINE_BUILDER_TOKEN");
   });
 
+  it.each([
+    'Get "https://api.github.com/user": read tcp 10.0.0.2:65466->140.82.121.6:443: read: connection reset by peer',
+    'Get "https://api.github.com/user": dial tcp 140.82.121.6:443: connect: connection refused',
+    'Get "https://api.github.com/user": dial tcp: lookup api.github.com: no such host',
+    'Get "https://api.github.com/user": dial tcp 140.82.121.6:443: connect: network is unreachable',
+    'Get "https://api.github.com/user": unexpected EOF',
+    'Get "https://api.github.com/user": write tcp 10.0.0.2:65466->140.82.121.6:443: write: broken pipe',
+    "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com",
+  ])(
+    "reports the network failure %j during identity verification as retryable",
+    async (stderr) => {
+      const error: unknown = await validateRoleCredential(
+        new FakeProcessRunner([result("", 1, stderr)]),
+        resolveRoleCredential("builder", config, environment),
+        "/repo",
+      ).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(OutcomeError);
+      expect((error as OutcomeError).outcome).toMatchObject({
+        code: "TRANSIENT",
+        retryable: true,
+        data: { detail: stderr },
+      });
+    },
+  );
+
   it("verifies the expected GitHub actor case-insensitively with the assigned token", async () => {
     const runner = new FakeProcessRunner([result('{"login":"REVIEWER"}')]);
     const credential = resolveRoleCredential("reviewer", config, environment);

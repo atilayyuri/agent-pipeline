@@ -3,7 +3,9 @@ import { OutcomeError } from "./outcome.js";
 import type { ProcessRunner } from "./process.js";
 
 export function isTransientGitHubFailure(detail: string): boolean {
-  return /timeout|temporar|rate limit|502|503|504/i.test(detail);
+  return /timeout|temporar|rate limit|502|503|504|connection reset|connection refused|no such host|network is unreachable|unexpected EOF|broken pipe|error connecting to/i.test(
+    detail,
+  );
 }
 
 const actorSchema = z.object({ login: z.string().min(1) }).passthrough();

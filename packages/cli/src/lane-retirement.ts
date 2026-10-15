@@ -23,6 +23,10 @@ function missing(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
 
+function object(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function isLaneMetadata(
   value: unknown,
   repository: string,
@@ -30,9 +34,7 @@ function isLaneMetadata(
   worktree: string,
 ): value is LaneMetadata {
   return (
-    value !== null &&
-    typeof value === "object" &&
-    !Array.isArray(value) &&
+    object(value) &&
     value.version === 1 &&
     value.repository === repository &&
     value.issue === issue &&

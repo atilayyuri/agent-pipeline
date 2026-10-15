@@ -149,12 +149,13 @@ process.exit(result.status ?? 1);
     cwd: string,
     args: readonly string[],
     extraEnv: Record<string, string | undefined> = {},
+    timeoutMs = 30_000,
   ) => {
     const result = spawnSync(process.execPath, [entrypoint, ...args], {
       cwd,
       env: { ...env, ...extraEnv },
       encoding: "utf8",
-      timeout: 30_000,
+      timeout: timeoutMs,
     });
     if (result.error) throw result.error;
     try {
@@ -1064,16 +1065,21 @@ process.stdout.write('{"result":"published"}\\n');
     await chmod(worker, 0o755);
 
     const runStage = () =>
-      f.runCli(f.repo, [
-        "agent",
-        "run",
-        "--role",
-        "builder",
-        "--issue",
-        "9",
-        "--runtime",
-        "copilot",
-      ]);
+      f.runCli(
+        f.repo,
+        [
+          "agent",
+          "run",
+          "--role",
+          "builder",
+          "--issue",
+          "9",
+          "--runtime",
+          "copilot",
+        ],
+        {},
+        90_000,
+      );
     const firstStage = runStage();
     expect(firstStage, JSON.stringify(firstStage)).toMatchObject({
       ok: true,

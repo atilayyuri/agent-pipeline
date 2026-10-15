@@ -17,6 +17,9 @@ import {
   EpicApprovalSchema,
   EpicPlanSchema,
   PlanVerdictSchema,
+  RangeEvidenceSchema,
+  RangeRecordSchema,
+  RangeVerdictSchema,
   ReleaseAuthorizationSchema,
   ReviewVerdictSchema,
   VerificationEvidenceSchema,
@@ -24,8 +27,12 @@ import {
   digest,
   encodeArtifact,
   evidenceDigest,
+  rangeEvidenceDigest,
   stableJson,
   type BuildReviewVerdict,
+  type CommitRange,
+  type RangeEvidence,
+  type RangeRecord,
   type VerificationEvidence,
 } from "./artifacts.js";
 import {
@@ -121,10 +128,7 @@ interface CommandContext extends CommandEnvironment {
   clock: Clock;
 }
 
-interface ReviewScope {
-  policy: TrustedPolicy;
-  pr: GitHubPullRequest;
-  files: string[];
+interface ReviewClassification {
   tier: TierDecision;
   namespaces: string[];
   requiredNamespaces: string[];
@@ -132,9 +136,38 @@ interface ReviewScope {
   highRisk: boolean;
 }
 
+interface ReviewScope extends ReviewClassification {
+  policy: TrustedPolicy;
+  pr: GitHubPullRequest;
+  files: string[];
+}
+
 interface VerifiedBuild {
   build: ReturnType<typeof BuildRecordSchema.parse>;
   evidence: VerificationEvidence;
+  evidenceComment: GitHubComment;
+}
+
+interface RangeInput {
+  issue: number;
+  branch: string;
+  baseSha: string;
+  headSha: string;
+}
+
+interface RangeReviewScope extends ReviewClassification {
+  policy: TrustedPolicy;
+  issue: number;
+  range: CommitRange;
+  files: string[];
+  commits: Array<{ sha: string; subject: string }>;
+}
+
+interface VerifiedRange {
+  comments: GitHubComment[];
+  record: RangeRecord;
+  recordComment: GitHubComment;
+  evidence: RangeEvidence;
   evidenceComment: GitHubComment;
 }
 
@@ -305,7 +338,33 @@ async function reviewScope(
   if (files.length === 0) {
     throw new OutcomeError("BLOCKED", "Pull request has no changed files");
   }
-  const applicable = policy.config.reviews.namespaces.filter((namespace) =>
+  return {
+    policy,
+    pr,
+    files,
+    ...classifyReview(
+      policy.config,
+      files,
+      // Absent counts force the full tier rather than defaulting to zero, which
+      // would read an unreadable diff as the smallest possible one.
+      pr.additions === undefined || pr.deletions === undefined
+        ? undefined
+        : pr.additions + pr.deletions,
+    ),
+  };
+}
+
+/**
+ * Namespace coverage, risk flags and tier for an immutable set of changed
+ * files. Shared by the pull-request and range review shapes so both are judged
+ * by one rule.
+ */
+function classifyReview(
+  config: PipelineConfig,
+  files: readonly string[],
+  changedLines: number | undefined,
+): ReviewClassification {
+  const applicable = config.reviews.namespaces.filter((namespace) =>
     files.some((file) => matchesAny(namespace.paths, file)),
   );
   if (applicable.length === 0) {
@@ -315,11 +374,9 @@ async function reviewScope(
     );
   }
   const controlPlane = files.some((file) =>
-    matchesAny(policy.config.controlPlanePaths, file),
+    matchesAny(config.controlPlanePaths, file),
   );
-  const highRisk = files.some((file) =>
-    matchesAny(policy.config.highRiskPaths, file),
-  );
+  const highRisk = files.some((file) => matchesAny(config.highRiskPaths, file));
   const namespaces = applicable.map((namespace) => namespace.name);
   const required = applicable
     .filter((namespace) => namespace.required)
@@ -337,18 +394,13 @@ async function reviewScope(
       { uncovered },
     );
   }
-  const tierConfig = policy.config.trivialTier;
+  const tierConfig = config.trivialTier;
   const tier = classifyTier({
     enabled: tierConfig.enabled,
     namespace: tierConfig.namespace,
     applicable: namespaces,
     files,
-    // Absent counts force the full tier rather than defaulting to zero, which
-    // would read an unreadable diff as the smallest possible one.
-    changedLines:
-      pr.additions === undefined || pr.deletions === undefined
-        ? undefined
-        : pr.additions + pr.deletions,
+    changedLines,
     maxFiles: tierConfig.maxFiles,
     maxLines: tierConfig.maxLines,
     controlPlane,
@@ -356,9 +408,6 @@ async function reviewScope(
     neverTrivial: tierConfig.neverTrivial,
   });
   return {
-    policy,
-    pr,
-    files,
     tier,
     namespaces,
     // A trivial diff still needs a real verdict; it needs ONE instead of
@@ -370,6 +419,71 @@ async function reviewScope(
         : required,
     controlPlane,
     highRisk,
+  };
+}
+
+const RANGE_FLAGS = ["issue", "branch", "base", "head"] as const;
+
+/**
+ * Reads which review shape the caller asked for. A pull request and a commit
+ * range never substitute for each other: mixing their flags, or naming
+ * neither, is refused rather than resolved.
+ */
+function rangeInput(parsed: ParsedArguments): RangeInput | undefined {
+  const pullRequest = parsed.options.has("pr");
+  const present = RANGE_FLAGS.filter((flag) => parsed.options.has(flag));
+  if (pullRequest && present.length > 0) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "Review scopes to either --pr or a range (--issue, --branch, --base, --head), never both",
+      { rangeFlags: present },
+    );
+  }
+  if (pullRequest) return undefined;
+  if (present.length !== RANGE_FLAGS.length) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "Review requires --pr NUMBER or the full range --issue NUMBER --branch NAME --base SHA --head SHA",
+      { missing: RANGE_FLAGS.filter((flag) => !present.includes(flag)) },
+    );
+  }
+  return {
+    issue: integerOption(parsed, "issue"),
+    branch: requiredOption(parsed, "branch"),
+    baseSha: requiredSha(requiredOption(parsed, "base"), "base"),
+    headSha: requiredSha(requiredOption(parsed, "head"), "head"),
+  };
+}
+
+// A range is reviewed under the live trusted default-branch policy. Range
+// artifacts bind code by content, so they bind policy by content too: they are
+// accepted when their configDigest matches, and policySha is provenance.
+async function rangeReviewScope(
+  commandContext: CommandContext,
+  githubAdapter: GitHubAdapter,
+  input: RangeInput,
+): Promise<RangeReviewScope> {
+  const policy = await resolveDefaultPolicy(githubAdapter);
+  const inspected = await commandContext.git.inspectRange(
+    input.branch,
+    input.baseSha,
+    input.headSha,
+  );
+  if (inspected.files.length === 0) {
+    throw new OutcomeError("BLOCKED", "Range has no changed files");
+  }
+  return {
+    policy,
+    issue: input.issue,
+    range: {
+      branch: input.branch,
+      baseSha: input.baseSha,
+      headSha: input.headSha,
+      contentDigest: inspected.contentDigest,
+    },
+    files: inspected.files,
+    commits: inspected.commits,
+    ...classifyReview(policy.config, inspected.files, inspected.changedLines),
   };
 }
 
@@ -405,13 +519,34 @@ export function parseEvidence(value: unknown): VerificationEvidence {
       "Verification evidence digest is invalid",
     );
   }
-  const names = parsed.data.commands.map((command) => command.name);
+  assertUniqueCommandNames(parsed.data.commands);
+  return parsed.data;
+}
+
+function assertUniqueCommandNames(
+  commands: readonly VerificationEvidence["commands"][number][],
+): void {
+  const names = commands.map((command) => command.name);
   if (new Set(names).size !== names.length) {
     throw new OutcomeError(
       "MALFORMED",
       "Verification evidence contains duplicate command names",
     );
   }
+}
+
+export function parseRangeEvidence(value: unknown): RangeEvidence {
+  const parsed = RangeEvidenceSchema.safeParse(value);
+  if (!parsed.success) {
+    throw new OutcomeError("MALFORMED", "Range evidence is invalid", {
+      issues: parsed.error.issues,
+    });
+  }
+  const { digest: recordedDigest, ...unsigned } = parsed.data;
+  if (rangeEvidenceDigest(unsigned) !== recordedDigest) {
+    throw new OutcomeError("MALFORMED", "Range evidence digest is invalid");
+  }
+  assertUniqueCommandNames(parsed.data.commands);
   return parsed.data;
 }
 
@@ -434,19 +569,27 @@ export function verifyEvidencePolicy(
     );
   }
   requireRole(evidence.actor, policy.config.roles.builders, "builder");
-  const expected = requiredCommands(policy.config, files);
-  if (evidence.commands.length !== expected.length) {
+  assertRequiredCommandsRan(evidence.commands, policy.config, files);
+}
+
+function assertRequiredCommandsRan(
+  commands: readonly VerificationEvidence["commands"][number][],
+  config: PipelineConfig,
+  files: readonly string[],
+): void {
+  const expected = requiredCommands(config, files);
+  if (commands.length !== expected.length) {
     throw new OutcomeError(
       "BLOCKED",
       "Verification evidence has missing or extra commands",
       {
         expected: expected.map((command) => command.name),
-        actual: evidence.commands.map((command) => command.name),
+        actual: commands.map((command) => command.name),
       },
     );
   }
   for (let index = 0; index < expected.length; index += 1) {
-    const actual = evidence.commands[index]!;
+    const actual = commands[index]!;
     const required = expected[index]!;
     if (
       actual.name !== required.name ||
@@ -459,6 +602,28 @@ export function verifyEvidencePolicy(
       );
     }
   }
+}
+
+export function verifyRangeEvidencePolicy(
+  evidence: RangeEvidence,
+  policy: TrustedPolicy,
+  issue: number,
+  range: Pick<CommitRange, "branch" | "contentDigest">,
+  files: readonly string[],
+): void {
+  if (
+    evidence.issue !== issue ||
+    evidence.range.branch !== range.branch ||
+    evidence.range.contentDigest !== range.contentDigest ||
+    evidence.configDigest !== policy.configDigest
+  ) {
+    throw new OutcomeError(
+      "STALE",
+      "Range evidence is not bound to the trusted policy content, issue, and range content",
+    );
+  }
+  requireRole(evidence.actor, policy.config.roles.builders, "builder");
+  assertRequiredCommandsRan(evidence.commands, policy.config, files);
 }
 
 function trustedArtifacts<K extends Parameters<typeof decodeArtifact>[1]>(
@@ -504,7 +669,13 @@ function latestReviewVerdicts(
       artifact.policySha === policy.commitSha &&
       artifact.configDigest === policy.configDigest,
   );
-  const latest = new Map<string, (typeof verdicts)[number]>();
+  return latestByNamespace(verdicts);
+}
+
+function latestByNamespace<
+  T extends { comment: GitHubComment; artifact: { namespace: string } },
+>(verdicts: readonly T[]): Map<string, T> {
+  const latest = new Map<string, T>();
   for (const verdict of verdicts) {
     const previous = latest.get(verdict.artifact.namespace);
     if (
@@ -519,13 +690,50 @@ function latestReviewVerdicts(
   return latest;
 }
 
+function matchesRangeContent(
+  artifact: { issue: number; range: CommitRange; configDigest: string },
+  scope: Pick<RangeReviewScope, "issue" | "range" | "policy">,
+): boolean {
+  return (
+    artifact.issue === scope.issue &&
+    artifact.range.branch === scope.range.branch &&
+    artifact.range.contentDigest === scope.range.contentDigest &&
+    artifact.configDigest === scope.policy.configDigest
+  );
+}
+
+// A verdict binds the content it judged, so one recorded for another base and
+// head with the same content digest is current: that is a rebase that kept the
+// content.
+function latestRangeVerdicts(
+  comments: readonly GitHubComment[],
+  scope: RangeReviewScope,
+) {
+  return latestByNamespace(
+    trustedArtifacts(
+      comments,
+      "range-verdict",
+      scope.policy.config.roles.reviewers,
+    ).filter(
+      ({ artifact, comment }) =>
+        artifact.actor === comment.author &&
+        matchesRangeContent(artifact, scope),
+    ),
+  );
+}
+
 async function postCommentRecover(
   githubAdapter: GitHubAdapter,
   number: number,
   body: string,
   actor: string,
 ): Promise<GitHubComment> {
-  for (const kind of ["review-verdict", "epic-plan", "plan-verdict"] as const) {
+  for (const kind of [
+    "review-verdict",
+    "range-verdict",
+    "epic-plan",
+    "plan-verdict",
+  ] as const) {
     const artifact = decodeArtifact(body, kind);
     if (artifact?.worker === undefined) continue;
     const existing = (await githubAdapter.listIssueComments(number)).filter(
@@ -671,6 +879,134 @@ async function verifiedBuild(
     );
   }
   return { build, evidence, evidenceComment: current[0]!.comment };
+}
+
+async function verifiedRange(
+  githubAdapter: GitHubAdapter,
+  scope: RangeReviewScope,
+): Promise<VerifiedRange> {
+  const { config, configDigest } = scope.policy;
+  const comments = await githubAdapter.listIssueComments(scope.issue);
+  const records = trustedArtifacts(
+    comments,
+    "range-record",
+    config.roles.builders,
+  ).filter(
+    ({ artifact, comment }) =>
+      artifact.builder === comment.author &&
+      matchesRangeContent(artifact, scope),
+  );
+  if (records.length !== 1) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Exactly one current trusted range record is required",
+      { count: records.length, contentDigest: scope.range.contentDigest },
+    );
+  }
+  const record = records[0]!.artifact;
+  const sharedLogin = config.authentication?.mode === "shared-login";
+  if (sharedLogin && record.worker?.role !== "builder") {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Shared-login range record requires builder run attribution",
+    );
+  }
+  requireRole(record.builder, config.roles.builders, "builder");
+  requireRole(record.claimant, config.roles.builders, "builder");
+  const historicalClaims = trustedArtifacts(
+    comments,
+    "claim",
+    config.roles.builders,
+  ).filter(
+    ({ artifact, comment }) =>
+      artifact.action === "acquire" &&
+      artifact.actor === comment.author &&
+      artifact.actor === record.claimant &&
+      artifact.issue === record.issue &&
+      artifact.laneNonce === record.laneNonce &&
+      artifact.tokenNonce === record.claimTokenNonce &&
+      artifact.configDigest === configDigest,
+  );
+  if (historicalClaims.length === 0) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Range record lacks a trusted historical claim",
+    );
+  }
+  resolveClaimState(
+    comments,
+    scope.issue,
+    config,
+    scope.policy.commitSha,
+    configDigest,
+    new Date(),
+  );
+  const current = trustedArtifacts(
+    comments,
+    "range-evidence",
+    config.roles.builders,
+  ).filter(
+    ({ artifact, comment }) =>
+      matchesRangeContent(artifact, scope) &&
+      artifact.actor === comment.author &&
+      artifact.actor === record.builder &&
+      (!sharedLogin ||
+        (artifact.worker?.role === "builder" &&
+          artifact.worker.runId === record.worker?.runId)),
+  );
+  if (current.length !== 1) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Exactly one current trusted range evidence artifact is required",
+      { count: current.length, contentDigest: scope.range.contentDigest },
+    );
+  }
+  const evidence = parseRangeEvidence(current[0]!.artifact);
+  verifyRangeEvidencePolicy(
+    evidence,
+    scope.policy,
+    scope.issue,
+    scope.range,
+    scope.files,
+  );
+  if (evidence.digest !== record.evidenceDigest) {
+    throw new OutcomeError(
+      "STALE",
+      "Range record references a different evidence digest",
+    );
+  }
+  return {
+    comments,
+    record,
+    recordComment: records[0]!.comment,
+    evidence,
+    evidenceComment: current[0]!.comment,
+  };
+}
+
+function rangeParticipantActors(verified: VerifiedRange): Set<string> {
+  return new Set([
+    verified.record.claimant,
+    verified.record.builder,
+    verified.recordComment.author,
+    verified.evidence.actor,
+    verified.evidenceComment.author,
+  ]);
+}
+
+// The actor that produced a range never judges it. Strict mode compares GitHub
+// actors; shared-login compares managed worker runs, exactly like a PR.
+function independentRangeReviewer(
+  policy: TrustedPolicy,
+  verified: VerifiedRange,
+  reviewer: {
+    actor: string;
+    worker?: { runId: string; role: string } | undefined;
+  },
+): boolean {
+  return policy.config.authentication?.mode === "shared-login"
+    ? independentWorker(reviewer, verified.record, "reviewer")
+    : !rangeParticipantActors(verified).has(reviewer.actor);
 }
 
 function latestChecks(
@@ -1876,7 +2212,7 @@ async function assertBuildReady(
   issueNumber: number,
   laneNonce: string,
   prNumber?: number,
-  mode: "clean" | "dirty" | "sync" | "resume" | "merge" = "clean",
+  mode: "clean" | "dirty" | "sync" | "resume" | "merge" | "range" = "clean",
 ): Promise<{
   policy: TrustedPolicy;
   github: GitHubAdapter;
@@ -1886,7 +2222,7 @@ async function assertBuildReady(
   branch: string;
   claim: ReturnType<typeof resolveLiveClaims>[number];
 }> {
-  if (mode === "clean") {
+  if (mode === "clean" || mode === "range") {
     await commandContext.git.assertClean();
   } else if (
     (mode === "sync" || mode === "resume") &&
@@ -1944,10 +2280,13 @@ async function assertBuildReady(
   }
   const sha = await commandContext.git.headSha();
   // A trusted base missing from the local object store cannot be an ancestor
-  // of the local head; it means the base moved, not that Git is broken.
+  // of the local head; it means the base moved, not that Git is broken. A
+  // range is bound by its own base and content instead, so a moved default
+  // branch does not force a rebase before verification.
   if (
     mode !== "sync" &&
     mode !== "merge" &&
+    mode !== "range" &&
     !(
       (await commandContext.git.hasCommit(policy.commitSha)) &&
       (await commandContext.git.isAncestor(policy.commitSha, sha))
@@ -2674,8 +3013,27 @@ async function commandVerifyCommands(
   commandContext: CommandContext,
   parsed: ParsedArguments,
 ): Promise<Outcome> {
-  rejectUnknownOptions(parsed, ["issue", "lane-nonce", "pr", "name", "output"]);
+  rejectUnknownOptions(parsed, [
+    "issue",
+    "lane-nonce",
+    "pr",
+    "name",
+    "output",
+    "base",
+    "branch",
+  ]);
+  const rangeMode = parsed.options.has("base") || parsed.options.has("branch");
+  if (rangeMode && parsed.options.has("pr")) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "Verification binds either a pull request (--pr) or a range (--base and --branch), never both",
+    );
+  }
   const issueNumber = integerOption(parsed, "issue");
+  const rangeBase = rangeMode
+    ? requiredSha(requiredOption(parsed, "base"), "base")
+    : undefined;
+  const rangeBranch = rangeMode ? requiredOption(parsed, "branch") : undefined;
   const ready = await assertBuildReady(
     commandContext,
     issueNumber,
@@ -2683,6 +3041,7 @@ async function commandVerifyCommands(
     option(parsed, "pr") === undefined
       ? undefined
       : integerOption(parsed, "pr"),
+    rangeMode ? "range" : "clean",
   );
   if (
     ready.policy.config.worktreeSetup !== undefined &&
@@ -2693,10 +3052,34 @@ async function commandVerifyCommands(
       "Worktree setup must complete before verification",
     );
   }
-  const files = await commandContext.git.changedFiles(
-    ready.policy.commitSha,
-    ready.sha,
-  );
+  let range: CommitRange | undefined;
+  let files: string[];
+  if (rangeBase !== undefined && rangeBranch !== undefined) {
+    if (ready.branch !== rangeBranch) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Range verification runs on the range branch at its head",
+        { expected: rangeBranch, actual: ready.branch },
+      );
+    }
+    const inspected = await commandContext.git.inspectRange(
+      rangeBranch,
+      rangeBase,
+      ready.sha,
+    );
+    files = inspected.files;
+    range = {
+      branch: rangeBranch,
+      baseSha: rangeBase,
+      headSha: ready.sha,
+      contentDigest: inspected.contentDigest,
+    };
+  } else {
+    files = await commandContext.git.changedFiles(
+      ready.policy.commitSha,
+      ready.sha,
+    );
+  }
   const selected = listOption(parsed, "name");
   const required = requiredCommands(ready.policy.config, files);
   if (
@@ -2749,11 +3132,8 @@ async function commandVerifyCommands(
       outputDigest: digest(`${result.stdout}\0${result.stderr}`),
     });
   }
-  const unsigned = {
-    version: 2 as const,
-    kind: "verification" as const,
+  const common = {
     ...workerIdentity(commandContext, ready.policy, "builder"),
-    sha: ready.sha,
     issue: issueNumber,
     actor: ready.actor,
     role: "builder" as const,
@@ -2762,13 +3142,35 @@ async function commandVerifyCommands(
     commands: results,
     createdAt: commandContext.clock.now().toISOString(),
   };
-  const evidence = VerificationEvidenceSchema.parse({
-    ...unsigned,
-    digest: evidenceDigest(unsigned),
-  });
+  let evidence: VerificationEvidence | RangeEvidence;
+  if (range === undefined) {
+    const unsigned = {
+      version: 2 as const,
+      kind: "verification" as const,
+      sha: ready.sha,
+      ...common,
+    };
+    evidence = VerificationEvidenceSchema.parse({
+      ...unsigned,
+      digest: evidenceDigest(unsigned),
+    });
+  } else {
+    const unsigned = {
+      version: 1 as const,
+      kind: "range-evidence" as const,
+      range,
+      ...common,
+    };
+    evidence = RangeEvidenceSchema.parse({
+      ...unsigned,
+      digest: rangeEvidenceDigest(unsigned),
+    });
+  }
   const defaultOutput = await commandContext.git.statePath(
     "evidence",
-    `${issueNumber}-${ready.sha}.json`,
+    range === undefined
+      ? `${issueNumber}-${ready.sha}.json`
+      : `${issueNumber}-range-${ready.sha}.json`,
   );
   const output =
     option(parsed, "output") === undefined
@@ -2815,17 +3217,7 @@ async function readEvidenceFile(
   return parseEvidence(value);
 }
 
-async function commandVerifyWrite(
-  commandContext: CommandContext,
-  parsed: ParsedArguments,
-): Promise<Outcome> {
-  rejectUnknownOptions(parsed, [
-    "pr",
-    "evidence",
-    "lane-nonce",
-    "summary",
-    "dry-run",
-  ]);
+function builderSummary(parsed: ParsedArguments): string | undefined {
   const summary = option(parsed, "summary");
   if (
     summary !== undefined &&
@@ -2839,6 +3231,245 @@ async function commandVerifyWrite(
       "Builder summary must be nonempty, at most 10000 characters, and contain no artifact markers or NUL",
     );
   }
+  return summary;
+}
+
+async function readRangeEvidenceFile(
+  commandContext: CommandContext,
+  parsed: ParsedArguments,
+): Promise<RangeEvidence> {
+  let value: unknown;
+  try {
+    value = JSON.parse(
+      await readFile(
+        path.resolve(commandContext.cwd, requiredOption(parsed, "evidence")),
+        "utf8",
+      ),
+    );
+  } catch {
+    throw new OutcomeError("MALFORMED", "Evidence file is not valid JSON");
+  }
+  if (
+    value !== null &&
+    typeof value === "object" &&
+    "kind" in value &&
+    value.kind === "verification"
+  ) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "Pull request evidence is written with --pr; without it only range evidence is accepted",
+    );
+  }
+  return parseRangeEvidence(value);
+}
+
+// A range lands as commits on one branch with no pull request, so its record
+// and evidence live on the child issue. Nothing here pushes or opens a PR.
+async function commandRangeVerifyWrite(
+  commandContext: CommandContext,
+  parsed: ParsedArguments,
+): Promise<Outcome> {
+  rejectUnknownOptions(parsed, [
+    "issue",
+    "evidence",
+    "lane-nonce",
+    "summary",
+    "dry-run",
+  ]);
+  const summary = builderSummary(parsed);
+  const issueNumber = integerOption(parsed, "issue");
+  const laneNonce = requiredOption(parsed, "lane-nonce");
+  const evidence = await readRangeEvidenceFile(commandContext, parsed);
+  if (evidence.issue !== issueNumber) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "Range evidence belongs to another issue",
+    );
+  }
+  const { branch, baseSha, headSha } = evidence.range;
+  const inspected = await commandContext.git.inspectRange(
+    branch,
+    baseSha,
+    headSha,
+  );
+  if (inspected.contentDigest !== evidence.range.contentDigest) {
+    throw new OutcomeError(
+      "STALE",
+      "Range content differs from the verified content",
+    );
+  }
+  const githubAdapter = await github(commandContext);
+  const policy = await resolveDefaultPolicy(githubAdapter);
+  const actor = await githubAdapter.currentActor();
+  requireRole(actor, policy.config.roles.builders, "builder");
+  if (evidence.actor !== actor) {
+    throw new OutcomeError(
+      "UNAUTHORIZED",
+      "Evidence actor differs from authenticated builder",
+    );
+  }
+  verifyRangeEvidencePolicy(
+    evidence,
+    policy,
+    issueNumber,
+    evidence.range,
+    inspected.files,
+  );
+  const comments = await githubAdapter.listIssueComments(issueNumber);
+  const claims = resolveLiveClaims(
+    comments,
+    issueNumber,
+    policy.config,
+    policy.commitSha,
+    policy.configDigest,
+    commandContext.clock.now(),
+  );
+  if (claims[0]?.actor !== actor || claims[0]?.laneNonce !== laneNonce) {
+    throw new OutcomeError(
+      "UNAUTHORIZED",
+      "Evidence writer does not own the live lane claim",
+    );
+  }
+  const record = RangeRecordSchema.parse({
+    version: 1,
+    kind: "range-record",
+    ...workerIdentity(commandContext, policy, "builder"),
+    issue: issueNumber,
+    range: evidence.range,
+    claimant: actor,
+    builder: actor,
+    laneNonce,
+    claimTokenNonce: claims[0].tokenNonce,
+    policySha: policy.commitSha,
+    configDigest: policy.configDigest,
+    evidenceDigest: evidence.digest,
+    createdAt: commandContext.clock.now().toISOString(),
+  });
+  if (
+    policy.config.authentication?.mode === "shared-login" &&
+    (evidence.worker?.role !== "builder" ||
+      evidence.worker.runId !== record.worker?.runId)
+  ) {
+    throw new OutcomeError(
+      "UNAUTHORIZED",
+      "Evidence belongs to a different builder run",
+    );
+  }
+  const scope = { issue: issueNumber, range: evidence.range, policy };
+  const existingRecords = trustedArtifacts(
+    comments,
+    "range-record",
+    policy.config.roles.builders,
+  ).filter(({ artifact }) => matchesRangeContent(artifact, scope));
+  const existingEvidence = trustedArtifacts(
+    comments,
+    "range-evidence",
+    policy.config.roles.builders,
+  ).filter(({ artifact }) => matchesRangeContent(artifact, scope));
+  // Records and evidence are keyed by content. After a rebase that kept the
+  // content, the pair already recorded for it stays current, so a second pair
+  // for the same content would only make the reviewer's read ambiguous.
+  const recordedDigest =
+    existingRecords.length === 1
+      ? existingRecords[0]!.artifact.evidenceDigest
+      : evidence.digest;
+  const compatibleRecord =
+    existingRecords.length === 1 &&
+    existingRecords[0]!.artifact.builder === actor &&
+    existingRecords[0]!.artifact.claimant === actor &&
+    existingRecords[0]!.artifact.laneNonce === laneNonce &&
+    existingRecords[0]!.artifact.issue === issueNumber;
+  const compatibleEvidence =
+    existingEvidence.length === 1 &&
+    existingEvidence[0]!.artifact.digest === recordedDigest &&
+    existingEvidence[0]!.artifact.actor === actor;
+  if (
+    (existingRecords.length > 0 && !compatibleRecord) ||
+    (existingEvidence.length > 0 && !compatibleEvidence) ||
+    (compatibleRecord &&
+      !compatibleEvidence &&
+      recordedDigest !== evidence.digest)
+  ) {
+    throw new OutcomeError(
+      "CONFLICT",
+      "Range content has conflicting build evidence",
+    );
+  }
+  const summaryBody =
+    summary === undefined
+      ? undefined
+      : `## Builder repair summary (untrusted)\n\nRange: \`${baseSha}..${headSha}\` on \`${branch}\`\n\n${summary}`;
+  const recordedSummary =
+    summaryBody === undefined ||
+    comments.some(
+      (comment) =>
+        comment.author === actor &&
+        (comment.body === summaryBody ||
+          comment.body.endsWith(`\n${summaryBody}`)),
+    );
+  if (compatibleRecord && compatibleEvidence && recordedSummary) {
+    const issue = await githubAdapter.getIssue(issueNumber);
+    if (
+      !booleanOption(parsed, "dry-run") &&
+      ["claimed", "building", "repair"].includes(stateFromLabels(issue.labels))
+    ) {
+      await recordIssueState(githubAdapter, issueNumber, "review");
+    }
+    return success("Range verification evidence is idempotently recorded", {
+      shape: "range",
+      issue: issueNumber,
+      range: existingEvidence[0]!.artifact.range,
+      contentDigest: evidence.range.contentDigest,
+      evidenceDigest: recordedDigest,
+      idempotent: true,
+    });
+  }
+  if (booleanOption(parsed, "dry-run")) {
+    return planned("Range verification evidence post", {
+      shape: "range",
+      issue: issueNumber,
+      range: evidence.range,
+      evidenceDigest: evidence.digest,
+      record,
+      ...(summaryBody === undefined ? {} : { untrustedSummary: summary }),
+    });
+  }
+  const body = [
+    ...(compatibleRecord ? [] : [encodeArtifact("range-record", record)]),
+    ...(compatibleEvidence ? [] : [encodeArtifact("range-evidence", evidence)]),
+    ...(recordedSummary || summaryBody === undefined ? [] : [summaryBody]),
+  ].join("\n");
+  const comment = await postCommentRecover(
+    githubAdapter,
+    issueNumber,
+    body,
+    actor,
+  );
+  await recordIssueState(githubAdapter, issueNumber, "review");
+  return success("Range verification evidence posted", {
+    shape: "range",
+    issue: issueNumber,
+    range: evidence.range,
+    contentDigest: evidence.range.contentDigest,
+    evidenceDigest: recordedDigest,
+    commentId: comment.id,
+  });
+}
+
+async function commandVerifyWrite(
+  commandContext: CommandContext,
+  parsed: ParsedArguments,
+): Promise<Outcome> {
+  if (!parsed.options.has("pr"))
+    return await commandRangeVerifyWrite(commandContext, parsed);
+  rejectUnknownOptions(parsed, [
+    "pr",
+    "evidence",
+    "lane-nonce",
+    "summary",
+    "dry-run",
+  ]);
+  const summary = builderSummary(parsed);
   const prNumber = integerOption(parsed, "pr");
   const evidence = await readEvidenceFile(commandContext, parsed);
   const summaryBody =
@@ -3146,19 +3777,13 @@ async function commandReviewScope(
   commandContext: CommandContext,
   parsed: ParsedArguments,
 ): Promise<Outcome> {
+  const range = rangeInput(parsed);
+  if (range !== undefined)
+    return await commandRangeReviewScope(commandContext, parsed, range);
   rejectUnknownOptions(parsed, ["pr", "namespace"]);
   const githubAdapter = await github(commandContext);
   const scope = await reviewScope(githubAdapter, integerOption(parsed, "pr"));
-  const requestedNamespace = option(parsed, "namespace");
-  if (
-    requestedNamespace !== undefined &&
-    !scope.namespaces.includes(requestedNamespace)
-  ) {
-    throw new OutcomeError(
-      "UNAUTHORIZED",
-      "Requested namespace is outside immutable review scope",
-    );
-  }
+  const requestedNamespace = requestedReviewNamespace(parsed, scope);
   const verified = await verifiedBuild(githubAdapter, scope);
   const [commits, issue] = await Promise.all([
     githubAdapter.listPullRequestCommits(scope.pr.number, scope.pr.headSha),
@@ -3173,20 +3798,12 @@ async function commandReviewScope(
     scope.policy.config.authentication?.mode ?? "strict";
   const actorIndependenceEnforced = authenticationMode === "strict";
   const trivial = scope.tier.tier === "trivial";
-  // A trivial reviewer only ever acts on the one required namespace, so the
-  // other applicable namespaces are dead weight in its context. The PR body is
-  // free-form narrative a reduced review does not need to carry; the title
-  // still says what the change claims to be. Nothing a gate reads is trimmed:
-  // headSha, baseSha, policySha, configDigest, requiredNamespaces,
-  // evidenceDigest and disallowedReviewers are unchanged either way.
-  const namespaces =
-    requestedNamespace !== undefined
-      ? [requestedNamespace]
-      : trivial
-        ? scope.requiredNamespaces
-        : scope.namespaces;
+  // The PR body is free-form narrative a reduced review does not need to
+  // carry; the title still says what the change claims to be.
+  const namespaces = presentedNamespaces(scope, requestedNamespace);
   return success("Immutable review scope loaded", {
     rubric: await reviewRubric(scope.tier.tier),
+    shape: "pull-request",
     pr: scope.pr.number,
     headSha: scope.pr.headSha,
     baseSha: scope.pr.baseSha,
@@ -3224,10 +3841,273 @@ async function commandReviewScope(
   });
 }
 
+function requestedReviewNamespace(
+  parsed: ParsedArguments,
+  scope: ReviewClassification,
+): string | undefined {
+  const requestedNamespace = option(parsed, "namespace");
+  if (
+    requestedNamespace !== undefined &&
+    !scope.namespaces.includes(requestedNamespace)
+  ) {
+    throw new OutcomeError(
+      "UNAUTHORIZED",
+      "Requested namespace is outside immutable review scope",
+    );
+  }
+  return requestedNamespace;
+}
+
+// A trivial reviewer only ever acts on the one required namespace, so the
+// other applicable namespaces are dead weight in its context. Nothing a gate
+// reads is trimmed: the bound commits, policySha, configDigest,
+// requiredNamespaces, evidenceDigest and disallowedReviewers are unchanged
+// either way.
+function presentedNamespaces(
+  scope: ReviewClassification,
+  requestedNamespace: string | undefined,
+): string[] {
+  return requestedNamespace !== undefined
+    ? [requestedNamespace]
+    : scope.tier.tier === "trivial"
+      ? scope.requiredNamespaces
+      : scope.namespaces;
+}
+
+async function commandRangeReviewScope(
+  commandContext: CommandContext,
+  parsed: ParsedArguments,
+  input: RangeInput,
+): Promise<Outcome> {
+  rejectUnknownOptions(parsed, [...RANGE_FLAGS, "namespace"]);
+  const githubAdapter = await github(commandContext);
+  const scope = await rangeReviewScope(commandContext, githubAdapter, input);
+  const requestedNamespace = requestedReviewNamespace(parsed, scope);
+  const verified = await verifiedRange(githubAdapter, scope);
+  const issue = await githubAdapter.getIssue(scope.issue);
+  const authenticationMode =
+    scope.policy.config.authentication?.mode ?? "strict";
+  const actorIndependenceEnforced = authenticationMode === "strict";
+  return success("Immutable range review scope loaded", {
+    rubric: await reviewRubric(scope.tier.tier),
+    shape: "range",
+    issue: scope.issue,
+    range: scope.range,
+    policySha: scope.policy.commitSha,
+    configDigest: scope.policy.configDigest,
+    files: scope.files,
+    namespaces: presentedNamespaces(scope, requestedNamespace),
+    requiredNamespaces: scope.requiredNamespaces,
+    tier: scope.tier.tier,
+    tierReasons: scope.tier.reasons,
+    controlPlane: scope.controlPlane,
+    highRisk: scope.highRisk,
+    evidenceDigest: verified.evidence.digest,
+    verification: {
+      range: verified.evidence.range,
+      contentDigest: scope.range.contentDigest,
+      evidenceDigest: verified.evidence.digest,
+      verified: true,
+    },
+    // Read from local Git and supplied by the builder: untrusted narrative.
+    commits: scope.commits,
+    authenticationMode,
+    actorIndependenceEnforced,
+    disallowedReviewers: actorIndependenceEnforced
+      ? [...rangeParticipantActors(verified)]
+      : [],
+    untrusted: {
+      issue: { number: issue.number, title: issue.title, body: issue.body },
+    },
+  });
+}
+
+async function commandRangeReviewPrepare(
+  commandContext: CommandContext,
+  parsed: ParsedArguments,
+  input: RangeInput,
+): Promise<Outcome> {
+  rejectUnknownOptions(parsed, RANGE_FLAGS);
+  const adapter = await github(commandContext);
+  const scope = await rangeReviewScope(commandContext, adapter, input);
+  const verified = await verifiedRange(adapter, scope);
+  const actor = await adapter.currentActor();
+  requireRole(actor, scope.policy.config.roles.reviewers, "reviewer");
+  if (
+    scope.policy.config.authentication?.mode !== "shared-login" &&
+    rangeParticipantActors(verified).has(actor)
+  ) {
+    throw new OutcomeError(
+      "UNAUTHORIZED",
+      "Review preparation requires an independent actor",
+    );
+  }
+  const acquired = await commandContext.git.prepareReview(
+    adapter.repository,
+    input.baseSha,
+    input.headSha,
+    "local",
+  );
+  if (
+    (await commandContext.git.rangeContentDigest(
+      input.baseSha,
+      input.headSha,
+    )) !== scope.range.contentDigest
+  ) {
+    throw new OutcomeError("STALE", "Range content changed during acquisition");
+  }
+  return success("Immutable range patch acquired", {
+    shape: "range",
+    issue: scope.issue,
+    range: scope.range,
+    policySha: scope.policy.commitSha,
+    files: scope.files,
+    ...acquired,
+  });
+}
+
+async function commandRangeReviewPost(
+  commandContext: CommandContext,
+  parsed: ParsedArguments,
+  input: RangeInput,
+): Promise<Outcome> {
+  rejectUnknownOptions(parsed, [
+    ...RANGE_FLAGS,
+    "namespace",
+    "verdict",
+    "summary",
+    "dry-run",
+  ]);
+  const githubAdapter = await github(commandContext);
+  const scope = await rangeReviewScope(commandContext, githubAdapter, input);
+  const verified = await verifiedRange(githubAdapter, scope);
+  const actor = await githubAdapter.currentActor();
+  requireRole(actor, scope.policy.config.roles.reviewers, "reviewer");
+  const identity = workerIdentity(commandContext, scope.policy, "reviewer");
+  if (
+    !independentRangeReviewer(scope.policy, verified, { actor, ...identity })
+  ) {
+    throw new OutcomeError(
+      "UNAUTHORIZED",
+      "Reviewer participated in the range claim, build, or evidence",
+    );
+  }
+  const namespace = requiredOption(parsed, "namespace");
+  if (!scope.namespaces.includes(namespace)) {
+    throw new OutcomeError(
+      "UNAUTHORIZED",
+      "Review namespace is outside immutable scope",
+    );
+  }
+  const parsedVerdict = RangeVerdictSchema.safeParse({
+    version: 1,
+    kind: "range-verdict",
+    ...identity,
+    issue: scope.issue,
+    range: scope.range,
+    actor,
+    role: "reviewer",
+    policySha: scope.policy.commitSha,
+    configDigest: scope.policy.configDigest,
+    namespace,
+    verdict: requiredOption(parsed, "verdict"),
+    summary: requiredOption(parsed, "summary"),
+    createdAt: commandContext.clock.now().toISOString(),
+  });
+  if (!parsedVerdict.success) {
+    throw new OutcomeError("INVALID_INPUT", "Review verdict is invalid", {
+      issues: parsedVerdict.error.issues,
+    });
+  }
+  if (booleanOption(parsed, "dry-run")) {
+    return planned("Range verdict post", {
+      shape: "range",
+      verdict: parsedVerdict.data,
+    });
+  }
+  const comment = await postCommentRecover(
+    githubAdapter,
+    scope.issue,
+    encodeArtifact("range-verdict", parsedVerdict.data),
+    actor,
+  );
+  if (parsedVerdict.data.verdict === "request-changes") {
+    await recordIssueState(githubAdapter, scope.issue, "repair");
+  }
+  return success("Range verdict posted", {
+    shape: "range",
+    verdict: parsedVerdict.data,
+    commentId: comment.id,
+  });
+}
+
+async function commandReviewCheck(
+  commandContext: CommandContext,
+  parsed: ParsedArguments,
+): Promise<Outcome> {
+  if (parsed.options.has("pr")) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "review check reads only a range; a pull request is gated by ship check",
+    );
+  }
+  const input = rangeInput(parsed)!;
+  rejectUnknownOptions(parsed, RANGE_FLAGS);
+  const githubAdapter = await github(commandContext);
+  const scope = await rangeReviewScope(commandContext, githubAdapter, input);
+  const verified = await verifiedRange(githubAdapter, scope);
+  const latest = latestRangeVerdicts(verified.comments, scope);
+  const missingVerdicts = scope.requiredNamespaces.filter((namespace) => {
+    const verdict = latest.get(namespace);
+    return (
+      verdict?.artifact.verdict !== "approve" ||
+      !independentRangeReviewer(scope.policy, verified, {
+        actor: verdict.comment.author,
+        worker: verdict.artifact.worker,
+      })
+    );
+  });
+  if (missingVerdicts.length > 0) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Trusted independent range verdicts are missing",
+      {
+        shape: "range",
+        contentDigest: scope.range.contentDigest,
+        missingVerdicts,
+      },
+    );
+  }
+  return success("Range review is approved", {
+    shape: "range",
+    issue: scope.issue,
+    range: scope.range,
+    contentDigest: scope.range.contentDigest,
+    policySha: scope.policy.commitSha,
+    configDigest: scope.policy.configDigest,
+    requiredNamespaces: scope.requiredNamespaces,
+    evidenceDigest: verified.evidence.digest,
+    controlPlane: scope.controlPlane,
+    highRisk: scope.highRisk,
+    verdicts: scope.requiredNamespaces.map((namespace) => {
+      const verdict = latest.get(namespace)!;
+      return {
+        namespace,
+        actor: verdict.artifact.actor,
+        range: verdict.artifact.range,
+        commentId: verdict.comment.id,
+      };
+    }),
+  });
+}
+
 async function commandReviewPrepare(
   commandContext: CommandContext,
   parsed: ParsedArguments,
 ): Promise<Outcome> {
+  const range = rangeInput(parsed);
+  if (range !== undefined)
+    return await commandRangeReviewPrepare(commandContext, parsed, range);
   rejectUnknownOptions(parsed, ["pr", "sha"]);
   const number = integerOption(parsed, "pr");
   const sha = requiredSha(requiredOption(parsed, "sha"));
@@ -3279,6 +4159,9 @@ async function commandReviewPost(
   commandContext: CommandContext,
   parsed: ParsedArguments,
 ): Promise<Outcome> {
+  const range = rangeInput(parsed);
+  if (range !== undefined)
+    return await commandRangeReviewPost(commandContext, parsed, range);
   rejectUnknownOptions(parsed, [
     "pr",
     "sha",
@@ -4591,6 +5474,8 @@ export async function executeCommand(
       return await commandReviewScope(commandContext, parsed);
     if (second === "post")
       return await commandReviewPost(commandContext, parsed);
+    if (second === "check")
+      return await commandReviewCheck(commandContext, parsed);
   }
   if (group === "heal-ci") {
     if (/^[1-9]\d*$/.test(second ?? "")) {

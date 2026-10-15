@@ -143,6 +143,11 @@ Options with no recommendation are fine. A quiet resolution is not.
 
 `requiredNamespaces` already reflects the tier. Satisfy that list. Do not recompute it.
 
+A review has one of two shapes, and `review scope` reports which one it read as `shape`.
+`--pr <n>` reviews a pull request at its head SHA.
+`--issue <n> --branch <b> --base <sha> --head <sha>` reviews a commit range from local Git objects and binds the verdict to the range's content digest, so a rebase that keeps the content keeps the verdict.
+The shapes never substitute for each other: a pull request verdict never satisfies `review check`, and a range verdict never satisfies `ship check`.
+
 The routing is default-deny, so `full` is what you get whenever anything could not be established — including a diff whose size could not be read. That is the design working.
 
 ---

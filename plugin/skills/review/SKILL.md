@@ -33,6 +33,13 @@ The checked GitHub actor is `data.verdict.actor`; do not independently reject a 
 
 Review only the immutable head, base-branch policy, diff, CI, and evidence returned by the CLI.
 
+## Range shape
+
+A commit range on one branch with no pull request is reviewed by passing `--issue <n> --branch <b> --base <sha> --head <sha>` in place of `--pr <number>` to `review scope`, `review prepare`, and `review post`, which then takes no `--sha`.
+The two shapes never substitute for each other, and `data.shape` reports which one scope read.
+A range verdict binds `data.range.contentDigest`, so a rebase that keeps the content keeps the verdict and any content change voids it.
+`agent-pipeline review check` with the same range flags is the read-only gate that a range has every required independent approval.
+
 ## Depth by tier
 
 `review scope` computes `data.tier` from the immutable diff and returns only the matching checklist in `data.rubric`.

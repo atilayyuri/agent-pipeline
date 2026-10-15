@@ -615,6 +615,25 @@ In shared-login mode, actor independence is not enforced and that list is empty;
 Use `review post --dry-run` as the authoritative eligibility check; the checked actor is `data.verdict.actor`.
 Shared-login does not waive independent human approval for control-plane or high-risk changes.
 
+Review a commit range on one branch instead of a pull request:
+
+```bash
+agent-pipeline verify commands --issue 12 --lane-nonce UUID --base BASE_SHA --branch epic/7
+agent-pipeline verify write --issue 12 --evidence PATH --lane-nonce UUID
+agent-pipeline review scope --issue 12 --branch epic/7 --base BASE_SHA --head HEAD_SHA
+agent-pipeline review post --issue 12 --branch epic/7 --base BASE_SHA --head HEAD_SHA \
+  --namespace code-review --verdict approve --summary "..." --dry-run
+agent-pipeline review check --issue 12 --branch epic/7 --base BASE_SHA --head HEAD_SHA
+```
+
+The range flags and `--pr` are mutually exclusive, and `data.shape` reports `range` or `pull-request`.
+Range artifacts (`range-record`, `range-evidence`, `range-verdict`) are posted on the issue, and the range is read only from local Git objects.
+They bind `data.range.contentDigest`, a SHA-256 over a pinned, normalized `base..head` diff, so a rebase that preserves content keeps them and a content change voids them.
+They are current while their `configDigest` matches the live default-branch policy.
+The range must be linear, `base` must be an ancestor of `head`, and `head` must be on the local branch.
+`review check` succeeds only when every required namespace has a latest independent `approve` for the current content digest; otherwise it is `BLOCKED` with `data.missingVerdicts`.
+A pull request verdict never satisfies `review check`, and a range verdict never satisfies `ship check`.
+
 Inspect CI healing eligibility:
 
 ```bash

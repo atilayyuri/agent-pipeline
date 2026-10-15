@@ -7,6 +7,7 @@ import path from "node:path";
 import {
   BuildRecordSchema,
   ClaimRecordSchema,
+  RangeVerdictSchema,
   ReviewVerdictSchema,
   VerificationEvidenceSchema,
   decodeArtifact,
@@ -2803,6 +2804,49 @@ describe("release-blocking command integrity", () => {
     ).toBe(false);
   });
 
+  it("never lets a range verdict satisfy a pull request gate", async () => {
+    const root = await workspace("ship-range-verdict");
+    directories.push(root);
+    const config = policyConfig();
+    const { runner, comments } = shipRunner(config);
+    expect(
+      (
+        await executeCommand(["ship", "check", "--pr", "7"], {
+          cwd: root,
+          runner,
+        })
+      ).ok,
+    ).toBe(true);
+    const verdict = ReviewVerdictSchema.parse(
+      decodeArtifact(comments[2]!.body, "review-verdict"),
+    );
+    comments[2]!.body = encodeArtifact(
+      "range-verdict",
+      RangeVerdictSchema.parse({
+        version: 1,
+        kind: "range-verdict",
+        issue: 9,
+        range: {
+          branch: "feature",
+          baseSha,
+          headSha,
+          contentDigest: "9".repeat(64),
+        },
+        actor: verdict.actor,
+        role: "reviewer",
+        policySha: verdict.policySha,
+        configDigest: verdict.configDigest,
+        namespace: verdict.namespace,
+        verdict: "approve",
+        summary: verdict.summary,
+        createdAt: verdict.createdAt,
+      }),
+    );
+    await expect(
+      executeCommand(["ship", "check", "--pr", "7"], { cwd: root, runner }),
+    ).rejects.toMatchObject({ outcome: { code: "BLOCKED" } });
+  });
+
   it("uses match-head immediately after a live head reread and verifies queue state", async () => {
     const root = await workspace("ship-toctou");
     directories.push(root);
@@ -3098,6 +3142,7 @@ describe("release-blocking command integrity", () => {
       data: {
         tier: "trivial",
         rubric: await reviewRubric("trivial"),
+        shape: "pull-request",
         namespaces: ["source"],
         requiredNamespaces: ["source"],
         headSha,

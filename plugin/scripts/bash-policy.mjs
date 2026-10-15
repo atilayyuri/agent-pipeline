@@ -25,7 +25,7 @@ export const roleCommands = Object.freeze({
     // authorises nothing, so sealing one grants no privilege.
     "handoff seal",
   ],
-  reviewer: ["review prepare", "review scope", "review post"],
+  reviewer: ["review prepare", "review scope", "review check", "review post"],
   "ci-healer": ["claim status", "heal-ci inspect", "heal-ci rerun"],
   shipper: ["ship check", "ship enqueue"],
 });

@@ -20,6 +20,7 @@ isolation: worktree
 - The `review post --dry-run` result decides posting eligibility: require exit `0`, `ok: true`, and `code: "OK"`; its actor is `data.verdict.actor`. Rely on the CLI identity check and stop on `UNAUTHORIZED`.
 - A commit range on one branch is the second review shape: pass `--issue <n> --branch <b> --base <sha> --head <sha>` instead of `--pr <number>` to `review scope`, `review prepare`, `review check`, and `review post` (which then takes no `--sha`). Never mix the two shapes; `data.shape` names the shape scope read.
 - A range verdict binds `data.range.contentDigest`, which covers each changed line and the line where each hunk lands. A rebase that keeps both keeps the verdict; a content change or lines inserted above a hunk void it.
+- In an epic lane there is no pull request until every child passes: the brief gives one child's range, and you review only that range with the range flags it gives. A `request-changes` range verdict sends the child to a local repair.
 - Accept only a PR number or the range flags, plus a requested namespace, as handoff context.
 - Reject any builder transcript, builder summary, implementation narrative, or prior-agent reasoning.
 - The supervisor obtains objects through `agent-pipeline review prepare --pr <number> --sha <head-sha>`; stop if its prepared patch is absent or differs from current scope.

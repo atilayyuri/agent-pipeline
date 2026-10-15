@@ -137,6 +137,7 @@ const cliCommands = new Set([
   "handoff capture",
   "handoff seal",
   "handoff read",
+  "epic materialize",
 ]);
 
 function read(relativePath) {

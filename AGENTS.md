@@ -215,6 +215,17 @@ When reading one: re-derive the proven half rather than trusting it. `stalePolic
 
 ---
 
+## An epic is one lane
+
+An approved epic runs as one lane on one branch and ships as one pull request.
+A human approver links the plan's child issues with `epic materialize`; nobody else does.
+Hand the supervisor the epic issue, never a child: `operate next-state` on a child names its epic and routes nobody.
+As builder, build only the child the supervisor names, as new commits on the epic branch, and verify that child's range with `verify commands --base --branch`; never push or open a pull request for a child.
+As reviewer, judge only the child's commit range with the range verbs; a `request-changes` verdict sends the child back to a local repair.
+After every child's range passes, the builder opens the epic's single pull request, which then gets one whole-PR review before the single merge.
+
+---
+
 ## Verbs you will reach for
 
 `agent-pipeline <group> --help` prints the exact usage. Do not guess flags.

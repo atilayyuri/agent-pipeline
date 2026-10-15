@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { evaluateBashHook } from "./bash-policy.mjs";
+import { evaluateBashHook, evaluatePipelineArguments } from "./bash-policy.mjs";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const hook = join(root, "scripts", "enforce-bash.mjs");
@@ -222,6 +222,53 @@ for (const command of [
     assert.equal(result.status, 0, result.stderr);
   });
 }
+
+test("managed epic lanes bind branch and range flags to the lane", () => {
+  const base = "a".repeat(40);
+  const head = "b".repeat(40);
+  const environment = {
+    AGENT_PIPELINE_ISSUE: "11",
+    AGENT_PIPELINE_BRANCH: "agent-pipeline/issue-10-0123abcd",
+    AGENT_PIPELINE_RANGE_BASE: base,
+    AGENT_PIPELINE_RANGE_HEAD: head,
+  };
+  const review = (overrides) => {
+    const flags = {
+      "--issue": "11",
+      "--branch": environment.AGENT_PIPELINE_BRANCH,
+      "--base": base,
+      "--head": head,
+      ...overrides,
+    };
+    return [
+      "review",
+      "post",
+      ...Object.entries(flags).flat(),
+      "--namespace",
+      "source",
+      "--verdict",
+      "approve",
+      "--summary",
+      "ok",
+    ];
+  };
+  const decide = (args, env = environment) =>
+    evaluatePipelineArguments(args, "reviewer", env);
+  assert.equal(decide(review({})).allowed, true, decide(review({})).reason);
+  for (const [flag, value] of [
+    ["--branch", "agent-pipeline/issue-10-ffffffff"],
+    ["--base", head],
+    ["--head", base],
+  ]) {
+    const decision = decide(review({ [flag]: value }));
+    assert.equal(decision.allowed, false, flag);
+    assert.equal(decision.reason, `${flag} must match the managed lane`);
+  }
+  assert.equal(
+    decide(review({ "--base": head }), { AGENT_PIPELINE_ISSUE: "11" }).allowed,
+    true,
+  );
+});
 
 test("policy case inventory remains complete", () => {
   assert.equal(policyCases.length, 21);

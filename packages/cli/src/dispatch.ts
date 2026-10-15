@@ -143,6 +143,8 @@ function roleFor(parsed: ParsedArguments): CommandRole {
   }
   if (group === "check-epic-plan")
     return { role: "plan-checker", protected: true };
+  if (group === "epic" && action === "materialize")
+    return { role: "operator", protected: true, human: true };
   if (group === "review")
     return {
       role: "reviewer",

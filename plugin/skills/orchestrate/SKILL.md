@@ -22,6 +22,8 @@ The default is one lane, not unbounded parallel work.
 Use `--dry-run` for a read-only routing preview.
 The supervisor owns claims, fresh worktrees, role credentials, heartbeats, bounded retries, cancellation, and state read-back.
 Do not implement a second dispatch loop or spawn nested agents.
+For an epic, pass the epic issue, never a child; the supervisor builds and range-reviews each child in turn on the epic's one branch, then opens its single pull request.
+An approved and checked epic plan stops until the operator runs `agent-pipeline epic materialize --epic <number>`.
 
 Apply token and credit efficiency automatically, without reducing correctness or required verification.
 Use direct deterministic commands for routine inspection and routing; avoid repeated reads and speculative parallel workers.

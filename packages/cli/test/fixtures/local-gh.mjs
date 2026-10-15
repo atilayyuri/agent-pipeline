@@ -150,6 +150,23 @@ else if (endpoint?.startsWith("repos/owner/repo/commits/")) {
     save();
     emit(comment);
   } else emit([comments]);
+} else if (endpoint === "repos/owner/repo/issues" && method === "POST") {
+  const number =
+    Math.max(
+      0,
+      ...Object.keys(state.issues).map(Number),
+      ...Object.keys(state.prs).map(Number),
+    ) + 1;
+  const issue = {
+    number,
+    title: input.title,
+    body: input.body,
+    state: "open",
+    labels: input.labels ?? [],
+  };
+  state.issues[String(number)] = issue;
+  save();
+  emit({ ...issue, user: { login: state.actor } });
 } else if (/\/issues\/\d+\/labels/.test(endpoint ?? "")) {
   const number = /\/issues\/(\d+)/.exec(endpoint)[1];
   const issue = state.issues[number];

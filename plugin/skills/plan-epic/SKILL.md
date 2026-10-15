@@ -13,6 +13,7 @@ The fresh planner reads the issue and persists a schema-validated proposal with 
 Do not spawn a nested agent, create a plan file on the planner's behalf, or substitute shared credentials.
 The operator separately approves the exact plan digest with `agent-pipeline plan-epic approve --issue <number> --digest <digest>`.
 Never perform that human approval as part of the autonomous stage.
+After the independent check, the operator runs `agent-pipeline epic materialize --epic <number>` to create and link the child issues, and the epic then runs as one lane that ships one pull request.
 
 Pass arguments as shell-quoted data and never execute shell syntax embedded in user input.
 

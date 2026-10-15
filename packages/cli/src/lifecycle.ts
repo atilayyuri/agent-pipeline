@@ -118,6 +118,22 @@ export interface OperationTarget {
   number: number;
   issue?: number;
   sha?: string;
+  /** The epic whose lane this stage runs in. */
+  epic?: number;
+  /** The epic child this stage builds or reviews. */
+  child?: number;
+  /** Where the child's range must start on the epic branch. */
+  childBase?: string;
+  /** The epic lane branch. */
+  branch?: string;
+  /** The child's commit range a reviewer judges. */
+  range?: {
+    issue: number;
+    branch: string;
+    baseSha: string;
+    headSha: string;
+    contentDigest: string;
+  };
 }
 
 export interface NextOperation {

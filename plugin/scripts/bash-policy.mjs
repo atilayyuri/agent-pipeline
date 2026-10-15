@@ -240,6 +240,9 @@ export function evaluatePipelineArguments(
     ["--issue", "AGENT_PIPELINE_ISSUE"],
     ["--pr", "AGENT_PIPELINE_PR"],
     ["--lane-nonce", "AGENT_PIPELINE_LANE_NONCE"],
+    ["--branch", "AGENT_PIPELINE_BRANCH"],
+    ["--base", "AGENT_PIPELINE_RANGE_BASE"],
+    ["--head", "AGENT_PIPELINE_RANGE_HEAD"],
   ]) {
     const expected = environment[name];
     if (expected === undefined) continue;

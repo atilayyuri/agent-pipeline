@@ -142,7 +142,43 @@ interface Route {
   headSha?: string;
   baseSha?: string;
   policySha?: string;
+  epic?: number;
+  child?: number;
+  childBase?: string;
+  branch?: string;
+  range?: RangeTarget;
   fingerprint: string;
+}
+
+interface RangeTarget {
+  issue: number;
+  branch: string;
+  baseSha: string;
+  headSha: string;
+  contentDigest: string;
+}
+
+function decodeRange(value: unknown): RangeTarget | undefined {
+  if (value === undefined) return undefined;
+  if (
+    !object(value) ||
+    !positive(value.issue) ||
+    typeof value.branch !== "string" ||
+    !/^agent-pipeline\/issue-[1-9]\d*-[0-9a-f]{8}$/.test(value.branch) ||
+    !sha(value.baseSha) ||
+    !sha(value.headSha) ||
+    typeof value.contentDigest !== "string" ||
+    !/^[0-9a-f]{64}$/.test(value.contentDigest)
+  ) {
+    throw new OutcomeError("MALFORMED", "Routing returned a malformed range");
+  }
+  return {
+    issue: value.issue,
+    branch: value.branch,
+    baseSha: value.baseSha,
+    headSha: value.headSha,
+    contentDigest: value.contentDigest,
+  };
 }
 
 interface LaneMetadata {
@@ -275,9 +311,44 @@ function decodeRoute(value: unknown, issue: number): Route {
       : undefined;
   const baseSha = sha(value.baseSha) ? value.baseSha : undefined;
   const policySha = sha(value.policySha) ? value.policySha : undefined;
+  const epic = positive(target.epic) ? target.epic : undefined;
+  const child = positive(target.child) ? target.child : undefined;
+  const childBase = sha(target.childBase) ? target.childBase : undefined;
+  const branch =
+    typeof target.branch === "string" &&
+    /^agent-pipeline\/issue-[1-9]\d*-[0-9a-f]{8}$/.test(target.branch)
+      ? target.branch
+      : undefined;
+  const range = decodeRange(target.range);
   if (
-    (["reviewer", "ci-healer", "shipper"].includes(String(value.next)) &&
+    (target.epic !== undefined && epic !== issue) ||
+    (target.child !== undefined && child === undefined) ||
+    (target.childBase !== undefined && childBase === undefined) ||
+    (target.branch !== undefined && branch === undefined) ||
+    ((child !== undefined || range !== undefined) && epic === undefined) ||
+    (range !== undefined && (range.issue !== child || pr !== undefined)) ||
+    (childBase !== undefined && child === undefined)
+  ) {
+    throw new OutcomeError(
+      "MALFORMED",
+      "Routing returned an invalid epic stage",
+    );
+  }
+  if (
+    (value.next === "reviewer" &&
+      range === undefined &&
       (pr === undefined || headSha === undefined)) ||
+    (["ci-healer", "shipper"].includes(String(value.next)) &&
+      (pr === undefined || headSha === undefined)) ||
+    (range !== undefined && value.next !== "reviewer") ||
+    (child !== undefined &&
+      value.next !== null &&
+      value.next !== "builder" &&
+      value.next !== "reviewer") ||
+    (value.next === "builder" &&
+      child !== undefined &&
+      childBase === undefined &&
+      range === undefined) ||
     (value.next === null && typeof value.stop !== "string")
   ) {
     throw new OutcomeError(
@@ -294,6 +365,11 @@ function decodeRoute(value: unknown, issue: number): Route {
     ...(headSha === undefined ? {} : { headSha }),
     ...(baseSha === undefined ? {} : { baseSha }),
     ...(policySha === undefined ? {} : { policySha }),
+    ...(epic === undefined ? {} : { epic }),
+    ...(child === undefined ? {} : { child }),
+    ...(childBase === undefined ? {} : { childBase }),
+    ...(branch === undefined ? {} : { branch }),
+    ...(range === undefined ? {} : { range }),
     fingerprint: JSON.stringify([
       target.kind,
       target.number,
@@ -306,6 +382,9 @@ function decodeRoute(value: unknown, issue: number): Route {
       baseSha,
       policySha,
       value.configDigest,
+      ...(epic === undefined
+        ? []
+        : [epic, child, childBase, branch, range ?? null]),
     ]),
   };
 }
@@ -681,6 +760,14 @@ function claimArgs(action: string, route: Route, nonce: string): string[] {
   ];
 }
 
+function childClaimArgs(
+  action: string,
+  child: number,
+  nonce: string,
+): string[] {
+  return ["claim", action, "--issue", String(child), "--lane-nonce", nonce];
+}
+
 function claimExpiry(value: unknown, nonce: string): number {
   const claim = object(value) && object(value.claim) ? value.claim : undefined;
   const expiresAt =
@@ -766,6 +853,7 @@ async function runLane(
   let metadata: LaneMetadata | undefined;
   let lease: Route | undefined;
   let leaseExpiresAt: number | undefined;
+  const childLeases = new Set<number>();
   const readRole = options.requestedRole ?? "builder";
   const observe = (route: Route) => {
     report.next = route.next;
@@ -821,6 +909,13 @@ async function runLane(
         return report;
       }
       metadata ??= await laneWorktree(dependencies, context, route);
+      if (route.branch !== undefined && route.branch !== metadata.branch) {
+        throw new OutcomeError(
+          "CONFLICT",
+          "The epic branch does not match this lane's managed checkout",
+          { branch: route.branch, laneBranch: metadata.branch },
+        );
+      }
       const readOnly =
         route.next === "reviewer" ||
         route.next === "shipper" ||
@@ -871,23 +966,42 @@ async function runLane(
         report.worktrees.push(cwd);
       }
       if (route.next === "reviewer") {
+        const range = route.range;
         const prepared = checked(
           await dependencies.execute(
-            [
-              "review",
-              "prepare",
-              "--pr",
-              String(route.pr),
-              "--sha",
-              route.headSha!,
-            ],
+            range === undefined
+              ? [
+                  "review",
+                  "prepare",
+                  "--pr",
+                  String(route.pr),
+                  "--sha",
+                  route.headSha!,
+                ]
+              : [
+                  "review",
+                  "prepare",
+                  "--issue",
+                  String(range.issue),
+                  "--branch",
+                  range.branch,
+                  "--base",
+                  range.baseSha,
+                  "--head",
+                  range.headSha,
+                ],
             { cwd, role: "reviewer" },
           ),
         );
         if (
           !object(prepared) ||
-          prepared.pr !== route.pr ||
-          prepared.headSha !== route.headSha ||
+          (range === undefined
+            ? prepared.pr !== route.pr || prepared.headSha !== route.headSha
+            : prepared.shape !== "range" ||
+              prepared.issue !== range.issue ||
+              !object(prepared.range) ||
+              prepared.range.headSha !== range.headSha ||
+              prepared.range.contentDigest !== range.contentDigest) ||
           typeof prepared.directory !== "string" ||
           typeof prepared.diffFile !== "string" ||
           !path.isAbsolute(prepared.directory) ||
@@ -915,6 +1029,19 @@ async function runLane(
         );
         lease = route;
         leaseExpiresAt = claimExpiry(acquired, metadata.nonce);
+        if (route.child !== undefined && !childLeases.has(route.child)) {
+          // A child's range binds to a claim carrying the epic lane's nonce.
+          claimExpiry(
+            checked(
+              await dependencies.execute(
+                childClaimArgs("acquire", route.child, metadata.nonce),
+                { cwd, role: "builder" },
+              ),
+            ),
+            metadata.nonce,
+          );
+          childLeases.add(route.child);
+        }
       }
       const workerRole = route.next;
       const managedDirtyResume =
@@ -934,7 +1061,9 @@ async function runLane(
       if (
         beforeWorker.next !== workerRole ||
         beforeWorker.pr !== route.pr ||
-        beforeWorker.headSha !== route.headSha
+        beforeWorker.headSha !== route.headSha ||
+        beforeWorker.child !== route.child ||
+        JSON.stringify(beforeWorker.range) !== JSON.stringify(route.range)
       ) {
         route = beforeWorker;
         observe(route);
@@ -959,11 +1088,26 @@ async function runLane(
                     role: "builder",
                     signal,
                   })
-                  .then((outcome) => {
+                  .then(async (outcome) => {
                     leaseExpiresAt = claimExpiry(
                       checked(outcome),
                       metadata!.nonce,
                     );
+                    for (const child of childLeases) {
+                      claimExpiry(
+                        checked(
+                          await dependencies.execute(
+                            childClaimArgs("renew", child, metadata!.nonce),
+                            {
+                              cwd: metadata!.worktree,
+                              role: "builder",
+                              signal,
+                            },
+                          ),
+                        ),
+                        metadata!.nonce,
+                      );
+                    }
                   })
                   .catch(() => {
                     renewalFailed = true;
@@ -988,6 +1132,7 @@ async function runLane(
       const laneNonce = metadata.nonce;
       let preparedIssueContract: { title: string; body: string } | undefined;
       let preparedReviewVerdicts: BuildReviewVerdict[] | undefined;
+      const scopeIssue = route.child ?? issue;
       try {
         if (managedDirtyResume) {
           const worktree = await realpath(cwd);
@@ -995,7 +1140,7 @@ async function runLane(
             await withManagedDirtyResumeScope(
               {
                 action,
-                issue,
+                issue: scopeIssue,
                 laneNonce,
                 worktree,
                 role: "builder",
@@ -1009,7 +1154,7 @@ async function runLane(
                     "build",
                     action,
                     "--issue",
-                    String(issue),
+                    String(scopeIssue),
                     "--lane-nonce",
                     laneNonce,
                     ...(route.pr === undefined
@@ -1019,7 +1164,8 @@ async function runLane(
                   { cwd, role: "builder", signal },
                 ),
             );
-          checked(await preflight("sync"));
+          // Syncing would rewrite the earlier children's approved ranges.
+          if (route.epic === undefined) checked(await preflight("sync"));
           const prepared = checked(await preflight("prepare"));
           if (
             !object(prepared) ||
@@ -1076,7 +1222,24 @@ async function runLane(
               : { modelSelection: options.modelSelection }),
             runtime: options.runtime,
             role: workerRole,
-            issue,
+            issue: route.range?.issue ?? scopeIssue,
+            ...(route.epic === undefined
+              ? {}
+              : {
+                  epicStage: {
+                    epic: route.epic,
+                    branch: metadata.branch,
+                    ...(route.child === undefined
+                      ? {}
+                      : { child: route.child }),
+                    ...(route.childBase === undefined
+                      ? {}
+                      : { childBase: route.childBase }),
+                    ...(route.range === undefined
+                      ? {}
+                      : { range: route.range }),
+                  },
+                }),
             ...(route.pr === undefined ? {} : { pr: route.pr }),
             ...(route.headSha === undefined ? {} : { headSha: route.headSha }),
             cwd,
@@ -1200,6 +1363,18 @@ async function runLane(
     }
   } finally {
     cancelDeadline();
+    if (metadata !== undefined) {
+      for (const child of childLeases) {
+        try {
+          await originalExecute(
+            childClaimArgs("release", child, metadata.nonce),
+            { cwd: metadata.worktree, role: "builder" },
+          );
+        } catch {
+          // The child's claim lapses on its own; the epic claim release below reports.
+        }
+      }
+    }
     if (lease !== undefined && metadata !== undefined) {
       try {
         const outcome = await originalExecute(

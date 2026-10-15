@@ -284,6 +284,144 @@ writeFileSync('arguments.json', JSON.stringify({
     },
   );
 
+  it("binds an epic stage's branch and range into the worker environment and prompt", async () => {
+    const root = await workspace("runtime-epic");
+    directories.push(root);
+    const script = path.join(root, "worker.mjs");
+    await writeFile(
+      script,
+      `import {writeFileSync} from 'node:fs';
+writeFileSync(process.env.AGENT_PIPELINE_ROLE + '.json', JSON.stringify({
+  args: process.argv.slice(2),
+  env: Object.fromEntries(Object.entries(process.env).filter(([name]) => /^AGENT_PIPELINE_(ISSUE|EPIC|BRANCH|RANGE_)/.test(name)))
+}));`,
+    );
+    const review = path.join(root, "review");
+    await mkdir(review);
+    const branch = "agent-pipeline/issue-10-0123abcd";
+    const base = "a".repeat(40);
+    const head = "b".repeat(40);
+    const range = {
+      issue: 11,
+      branch,
+      baseSha: base,
+      headSha: head,
+      contentDigest: "d".repeat(64),
+    };
+    const dependencies = {
+      runner: new NodeProcessRunner(),
+      bundleRoot,
+      workerEnvironment: () => ({ PATH: process.env.PATH }),
+      executable: process.execPath,
+      executableArgs: [script],
+    };
+    const request = {
+      runtime: "claude" as const,
+      cwd: root,
+      laneNonce: "epic-lane",
+      stageDirectory: path.join(root, "stage"),
+      timeoutMs: 5_000,
+    };
+    const observed = async (role: string) =>
+      JSON.parse(await readFile(path.join(root, `${role}.json`), "utf8")) as {
+        args: string[];
+        env: Record<string, string>;
+      };
+    expect(
+      (
+        await runRuntimeWorker(
+          {
+            ...request,
+            role: "builder",
+            issue: 11,
+            stageDirectory: path.join(root, "builder-stage"),
+            epicStage: { epic: 10, branch, child: 11, childBase: base },
+          },
+          dependencies,
+        )
+      ).exitCode,
+    ).toBe(0);
+    const builder = await observed("builder");
+    expect(builder.env).toEqual({
+      AGENT_PIPELINE_ISSUE: "11",
+      AGENT_PIPELINE_EPIC: "10",
+      AGENT_PIPELINE_BRANCH: branch,
+      AGENT_PIPELINE_RANGE_BASE: base,
+    });
+    const builderPrompt = builder.args[builder.args.indexOf("-p") + 1]!;
+    expect(builderPrompt).toContain(
+      `verify commands --issue 11 --lane-nonce epic-lane --base ${base} --branch ${branch}`,
+    );
+    expect(builderPrompt).toContain(
+      "Never run build sync, build push or build open-pr for a child",
+    );
+
+    expect(
+      (
+        await runRuntimeWorker(
+          {
+            ...request,
+            role: "reviewer",
+            issue: 11,
+            stageDirectory: path.join(root, "reviewer-stage"),
+            review: {
+              directory: review,
+              diffFile: path.join(review, "review.patch"),
+            },
+            epicStage: { epic: 10, branch, child: 11, range },
+          },
+          dependencies,
+        )
+      ).exitCode,
+    ).toBe(0);
+    const reviewer = await observed("reviewer");
+    expect(reviewer.env).toEqual({
+      AGENT_PIPELINE_ISSUE: "11",
+      AGENT_PIPELINE_EPIC: "10",
+      AGENT_PIPELINE_BRANCH: branch,
+      AGENT_PIPELINE_RANGE_BASE: base,
+      AGENT_PIPELINE_RANGE_HEAD: head,
+    });
+    const reviewerPrompt = reviewer.args[reviewer.args.indexOf("-p") + 1]!;
+    expect(reviewerPrompt).toContain("immutable range patch");
+    expect(reviewerPrompt).toContain(
+      `review post --issue 11 --branch ${branch} --base ${base} --head ${head}`,
+    );
+
+    for (const invalid of [
+      {
+        role: "builder" as const,
+        issue: 11,
+        epicStage: { epic: 10, branch, child: 11 },
+      },
+      {
+        role: "builder" as const,
+        issue: 12,
+        epicStage: { epic: 10, branch, child: 11, childBase: base },
+      },
+      {
+        role: "reviewer" as const,
+        issue: 11,
+        epicStage: { epic: 10, branch, child: 12, range },
+      },
+      {
+        role: "reviewer" as const,
+        issue: 11,
+        pr: 7,
+        epicStage: { epic: 10, branch, child: 11, range },
+      },
+      {
+        role: "builder" as const,
+        issue: 10,
+        epicStage: { epic: 10, branch: "feature" },
+      },
+    ]) {
+      await expect(
+        runRuntimeWorker({ ...request, ...invalid }, dependencies),
+      ).rejects.toMatchObject({ outcome: { code: "INVALID_INPUT" } });
+    }
+  });
+
   it("rejects a Copilot credit limit below the runtime minimum", async () => {
     const root = await workspace("runtime-credit-floor");
     directories.push(root);

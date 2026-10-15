@@ -1134,6 +1134,28 @@ export class GitAdapter {
       });
   }
 
+  /** `undefined` when the local branch does not exist. */
+  async branchTip(branch: string): Promise<string | undefined> {
+    if (
+      branch.startsWith("-") ||
+      !(await this.succeeds(["check-ref-format", `refs/heads/${branch}`]))
+    ) {
+      throw new OutcomeError("INVALID_INPUT", "Branch name is invalid");
+    }
+    const tip = await this.execute(
+      ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`],
+      true,
+    );
+    return /^[0-9a-f]{40}$/.test(tip) ? tip : undefined;
+  }
+
+  async mergeBase(first: string, second: string): Promise<string | undefined> {
+    assertRangeSha(first, "base");
+    assertRangeSha(second, "head");
+    const base = await this.execute(["merge-base", first, second], true);
+    return /^[0-9a-f]{40}$/.test(base) ? base : undefined;
+  }
+
   async inspectRange(
     branch: string,
     baseSha: string,

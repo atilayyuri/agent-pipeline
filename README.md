@@ -647,6 +647,24 @@ The range must be linear, `base` must be an ancestor of `head`, and `head` must 
 `review check` succeeds only when every required namespace has a latest independent `approve` for the current content digest; otherwise it is `BLOCKED` with `data.missingVerdicts`.
 A pull request verdict never satisfies `review check`, and a range verdict never satisfies `ship check`.
 
+Assemble an epic on one branch with one pull request:
+
+```bash
+agent-pipeline epic materialize --epic 7 --dry-run
+agent-pipeline epic materialize --epic 7
+agent-pipeline operate next-state --issue 7
+```
+
+Once the epic plan is approved and checked, a human approver runs `epic materialize`.
+It creates one child issue per plan task, or adopts children it already linked, and records the links as trusted `epic-child` and `epic-children` comments; a rerun creates nothing.
+The epic issue's own lane is the epic branch, and each child lands on it as commits under a child claim that carries the epic lane's nonce.
+`operate next-state` on the epic routes the first unfinished child to the builder, then its commit range to the reviewer, so each review judges only that child's range.
+A `request-changes` range verdict sends the child to repair on the same branch, with no push and no CI run.
+A child is never routed or opened alone: `operate next-state` on a child stops and names its epic, and `build push` or `build open-pr` on a child is `BLOCKED`.
+`build open-pr --issue 7` opens the single pull request only when the branch from the trusted base to its head is exactly every child's reviewed range in plan order, and it reports the first failing child otherwise.
+A rewrite of the epic branch keeps a child's verdict only when that child's changed lines and hunk starts stay the same; when lines shift above a hunk, routing stops on that child, and a human parks it and returns it to ready-for-agent so the builder records a new range for review.
+That pull request closes the epic and every child, then gets the usual whole-PR review, checks and human gates before one merge, which records every child as merged.
+
 Inspect CI healing eligibility:
 
 ```bash

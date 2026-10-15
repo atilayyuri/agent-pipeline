@@ -15,14 +15,20 @@ describe("lifecycle", () => {
     );
   });
 
-  it("fails closed on missing or conflicting status labels", () => {
-    expect(() => stateFromLabels([])).toThrow(/exactly one/);
+  it("defaults a missing status label to needs-triage", () => {
+    expect(stateFromLabels([])).toBe("needs-triage");
+  });
+
+  it("fails closed on conflicting or unknown status labels", () => {
     expect(() =>
       stateFromLabels(["status:claimed", "status:building"]),
     ).toThrow(/exactly one/);
     expect(() =>
       stateFromLabels(["status:claimed", "status:unrecognised"]),
     ).toThrow(/exactly one/);
+    expect(() => stateFromLabels(["status:unrecognised"])).toThrow(
+      /exactly one/,
+    );
   });
 });
 
@@ -51,7 +57,7 @@ describe("lane routing", () => {
   });
 
   it("sends a fresh issue to triage rather than to a builder", () => {
-    expect(routeState("needs-triage")).toEqual({
+    expect(routeState(stateFromLabels([]))).toEqual({
       kind: "role",
       role: "triager",
     });

@@ -81,6 +81,7 @@ export function stateFromLabels(labels: readonly string[]): LifecycleState {
   const raw = labels
     .filter((label) => label.startsWith("status:"))
     .map((label) => label.slice("status:".length));
+  if (raw.length === 0) return "needs-triage";
   const states = raw.filter((state): state is LifecycleState =>
     (lifecycleStates as readonly string[]).includes(state),
   );

@@ -12,6 +12,10 @@ You describe work. It becomes a GitHub issue. Agents then pick it up, plan it, w
 
 You are not in the middle of that. You show up at the start and at the end.
 
+### New issues need triage
+
+An open issue without a `status:*` label counts as `needs-triage`, including one created through the GitHub API or command line. It routes to a triager, who applies the chosen status label before another role can work it.
+
 ---
 
 ## What it can do for you

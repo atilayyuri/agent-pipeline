@@ -62,7 +62,100 @@ export const ReviewVerdictSchema = z
 
 export type ReviewVerdict = z.infer<typeof ReviewVerdictSchema>;
 
-export const ClaimRecordSchema = z
+export const BuildReviewVerdictSchema = z
+  .object({
+    sha: ReviewVerdictSchema.shape.sha,
+    policySha: ReviewVerdictSchema.shape.policySha,
+    configDigest: ReviewVerdictSchema.shape.configDigest,
+    actor: ReviewVerdictSchema.shape.actor,
+    namespace: ReviewVerdictSchema.shape.namespace,
+    verdict: ReviewVerdictSchema.shape.verdict,
+    untrustedSummary: ReviewVerdictSchema.shape.summary,
+  })
+  .strict();
+
+export type BuildReviewVerdict = z.infer<typeof BuildReviewVerdictSchema>;
+
+const branchNameSchema = z
+  .string()
+  .min(1)
+  .max(255)
+  .regex(/^[A-Za-z0-9._/-]+$/);
+
+// A range binds code by content: `contentDigest` covers the normalized diff
+// between `baseSha` and `headSha`, so a rebase that preserves the content keeps
+// the digest and any change to the content changes it.
+const commitRangeSchema = z
+  .object({
+    branch: branchNameSchema,
+    baseSha: shaSchema,
+    headSha: shaSchema,
+    contentDigest: digestSchema,
+  })
+  .strict();
+
+export type CommitRange = z.infer<typeof commitRangeSchema>;
+
+export const RangeEvidenceSchema = z
+  .object({
+    version: z.literal(1),
+    kind: z.literal("range-evidence"),
+    worker: workerIdentitySchema.optional(),
+    range: commitRangeSchema,
+    issue: z.number().int().positive(),
+    actor: actorSchema,
+    role: z.literal("builder"),
+    policySha: shaSchema,
+    configDigest: digestSchema,
+    commands: z.array(evidenceCommandSchema),
+    createdAt: timestampSchema,
+    digest: digestSchema,
+  })
+  .strict();
+
+export type RangeEvidence = z.infer<typeof RangeEvidenceSchema>;
+
+export const RangeRecordSchema = z
+  .object({
+    version: z.literal(1),
+    kind: z.literal("range-record"),
+    worker: workerIdentitySchema.optional(),
+    issue: z.number().int().positive(),
+    range: commitRangeSchema,
+    claimant: actorSchema,
+    builder: actorSchema,
+    laneNonce: uuidSchema,
+    claimTokenNonce: uuidSchema,
+    policySha: shaSchema,
+    configDigest: digestSchema,
+    evidenceDigest: digestSchema,
+    createdAt: timestampSchema,
+  })
+  .strict();
+
+export type RangeRecord = z.infer<typeof RangeRecordSchema>;
+
+export const RangeVerdictSchema = z
+  .object({
+    version: z.literal(1),
+    kind: z.literal("range-verdict"),
+    worker: workerIdentitySchema.optional(),
+    issue: z.number().int().positive(),
+    range: commitRangeSchema,
+    actor: actorSchema,
+    role: z.literal("reviewer"),
+    policySha: shaSchema,
+    configDigest: digestSchema,
+    namespace: ReviewVerdictSchema.shape.namespace,
+    verdict: ReviewVerdictSchema.shape.verdict,
+    summary: ReviewVerdictSchema.shape.summary,
+    createdAt: timestampSchema,
+  })
+  .strict();
+
+export type RangeVerdict = z.infer<typeof RangeVerdictSchema>;
+
+const legacyClaimRecordSchema = z
   .object({
     version: z.literal(2),
     kind: z.literal("claim"),
@@ -77,6 +170,22 @@ export const ClaimRecordSchema = z
     configDigest: digestSchema,
   })
   .strict();
+
+export const ClaimRenewalRecordSchema = legacyClaimRecordSchema
+  .extend({
+    version: z.literal(3),
+    action: z.literal("renew"),
+    acquisitionCommentId: z.number().int().positive(),
+    renewedAt: timestampSchema,
+    previousExpiresAt: timestampSchema,
+    renewalCount: z.number().int().positive(),
+  })
+  .strict();
+
+export const ClaimRecordSchema = z.discriminatedUnion("version", [
+  legacyClaimRecordSchema,
+  ClaimRenewalRecordSchema,
+]);
 
 export type ClaimRecord = z.infer<typeof ClaimRecordSchema>;
 
@@ -97,6 +206,8 @@ export const BuildRecordSchema = z
     createdAt: timestampSchema,
   })
   .strict();
+
+export type BuildRecord = z.infer<typeof BuildRecordSchema>;
 
 export const CiRerunSchema = z
   .object({
@@ -241,6 +352,9 @@ export const artifactSchemas = {
   "plan-verdict": PlanVerdictSchema,
   deployment: DeploymentRecordSchema,
   "release-authorization": ReleaseAuthorizationSchema,
+  "range-record": RangeRecordSchema,
+  "range-evidence": RangeEvidenceSchema,
+  "range-verdict": RangeVerdictSchema,
 } as const;
 
 export type ArtifactKind = keyof typeof artifactSchemas;
@@ -266,6 +380,12 @@ export function stableJson(value: unknown): string {
 
 export function evidenceDigest(
   value: Omit<VerificationEvidence, "digest">,
+): string {
+  return digest(stableJson(value));
+}
+
+export function rangeEvidenceDigest(
+  value: Omit<RangeEvidence, "digest">,
 ): string {
   return digest(stableJson(value));
 }

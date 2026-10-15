@@ -13,6 +13,42 @@ The human is the operator, who converses with the `orchestrator` agent or `orche
 The orchestrator launches the deterministic supervisor rather than becoming a builder or reviewer.
 Own memory means isolated worker context, not persistent memory.
 
+### Claim history and compatibility
+
+Each claim token retains an immutable acquisition comment, at most one mutable heartbeat comment, and an immutable release comment.
+A normal completed run uses two comments without renewal or three with any number of heartbeats.
+Repeated runs retain separate tokens and their history; they do not reuse an old claim.
+New comments include a visible summary rather than only a hidden artifact.
+
+The heartbeat stores its original creation time, acquisition comment ID, latest renewal time, preceding expiry, current expiry, and recorded renewal count.
+GitHub's creation and update timestamps validate the snapshot; the first heartbeat must continue its acquisition window.
+Acquisition age and comment ID, not heartbeat edit time, determine the winner.
+`claim status` reports live contenders, lapsed claims, and released claims separately; `abandoned` means there are lapsed claims and no live winner.
+It also reports the CLI's own `now`, and each claim carries `live` and `remainingSeconds` computed from that clock, so a worker never compares `expiresAt` with a guessed time.
+
+Release remains a separate terminal record: an in-flight heartbeat cannot undo it.
+Renewal re-reads the winner before writing, refuses lapsed or non-advancing windows, checks the expected body before replacing a heartbeat, and verifies the winner, exact renewed window, and complete snapshot afterward.
+GitHub comment replacement is not an atomic compare-and-swap; identical simultaneous replacements coalesce, and conflicting read-back reports `UNKNOWN`.
+If simultaneous first renewals post duplicate heartbeat comments, the lowest comment ID is the token's only heartbeat and later duplicates never extend the claim.
+Renew well before expiry.
+A heartbeat stored outside its window does not extend the claim.
+This covers a GitHub write arriving after the preceding window closes and a GitHub timestamp more than the allowed clock skew from the client timestamp.
+The claim keeps its acquisition window and lapses when that window closes, so status, release, and takeover keep working.
+`claim status` marks such a claim with `heartbeatOutsideWindow`, and the renewal that wrote it reports `STALE`.
+A later renewal that lands in time while the acquisition window is still live extends the claim again, unless the heartbeat comment itself was created outside the allowed clock skew.
+
+Existing version-2 append-only acquisition, renewal, and release comments remain readable and are neither edited nor deleted.
+The next renewal of a live legacy token creates a version-3 heartbeat anchored to its first acquisition; subsequent renewals replace only that heartbeat.
+Its counter starts at one for compact renewals, while earlier renewal history remains in the legacy comments.
+The hidden `agent-pipeline:claim:v1` envelope is unchanged.
+Older CLI versions cannot read version-3 records and fail closed, so upgrade all claim readers and writers before enabling compact renewal.
+An append-only writer racing a compact snapshot also fails closed if it introduces a later acquisition window.
+The append-only format described in ADR 0005 remains a supported legacy read format; live-renewal and lapsed-claim semantics are unchanged.
+
+The durable audit is the original acquisition, latest heartbeat snapshot and counter, and terminal release, not an immutable event log of every heartbeat.
+Lapsed claims remain discoverable for recovery; takeover requires a fresh acquisition.
+No automatic migration removes past comments or trims human discussion.
+
 ### Repository-bound profiles
 
 Configure explicit bindings in `~/.config/agent-pipeline/config.yml`:
@@ -245,6 +281,47 @@ Only builders edit source files; CI healers request policy-approved transient re
 Builders use `build sync` to merge an advanced trusted base into their clean, claimed non-default branch without rewriting history.
 Conflicting merges stop after a guarded rollback of that merge attempt; successful synchronization requires fresh evidence.
 
+### Policy used by repair lanes
+
+GitHub refreshes a pull request's recorded base SHA only when its head branch is pushed, so that base can lag behind the default branch.
+Builder verbs always use the live default-branch policy, including when they receive `--pr` for a repair lane.
+This covers `claim acquire`, `claim renew`, `claim release`, `claim status`, `build sync`, `build prepare`, `build commit`, `build push`, and `verify commands`.
+With `--pr`, these verbs also require that the pull request targets the live default branch, and `build sync` and `build prepare` check that it is the claimed issue branch's open pull request.
+A repair claim therefore stays visible to every builder verb before and after the push that refreshes the recorded base, even when `.agent-pipeline.yml` changed on the default branch.
+`build prepare` reads `reviewVerdicts` under the pull request's recorded base policy, because reviewers judged the pull request under that policy.
+`verify write`, the reviewer verbs, and the shipper keep binding to the pull request's recorded base policy.
+After a builder syncs and pushes, the recorded base matches the policy behind the new evidence.
+If the default branch moves again before the push, `verify write` refuses the evidence, and the builder syncs again.
+
+### Formatting and verification repair
+
+The trusted adapter can declare a top-level formatter independently of verification:
+
+```yaml
+formatOnCommit:
+  run: [pnpm, exec, prettier, --write, --ignore-unknown]
+  timeoutSeconds: 120
+```
+
+`run` is a nonempty argv array, not a shell command. `timeoutSeconds` is a positive integer up to 86400 and defaults to 900.
+`build commit` appends only the explicit, existing `--paths` files, prefixed with `./` so filenames cannot become options.
+Deleted files are not formatter inputs; a deletion-only commit skips formatting.
+Symlinks and directories are refused as formatter targets.
+The formatter runs in the lane worktree with the same restricted environment as verification, before any staging.
+The commit outcome reports `format.state`, the executed `argv`, and the listed files `rewritten`.
+Without a declaration, commits behave as before and report `format.state: not-configured`.
+
+A failed or timed-out formatter refuses the commit with bounded stdout/stderr tails and an output digest.
+Before/after file metadata and Git scope checks refuse out-of-scope changes, including ignored worktree files; no automatic cleanup or rollback discards those writes.
+These checks are not an OS sandbox and do not authorize the formatter to touch Git-owned state or files outside the worktree.
+Formatters must accept explicit file arguments without broadening them into a repository-wide operation.
+Formatting is not a verification command and never substitutes for the required checks.
+
+Builders may make at most three verification attempts per stage, including the first.
+Only a well-formed `verify commands` failure with `COMMAND_FAILED` and command diagnostics permits a contract-scoped fix, guarded commit, and re-verification.
+Failed attempts produce no usable evidence, and fresh successful evidence is required before publication.
+An unfixable or out-of-contract cause, exhausted attempts, formatter failure, lost claim, moved head, policy change, malformed outcome, or any other nonzero CLI result stops the stage.
+
 The JSON report retains separate completed, parked, and dry-run lane outcomes.
 A successful report does not mean every issue merged.
 Pending CI, queued merge, human approval, missing credentials, no progress, exhausted bounds, and failed workers remain explicit.
@@ -265,7 +342,104 @@ agent-pipeline operate recover --issue 12
 Inspection does not dispatch, rerun, or merge.
 Recovery is explicit and refuses ambiguous or still-active ownership.
 Local metadata assists resumption but cannot prove a GitHub claim or authorize a merge.
-These commands do not implement scheduled cross-project notifications or durable announcement deduplication.
+These commands do not notify anyone; the sweep below does.
+
+### Base-merge conflicts
+
+`build sync --keep-conflicts` leaves a conflicting trusted-base merge in the worktree instead of rolling it back, and its `BLOCKED` outcome lists the conflicted paths.
+Resolve those paths in place; staging them is optional.
+Then run `build sync --continue` with the same `--issue`, `--lane-nonce`, and optional `--pr`.
+It refuses leftover conflict markers, untracked files, unstaged edits, and any change outside the paths that Git reports as conflicted when it recomputes the same merge.
+It commits the merge with the builder identity, so the ship gate does not count whoever resolved the conflict as a contributor.
+The merge commit message lists the resolved paths and keeps the sync marker, and the pull request diff shows the resolution to the independent reviewer.
+If the trusted base moved while the merge was kept, `--continue` reports `STALE`; run `git merge --abort` and synchronize again.
+Fresh verification evidence is required after the merge.
+
+`build push` refuses to publish a commit after the trusted base whose author or committer email is not the builder's GitHub noreply address.
+The ship gate removes commit authors from the eligible human approvers, and `build push` never rewrites history, so such a branch could not ship.
+
+### Recovering an unshippable pull request
+
+A human approver can park an in-flight issue with `triage approve --issue <n> --state parked`.
+This works from `claimed`, `planned`, `building`, `review`, `repair`, `ci-healing`, and `ready-to-ship`.
+The verb checks the `humanApprovers` list, and GitHub records the label change and the approver's login in the issue timeline.
+To rebuild such an issue on a fresh branch:
+
+1. Close the unshippable pull request, because the board links an issue to any open pull request that declares it closes the issue.
+2. Park the issue, then return it with `triage approve --issue <n> --state ready-for-agent`.
+3. Let the old lane claim expire or release it.
+4. Remove the old managed worktree with `git worktree remove`, and delete its record `.git/agent-pipeline/lanes/<n>.json`, so the next managed lane creates a new branch.
+
+### Sweeping for stranded lanes
+
+`agent-pipeline sweep` reads every registered project, or only `--project OWNER/NAME`, and reports two kinds of stranded lane:
+
+- An in-flight or available lane whose latest claim lapsed and that has no live claim.
+- A parked lane whose latest `status:parked` label event is at least `sweep.parkedAfterDays` days old (default 7), or `--parked-days N` for one run.
+
+A parked lane with no `status:parked` label event is reported without `parkedSince` rather than treated as fresh.
+The sweep reports and never acts: it does not merge, rerun, dispatch, relabel, or comment.
+
+Its only write is a local record of strandings it has announced.
+The record lives at `$AGENT_PIPELINE_STATE_HOME/sweep.json`, else `$XDG_STATE_HOME/agent-pipeline/sweep.json`, else `~/.local/state/agent-pipeline/sweep.json`.
+`data.announcements` lists strandings no earlier run reported.
+`data.stranded` lists every current stranding with the time it was first announced.
+A lane that recovers is dropped from the record, so a later claim lapse or a later parking is announced again.
+A project the sweep cannot read appears under `data.unreachable` on every run and is never reported as clean.
+Its earlier announcements stay recorded, so they are not repeated once it is readable again.
+Two sweeps that run at once take turns updating the record through a lock file beside it, so each stranding is announced once.
+A lock left by a process that no longer exists is removed.
+Only one sweep may remove a given abandoned lock, and it first checks that the lock has not been replaced, so a sweep never removes another sweep's live lock.
+A lock held for more than 15 seconds fails the sweep with a retryable `CONFLICT` whose data carries the sweep report, unrecorded, as a dry run would return it.
+`--dry-run` reports without recording.
+Managed role workers cannot run the sweep, because a worker's sweep would mark strandings announced before the operator saw them.
+
+The command is not a daemon.
+Schedule it under the operator's own GitHub CLI login.
+A project whose auth profile reads its token from an environment variable needs that variable in the scheduled job too; without it, the sweep reports the project as unreachable.
+This wrapper prints only when there is a new stranding or an unreadable project, so a cron mail or log stays quiet otherwise.
+Set `PATH` to wherever `agent-pipeline`, `gh`, and `jq` are installed, because cron and launchd start with a minimal one:
+
+```sh
+#!/bin/sh
+PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+out=$(agent-pipeline sweep) || { printf '%s\n' "$out"; exit 1; }
+printf '%s\n' "$out" |
+  jq -e '.data.announcements + .data.unreachable | length > 0' >/dev/null &&
+  printf '%s\n' "$out"
+exit 0
+```
+
+With cron, run it hourly:
+
+```text
+0 * * * * $HOME/bin/agent-pipeline-sweep
+```
+
+On macOS, a LaunchAgent at `~/Library/LaunchAgents/net.agent-pipeline.sweep.plist` runs it hourly and appends to a log:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>net.agent-pipeline.sweep</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/you/bin/agent-pipeline-sweep</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>3600</integer>
+  <key>StandardOutPath</key>
+  <string>/Users/you/Library/Logs/agent-pipeline-sweep.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/you/Library/Logs/agent-pipeline-sweep.log</string>
+</dict>
+</plist>
+```
+
+Load it with `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/net.agent-pipeline.sweep.plist`.
 
 ## Installing integrations
 

@@ -2,7 +2,22 @@ import { z } from "zod";
 import { OutcomeError } from "./outcome.js";
 import type { ProcessRunner } from "./process.js";
 
+export function isTransientGitHubFailure(detail: string): boolean {
+  return /timeout|temporar|rate limit|502|503|504/i.test(detail);
+}
+
 const actorSchema = z.object({ login: z.string().min(1) }).passthrough();
+// GitHub's pull request commits endpoint lists at most 250 commits, so a full
+// page of 250 cannot prove the history reaches the reviewed head.
+const maxPullRequestCommits = 250;
+
+export type ReviewCommit = {
+  sha: string;
+  parents: string[];
+  author: { name: string; email: string; login: string | null };
+  committer: { name: string; email: string; login: string | null };
+  subject: string;
+};
 const labelSchema = z.union([
   z.string(),
   z.object({ name: z.string().min(1) }).passthrough(),
@@ -67,7 +82,16 @@ const commentSchema = z
     id: z.number().int().positive(),
     body: z.string(),
     created_at: z.string(),
+    updated_at: z.string().optional(),
     user: actorSchema,
+  })
+  .passthrough();
+
+const issueEventSchema = z
+  .object({
+    event: z.string(),
+    created_at: z.string(),
+    label: z.object({ name: z.string() }).passthrough().nullish(),
   })
   .passthrough();
 
@@ -116,7 +140,14 @@ export interface GitHubComment {
   id: number;
   body: string;
   createdAt: string;
+  updatedAt?: string;
   author: string;
+}
+
+export interface GitHubLabelEvent {
+  action: "labeled" | "unlabeled";
+  label: string;
+  createdAt: string;
 }
 
 export interface GitHubCheck {
@@ -241,7 +272,7 @@ export class GitHubAdapter {
     }
     if (result.exitCode !== 0) {
       const detail = result.stderr.trim().slice(0, 2_000);
-      const transient = /timeout|temporar|rate limit|502|503|504/i.test(detail);
+      const transient = isTransientGitHubFailure(detail);
       const unauthorized = /\b401\b|\b403\b|unauthorized|forbidden/i.test(
         detail,
       );
@@ -710,8 +741,38 @@ export class GitHubAdapter {
       id: comment.id,
       body: comment.body,
       createdAt: comment.created_at,
+      ...(comment.updated_at === undefined
+        ? {}
+        : { updatedAt: comment.updated_at }),
       author: comment.user.login,
     }));
+  }
+
+  /** Label additions and removals on an issue, oldest first. */
+  async listIssueLabelEvents(number: number): Promise<GitHubLabelEvent[]> {
+    const text = await this.gh([
+      "api",
+      "--paginate",
+      "--slurp",
+      `repos/${this.repository}/issues/${number}/events?per_page=100`,
+    ]);
+    const pages = this.parse(
+      z.array(z.array(issueEventSchema)),
+      text,
+      "issue events",
+    );
+    return pages.flat().flatMap((event) =>
+      (event.event === "labeled" || event.event === "unlabeled") &&
+      event.label != null
+        ? [
+            {
+              action: event.event,
+              label: event.label.name,
+              createdAt: event.created_at,
+            },
+          ]
+        : [],
+    );
   }
 
   async listChecks(sha: string): Promise<GitHubCheck[]> {
@@ -860,6 +921,77 @@ export class GitHubAdapter {
           .filter((actor): actor is string => actor !== undefined),
       ),
     ];
+  }
+
+  async listPullRequestCommits(
+    number: number,
+    headSha: string,
+  ): Promise<ReviewCommit[]> {
+    const text = await this.gh([
+      "api",
+      "--paginate",
+      "--slurp",
+      `repos/${this.repository}/pulls/${number}/commits?per_page=100`,
+    ]);
+    const identity = z
+      .object({ name: z.string(), email: z.string() })
+      .passthrough();
+    const pages = this.parse(
+      z.array(
+        z.array(
+          z
+            .object({
+              sha: z.string().regex(/^[0-9a-f]{40}$/),
+              parents: z.array(
+                z
+                  .object({ sha: z.string().regex(/^[0-9a-f]{40}$/) })
+                  .passthrough(),
+              ),
+              commit: z
+                .object({
+                  author: identity,
+                  committer: identity,
+                  message: z.string(),
+                })
+                .passthrough(),
+              author: actorSchema.nullable().optional(),
+              committer: actorSchema.nullable().optional(),
+            })
+            .passthrough(),
+        ),
+      ),
+      text,
+      "pull request commits",
+    );
+    const commits = pages.flat();
+    if (commits.length === 0 || commits.length >= maxPullRequestCommits) {
+      throw new OutcomeError(
+        "MALFORMED",
+        "Pull request commit history is empty or exceeds the listable bound",
+        { count: commits.length, max: maxPullRequestCommits - 1 },
+      );
+    }
+    if (commits.at(-1)!.sha !== headSha) {
+      throw new OutcomeError(
+        "STALE",
+        "Pull request commit history does not end at the reviewed head",
+      );
+    }
+    return commits.map((commit) => ({
+      sha: commit.sha,
+      parents: commit.parents.map((parent) => parent.sha),
+      author: {
+        name: commit.commit.author.name,
+        email: commit.commit.author.email,
+        login: commit.author?.login ?? null,
+      },
+      committer: {
+        name: commit.commit.committer.name,
+        email: commit.commit.committer.email,
+        login: commit.committer?.login ?? null,
+      },
+      subject: (commit.commit.message.split("\n", 1)[0] ?? "").slice(0, 200),
+    }));
   }
 
   async mergeQueueState(
@@ -1088,6 +1220,7 @@ export class GitHubAdapter {
     id: number,
     body: string,
     actor: string,
+    expectedBody?: string,
   ): Promise<GitHubComment> {
     const current = this.parse(
       commentSchema,
@@ -1099,6 +1232,9 @@ export class GitHubAdapter {
         "UNAUTHORIZED",
         "Cannot replace another actor's artifact",
       );
+    }
+    if (expectedBody !== undefined && current.body !== expectedBody) {
+      throw new OutcomeError("STALE", "Comment changed before replacement");
     }
     await this.ghWrite(
       [
@@ -1123,6 +1259,9 @@ export class GitHubAdapter {
       id: readBack.id,
       body: readBack.body,
       createdAt: readBack.created_at,
+      ...(readBack.updated_at === undefined
+        ? {}
+        : { updatedAt: readBack.updated_at }),
       author: readBack.user.login,
     };
   }
@@ -1156,6 +1295,9 @@ export class GitHubAdapter {
       id: readBack.id,
       body: readBack.body,
       createdAt: readBack.created_at,
+      ...(readBack.updated_at === undefined
+        ? {}
+        : { updatedAt: readBack.updated_at }),
       author: readBack.user.login,
     };
   }

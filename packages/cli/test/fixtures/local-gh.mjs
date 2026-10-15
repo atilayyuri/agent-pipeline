@@ -25,8 +25,8 @@ const option = (name) => args[args.indexOf(name) + 1];
 const now = () => new Date().toISOString();
 const prJson = (pr) => ({
   ...pr,
-  base: { sha: state.baseSha, ref: "main" },
-  head: { sha: pr.headSha, ref: "feature" },
+  base: { sha: pr.baseSha ?? state.baseSha, ref: "main" },
+  head: { sha: pr.headSha, ref: pr.headRef ?? "feature" },
   user: { login: "builder" },
   changed_files: 1,
   additions: 1,
@@ -42,6 +42,7 @@ if (args[0] === "pr" && args[1] === "create") {
     title: option("--title"),
     body: option("--body"),
     state: "open",
+    headRef: option("--head"),
     headSha: git("rev-parse", `refs/heads/${option("--head")}`),
   };
   state.prs["7"] = pr;
@@ -114,11 +115,15 @@ else if (endpoint?.startsWith("repos/owner/repo/commits/")) {
   });
 } else if (/\/issues\/comments\/\d+$/.test(endpoint ?? "")) {
   const id = Number(endpoint.split("/").at(-1));
-  emit(
-    Object.values(state.comments)
-      .flat()
-      .find((entry) => entry.id === id),
-  );
+  const comment = Object.values(state.comments)
+    .flat()
+    .find((entry) => entry.id === id);
+  if (method === "PATCH" && comment !== undefined) {
+    comment.body = input.body;
+    comment.updated_at = now();
+    save();
+  }
+  emit(comment);
 } else if (/\/issues\/\d+\/comments/.test(endpoint ?? "")) {
   const number = /\/issues\/(\d+)/.exec(endpoint)[1];
   const comments = (state.comments[number] ??= []);
@@ -138,6 +143,7 @@ else if (endpoint?.startsWith("repos/owner/repo/commits/")) {
       id: ++state.sequence,
       body: input.body,
       created_at: now(),
+      updated_at: now(),
       user: { login: state.actor },
     };
     comments.push(comment);
@@ -173,7 +179,33 @@ else if (endpoint?.startsWith("repos/owner/repo/commits/")) {
     })),
   ]);
 } else if (/\/pulls\/\d+\/commits/.test(endpoint ?? "")) {
-  emit([[{ author: { login: "builder" }, committer: { login: "builder" } }]]);
+  const pr = state.prs[endpoint.split("/")[4]];
+  const log = git(
+    "log",
+    "--reverse",
+    "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B%x1e",
+    `${pr.baseSha ?? state.baseSha}..${pr.headSha}`,
+  );
+  emit([
+    log
+      .split("\x1e")
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+      .map((entry) => {
+        const [sha, parents, an, ae, cn, ce, message] = entry.split("\x1f");
+        return {
+          sha,
+          parents: parents.split(" ").map((parent) => ({ sha: parent })),
+          commit: {
+            author: { name: an, email: ae },
+            committer: { name: cn, email: ce },
+            message,
+          },
+          author: { login: "builder" },
+          committer: { login: "builder" },
+        };
+      }),
+  ]);
 } else if (endpoint?.includes("/pulls?")) {
   emit([Object.values(state.prs).map(prJson)]);
 } else if (/\/pulls\/\d+$/.test(endpoint ?? "")) {

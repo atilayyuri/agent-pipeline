@@ -112,6 +112,7 @@ const cliCommands = new Set([
   "build open-pr",
   "review scope",
   "review prepare",
+  "review check",
   "review post",
   "heal-ci inspect",
   "heal-ci rerun",

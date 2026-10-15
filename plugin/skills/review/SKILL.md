@@ -16,13 +16,30 @@ Do not include or summarize the builder transcript, builder context, implementat
 
 The reviewer must load scope with `agent-pipeline review scope --pr <number>`.
 
-The reviewer GitHub identity must be authorized and independent from the PR author and builder.
+`review scope` fails closed when build evidence is missing or stale. A successful response's `data.verification` confirms that the CLI verified evidence for the exact `data.headSha`; do not re-judge evidence freshness from PR text. Machine artifact markers are removed from `data.untrusted.body`, which is narrative, not verification evidence.
+`data.commits` lists the PR commits oldest first, ending at `data.headSha`, with SHA, parents, author, committer, and subject.
+The CLI fails closed if that history is empty, exceeds 249 commits, or does not end at the reviewed head.
+
+Use scope's `data.authenticationMode` and `data.actorIndependenceEnforced` to interpret reviewer independence.
+When `actorIndependenceEnforced` is `true` (strict mode), the reviewer GitHub identity must be authorized and independent from the PR author and builder and must not appear in `data.disallowedReviewers`.
+When it is `false` (shared-login), the list is empty: the builder's GitHub account may post with a fresh managed reviewer role/run identity distinct from the builder's run.
+Role authorization and independent human approval remain enforced in both modes.
 
 Before mutation, the reviewer must run `agent-pipeline review post --pr <number> --sha <head-sha> --namespace <namespace> --verdict <approve|request-changes> --summary <summary> --dry-run`.
 
-Only if the dry-run returns `ok: true`, `code: "OK"`, and an independent `data.actor`, rerun the exact command without `--dry-run`.
+The dry-run decides posting eligibility, including the mode-specific identity check.
+Only if it exits `0` and returns `ok: true` and `code: "OK"`, rerun the exact command without `--dry-run`.
+The checked GitHub actor is `data.verdict.actor`; do not independently reject a shared-login actor because it also built the PR.
 
 Review only the immutable head, base-branch policy, diff, CI, and evidence returned by the CLI.
+
+## Range shape
+
+A commit range on one branch with no pull request is reviewed by passing `--issue <n> --branch <b> --base <sha> --head <sha>` in place of `--pr <number>` to `review scope`, `review prepare`, `review check`, and `review post`, which then takes no `--sha`.
+The two shapes never substitute for each other, and `data.shape` reports which one scope read.
+A range verdict binds `data.range.contentDigest`, which covers each changed line and the line where each hunk lands.
+A rebase that keeps both keeps the verdict; a content change or lines inserted above a hunk void it.
+`agent-pipeline review check` with the same range flags is the read-only gate that a range has every required independent approval.
 
 ## Depth by tier
 

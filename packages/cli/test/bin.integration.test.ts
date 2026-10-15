@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { copyFile, mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { beforeAll, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { CLI_VERSION } from "../src/cli-info.js";
 import { cleanup, workspace } from "./helpers.js";
@@ -24,24 +24,6 @@ function runBin(args: string[], role?: string) {
     },
   });
 }
-
-beforeAll(() => {
-  const result = spawnSync(
-    process.execPath,
-    [
-      path.resolve("node_modules", "typescript", "bin", "tsc"),
-      "-p",
-      "tsconfig.build.json",
-    ],
-    {
-      cwd: process.cwd(),
-      encoding: "utf8",
-    },
-  );
-  if (result.status !== 0) {
-    throw new Error(result.stderr || result.stdout);
-  }
-});
 
 describe("built CLI informational flags", () => {
   it("prints global help and exits successfully", () => {
@@ -83,6 +65,17 @@ describe("built CLI informational flags", () => {
       ok: false,
       code: "INVALID_INPUT",
     });
+  });
+
+  it("enumerates triage lifecycle states in help for managed triagers", () => {
+    const result = runBin(["triage", "apply", "--help"], "triager");
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain(
+      "triage apply --issue NUMBER --state ready-for-agent|ready-for-human|parked [--dry-run] (from needs-triage)",
+    );
+    expect(result.stdout).toContain(
+      "triage approve --issue NUMBER --state ready-for-agent|parked [--dry-run] (from ready-for-human|parked|claimed|planned|building|review|repair|ci-healing|ready-to-ship; human-only)",
+    );
   });
 
   it("allows managed workers to discover commands without credentials", () => {

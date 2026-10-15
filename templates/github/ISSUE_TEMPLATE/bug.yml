@@ -28,8 +28,9 @@ body:
     id: acceptance
     attributes:
       label: Acceptance criteria
+      description: Mark each criterion (CI) when an automated check proves it, or (manual) when a person must check it.
       placeholder: |
-        - [ ] The defect is reproduced by a test.
-        - [ ] The end-to-end behavior is corrected.
+        - [ ] (CI) The defect is reproduced by a test.
+        - [ ] (manual) The end-to-end behavior is corrected.
     validations:
       required: true

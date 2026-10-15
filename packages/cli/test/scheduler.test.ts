@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
@@ -27,6 +28,7 @@ async function fixture(
     delay?: number;
     fail?: number;
     noProgress?: number;
+    progressAfter?: number;
     review?: boolean;
     barrier?: number;
   } = {},
@@ -61,11 +63,17 @@ const issue = Number(process.env.AGENT_PIPELINE_ISSUE);
 const role = process.env.AGENT_PIPELINE_ROLE;
 const record = (event) => appendFileSync(${JSON.stringify(log)}, JSON.stringify({
   event, issue, role, cwd:process.cwd(), at:Date.now(), token: process.env.TEST_ROLE_TOKEN,
-  scopedNamespace: process.argv.some(value => value.includes('Review only namespace "source"'))
+  scopedNamespace: process.argv.some(value => value.includes('Review only namespace "source"')),
+  preparedFindings: process.argv.some(value => value.includes('"untrustedSummary":"Add a regression test"'))
 })+'\\n');
 record('start');
 const begin = () => setTimeout(() => {
-  if(issue!==${options.noProgress ?? -1}) writeFileSync(${JSON.stringify(path.join(root, ".git"))}+'/'+issue+'-'+role, 'done');
+  const attempts = readFileSync(${JSON.stringify(log)}, 'utf8')
+    .trim()
+    .split('\\n')
+    .map(JSON.parse)
+    .filter(event => event.event === 'start' && event.issue === issue).length;
+  if(issue!==${options.noProgress ?? -1} || attempts > ${options.progressAfter ?? Number.MAX_SAFE_INTEGER}) writeFileSync(${JSON.stringify(path.join(root, ".git"))}+'/'+issue+'-'+role, 'done');
   record('end');
   process.exit(issue===${options.fail ?? -1}?1:0);
 },${options.delay ?? 120});
@@ -162,6 +170,26 @@ if (${options.barrier ?? 0} > 1) {
           diffFile,
         });
       }
+      if (argv[0] === "build" && argv[1] === "prepare") {
+        return success("prepared", {
+          issue,
+          untrustedContract: { title: "Fixture issue", body: "Fixture body" },
+          reviewVerdicts: [
+            {
+              sha: baseSha,
+              policySha: baseSha,
+              configDigest: "c".repeat(64),
+              actor: "reviewer",
+              namespace: "source",
+              verdict: "request-changes",
+              untrustedSummary: "Add a regression test",
+            },
+          ],
+        });
+      }
+      if (argv[0] === "build" && argv[1] === "sync") {
+        return success("synchronized", { issue });
+      }
       return success("checked");
     },
   };
@@ -243,11 +271,10 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
       },
       dependencies,
     );
-    expect(result.lanes.map((lane) => lane.reason)).toEqual([
-      "worker-failed",
-      "no-progress",
-      "done",
-    ]);
+    expect(
+      result.lanes.map((lane) => lane.reason),
+      JSON.stringify(result.lanes.map((lane) => lane.error ?? null)),
+    ).toEqual(["worker-failed", "no-progress", "done"]);
     expect(result.lanes.map((lane) => lane.steps)).toEqual([1, 1, 1]);
     for (const issue of [1, 2, 3]) {
       expect(
@@ -361,8 +388,11 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     expect(result.workerCount).toBe(1);
   });
 
-  it("rereads a resumed lane and reuses only its clean matching managed worktree", async () => {
-    const { dependencies } = await fixture({ noProgress: 1 });
+  it("preflights a resumed dirty lane before launching its matching builder", async () => {
+    const { dependencies, calls, log } = await fixture({
+      noProgress: 1,
+      progressAfter: 2,
+    });
     const first = await operateRun(
       { issues: [1], runtime: "claude" },
       dependencies,
@@ -381,12 +411,92 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
       { issues: [1], runtime: "claude" },
       dependencies,
     );
-    expect(third.lanes[0]?.reason).toBe("DIRTY");
-    expect(third.workerCount).toBe(0);
+    expect(third.lanes[0]?.status).toBe("completed");
+    expect(third.workerCount).toBe(1);
+    const preflights = calls
+      .filter((call) => call.argv[0] === "build")
+      .map((call) => call.argv[1]);
+    expect(preflights).toEqual(["sync", "prepare"]);
+    const events = (await readFile(log, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { preparedFindings: boolean });
+    expect(events.at(-1)?.preparedFindings).toBe(true);
     expect(await readFile(path.join(worktree, "tracked.txt"), "utf8")).toBe(
       "preserve interrupted edits\n",
     );
   });
+
+  it("does not launch a dirty worker when preparation preflight fails", async () => {
+    const { dependencies, log, calls } = await fixture({
+      noProgress: 1,
+      progressAfter: 2,
+    });
+    const first = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    const worktree = first.lanes[0]!.worktrees[0]!;
+    await writeFile(path.join(worktree, "tracked.txt"), "dirty\n");
+    const execute = dependencies.execute;
+    dependencies.execute = (argv, scope) =>
+      argv[0] === "build" && argv[1] === "prepare"
+        ? Promise.reject(new OutcomeError("BLOCKED", "preflight failed"))
+        : execute(argv, scope);
+    const startsBefore = (await readFile(log, "utf8")).match(
+      /"event":"start"/g,
+    )?.length;
+    const result = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    expect(result.lanes[0]?.reason).toBe("BLOCKED");
+    expect(
+      (await readFile(log, "utf8")).match(/"event":"start"/g)?.length,
+    ).toBe(startsBefore);
+    const renewalsAfterFailure = calls.filter(
+      (call) => call.argv[0] === "claim" && call.argv[1] === "renew",
+    ).length;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(
+      calls.filter(
+        (call) => call.argv[0] === "claim" && call.argv[1] === "renew",
+      ),
+    ).toHaveLength(renewalsAfterFailure);
+  });
+
+  it.each([undefined, {}, [{ verdict: "request-changes" }]])(
+    "blocks dirty continuations with missing or malformed review findings",
+    async (reviewVerdicts) => {
+      const { dependencies, log } = await fixture({
+        noProgress: 1,
+        progressAfter: 2,
+      });
+      const first = await operateRun(
+        { issues: [1], runtime: "claude" },
+        dependencies,
+      );
+      const worktree = first.lanes[0]!.worktrees[0]!;
+      await writeFile(path.join(worktree, "tracked.txt"), "dirty\n");
+      const execute = dependencies.execute;
+      dependencies.execute = (argv, scope) =>
+        argv[0] === "build" && argv[1] === "prepare"
+          ? Promise.resolve(
+              success("prepared", {
+                untrustedContract: { title: "Issue", body: "Contract" },
+                ...(reviewVerdicts === undefined ? {} : { reviewVerdicts }),
+              }),
+            )
+          : execute(argv, scope);
+      const before = await readFile(log, "utf8");
+      const resumed = await operateRun(
+        { issues: [1], runtime: "claude" },
+        dependencies,
+      );
+      expect(resumed.lanes[0]?.reason).toBe("MALFORMED");
+      expect(await readFile(log, "utf8")).toBe(before);
+    },
+  );
 
   it("prevents duplicate workers across concurrent manager invocations", async () => {
     const { dependencies } = await fixture({ delay: 300 });
@@ -468,21 +578,68 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
   });
 
   it("enforces an overall lane deadline and still performs read-back and claim release", async () => {
-    const { dependencies, calls } = await fixture({ delay: 5_000 });
+    const { dependencies, calls, log } = await fixture({ delay: 30_000 });
+    // Expire the lane once its worker is running, so the test proves the
+    // deadline cuts a live worker short regardless of how long setup took.
+    dependencies.laneDeadline = (expire) => {
+      const poll = setInterval(() => {
+        if (
+          existsSync(log) &&
+          readFileSync(log, "utf8").includes('"event":"start"')
+        ) {
+          clearInterval(poll);
+          expire();
+        }
+      }, 20);
+      return () => clearInterval(poll);
+    };
     const result = await operateRun(
       {
         issues: [1],
         runtime: "claude",
-        timeoutMs: 600,
-        workerTimeoutMs: 5_000,
+        workerTimeoutMs: 60_000,
       },
       dependencies,
     );
     expect(result.lanes[0]?.reason).toBe("lane-timeout");
     expect(result.workerCount).toBe(1);
+    expect(result.lanes[0]?.workers[0]?.cancelled).toBe(true);
     expect(calls.filter((call) => call.argv[0] === "operate")).toHaveLength(4);
     expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(1);
-    expect(result.elapsedMs).toBeLessThan(3_000);
+    expect(result.elapsedMs).toBeLessThan(30_000);
+  });
+
+  it("reports bounded Git diagnostics when a managed worktree operation fails", async () => {
+    const { dependencies, calls } = await fixture();
+    const stderr = `${"x".repeat(5_000)}fatal: worktree boom\n`;
+    dependencies.gitRunner = () => ({
+      run: (request) =>
+        request.args?.includes("worktree")
+          ? Promise.resolve({
+              exitCode: 128,
+              stdout: "",
+              stderr,
+              signal: null,
+              timedOut: false,
+            })
+          : runner.run(request),
+    });
+    const result = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    expect(result.workerCount).toBe(0);
+    expect(result.lanes[0]?.error).toEqual({
+      code: "GIT_FAILURE",
+      message: "Managed worktree operation failed",
+      data: {
+        operation: "worktree",
+        exitCode: 128,
+        timedOut: false,
+        stderrTail: stderr.slice(-2_048),
+      },
+    });
+    expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(0);
   });
 
   it("inspects and explicitly recovers only dead local lanes without live claims", async () => {

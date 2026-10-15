@@ -43,10 +43,86 @@ describe("configuration", () => {
     ).toThrow(/actor may hold only one/i);
   });
 
+  it("requires trusted setup inputs and rejects unenforced sandbox claims", () => {
+    const config = testConfig();
+    expect(() =>
+      PipelineConfigSchema.parse({
+        ...config,
+        worktreeSetup: { run: ["tool", "setup"] },
+      }),
+    ).toThrow();
+    for (const claim of ["allowNetwork", "allowLifecycleScripts"]) {
+      expect(() =>
+        PipelineConfigSchema.parse({
+          ...config,
+          worktreeSetup: {
+            run: ["tool", "setup"],
+            paths: ["lockfile"],
+            [claim]: false,
+          },
+        }),
+      ).toThrow();
+    }
+    expect(
+      PipelineConfigSchema.parse({
+        ...config,
+        worktreeSetup: { run: ["tool", "setup"], paths: ["lockfile"] },
+      }).worktreeSetup,
+    ).toEqual({
+      run: ["tool", "setup"],
+      paths: ["lockfile"],
+      timeoutSeconds: 900,
+    });
+  });
+
   it("exports both runtime and package JSON Schema", async () => {
     const file = JSON.parse(
       await readFile("config.schema.json", "utf8"),
     ) as unknown;
     expect(file).toEqual(pipelineConfigJsonSchema);
+  });
+
+  it("accepts an optional formatter independently of verification commands", () => {
+    const config = testConfig();
+    expect(config.formatOnCommit).toBeUndefined();
+    const formatted = PipelineConfigSchema.parse({
+      ...config,
+      formatOnCommit: { run: ["formatter", "--write"] },
+    });
+    expect(formatted.formatOnCommit).toEqual({
+      run: ["formatter", "--write"],
+      timeoutSeconds: 900,
+    });
+    expect(formatted.commands).toEqual(config.commands);
+    expect(
+      PipelineConfigSchema.parse({
+        ...config,
+        formatOnCommit: { run: ["formatter"], timeoutSeconds: 120 },
+      }).formatOnCommit?.timeoutSeconds,
+    ).toBe(120);
+  });
+
+  it.each([
+    null,
+    {},
+    { run: "formatter --write" },
+    { run: [] },
+    { run: [""] },
+    { run: [42] },
+    { run: ["formatter"], timeoutSeconds: 0 },
+    { run: ["formatter"], timeoutSeconds: -1 },
+    { run: ["formatter"], timeoutSeconds: 1.5 },
+    { run: ["formatter"], timeoutSeconds: 86_401 },
+    { run: ["formatter"], timeoutSeconds: "120" },
+    { run: ["formatter"], paths: ["**"] },
+    { run: ["formatter"], required: true },
+    { run: ["formatter"], allowNetwork: false },
+  ])("rejects malformed formatter declarations: %j", (formatOnCommit) => {
+    expect(() =>
+      PipelineConfigSchema.parse({
+        ...testConfig(),
+        formatOnCommit,
+      }),
+    ).toThrow();
   });
 });

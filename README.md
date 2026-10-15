@@ -251,7 +251,7 @@ The installer:
 Override the pinned release or checkout location only when testing a reviewed upgrade:
 
 ```bash
-AGENT_PIPELINE_REF=v0.3.3 \
+AGENT_PIPELINE_REF=v0.3.7 \
 AGENT_PIPELINE_HOME="$HOME/.local/share/agent-pipeline" \
 ~/.dotfiles/install-agent-pipeline.sh
 ```
@@ -264,7 +264,7 @@ Authenticate GitHub and clone the private repository:
 gh auth status
 gh repo clone atilayyuri/agent-pipeline ~/.local/share/agent-pipeline
 cd ~/.local/share/agent-pipeline
-git checkout --detach v0.3.3
+git checkout --detach v0.3.7
 ```
 
 Install and build the pinned source:
@@ -296,8 +296,8 @@ claude plugin list --json \
   | jq '.[] | select(.id == "agent-pipeline@ai-native-pipeline")'
 ```
 
-The expected CLI version for this release is `0.3.3`.
-The plugin record must report version `0.3.3` and `enabled: true`.
+The expected CLI version for this release is `0.3.7`.
+The plugin record must report version `0.3.7` and `enabled: true`.
 The CLI package includes its own documents, decision corpus, plugin, and integration resources, including when installed from a release tarball.
 For role credential setup, bounded execution, and opt-in Copilot/Claude hooks, see [managed runtime operations](docs/operations/managed-runtime.md).
 Installing without those credentials leaves managed execution blocked.
@@ -528,6 +528,29 @@ agent-pipeline board --phase needs-operator
 agent-pipeline board --project owner/alpha --claims
 ```
 
+Report stranded lanes for a scheduled run, announcing each stranding once:
+
+```bash
+agent-pipeline sweep
+agent-pipeline sweep --project owner/alpha --parked-days 14 --dry-run
+```
+
+The sweep reports lanes whose claim lapsed and lanes parked longer than the threshold.
+It never merges, reruns, or dispatches.
+See [sweeping for stranded lanes](docs/operations/managed-runtime.md#sweeping-for-stranded-lanes) for scheduling.
+
+Open a lane's pull request with its verified evidence:
+
+```bash
+agent-pipeline build open-pr --issue 123 --lane-nonce <nonce> --evidence evidence.json \
+  --title "feat(api): add the orders endpoint" --body "Adds GET /orders." --deviations "None."
+```
+
+The CLI checks the title and deviations against the installed PR policy before it calls GitHub, and returns `INVALID_INPUT` on a mismatch.
+The title must use Conventional Commits syntax: a type such as `feat`, `fix`, or `docs`, an optional scope in parentheses, a colon, and a description.
+`--deviations` must be exactly `None.` or a bullet list in which every entry has a `Reason:` line and an `Impact:` line.
+`--body` becomes the `## Summary` section, and the CLI writes the `## Issue contract`, `## Verification`, `## Deviations`, and `## Evidence` sections itself.
+
 Read and write the decision corpus:
 
 ```bash
@@ -552,7 +575,7 @@ Managed workers require explicit repository authentication configuration.
 An existing expected GitHub CLI login can serve a shared-login profile only when trusted repository policy explicitly permits it.
 Strict role profiles remain the safe default.
 See [repository-bound profiles](docs/operations/managed-runtime.md#repository-bound-profiles) for setup and security limitations.
-The project registry supplies the cross-project board.
+The project registry supplies the cross-project board and the stranded-lane sweep.
 
 `~/.config/agent-pipeline/config.yml` (override the directory with `AGENT_PIPELINE_CONFIG_HOME`, or use `XDG_CONFIG_HOME`):
 
@@ -563,6 +586,8 @@ projects:
   - repository: owner/alpha
     initiative: Alpha
   - repository: owner/beta
+sweep:
+  parkedAfterDays: 7
 ```
 
 An absent file is reported as absent rather than as a failure. A file that exists and does not parse is a failure, because a misconfigured orchestrator identity must never read as none.
@@ -585,6 +610,42 @@ Inspect a pull request's required review scope:
 ```bash
 agent-pipeline review scope --pr 456
 ```
+
+Scope fails closed when current-head build evidence is missing or stale.
+On success, `data.verification` contains `{ sha, evidenceDigest, verified: true }`
+for the exact `data.headSha`; the existing `data.evidenceDigest` is retained.
+`data.commits` lists the PR commits oldest first, ending at `data.headSha`, each with
+`sha`, `parents`, `author`, `committer`, and `subject`. Scope fails closed if that
+history is empty, exceeds 249 commits, or does not end at the reviewed head.
+Machine artifact markers are stripped from `data.untrusted.body`, while narrative
+and disclosed deviations are preserved. Reviewers must use the CLI's verification
+result, not re-judge evidence freshness from PR text.
+
+Scope reports `data.authenticationMode` and `data.actorIndependenceEnforced`.
+In strict mode (the default), `data.disallowedReviewers` lists actors that cannot post a verdict.
+In shared-login mode, actor independence is not enforced and that list is empty; role authorization and a fresh managed reviewer run distinct from the builder's run are still required.
+Use `review post --dry-run` as the authoritative eligibility check; the checked actor is `data.verdict.actor`.
+Shared-login does not waive independent human approval for control-plane or high-risk changes.
+
+Review a commit range on one branch instead of a pull request:
+
+```bash
+agent-pipeline verify commands --issue 12 --lane-nonce UUID --base BASE_SHA --branch epic/7
+agent-pipeline verify write --issue 12 --evidence PATH --lane-nonce UUID
+agent-pipeline review scope --issue 12 --branch epic/7 --base BASE_SHA --head HEAD_SHA
+agent-pipeline review post --issue 12 --branch epic/7 --base BASE_SHA --head HEAD_SHA \
+  --namespace code-review --verdict approve --summary "..." --dry-run
+agent-pipeline review check --issue 12 --branch epic/7 --base BASE_SHA --head HEAD_SHA
+```
+
+The range flags and `--pr` are mutually exclusive, and `data.shape` reports `range` or `pull-request`.
+Range artifacts (`range-record`, `range-evidence`, `range-verdict`) are posted on the issue, and the range is read only from local Git objects.
+They bind `data.range.contentDigest`, a SHA-256 over a pinned, normalized `base..head` diff that keeps each hunk's start lines.
+A rebase that keeps the changed lines and where they land keeps them; a content change or lines inserted above a hunk void them.
+They are current while their `configDigest` matches the live default-branch policy.
+The range must be linear, `base` must be an ancestor of `head`, and `head` must be on the local branch.
+`review check` succeeds only when every required namespace has a latest independent `approve` for the current content digest; otherwise it is `BLOCKED` with `data.missingVerdicts`.
+A pull request verdict never satisfies `review check`, and a range verdict never satisfies `ship check`.
 
 Inspect CI healing eligibility:
 

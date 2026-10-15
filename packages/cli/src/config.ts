@@ -16,6 +16,21 @@ const commandSchema = z
   })
   .strict();
 
+const worktreeSetupSchema = z
+  .object({
+    run: z.array(z.string().min(1)).min(1),
+    paths: z.array(z.string().min(1)).min(1),
+    timeoutSeconds: z.number().int().positive().max(86_400).default(900),
+  })
+  .strict();
+
+const formatOnCommitSchema = z
+  .object({
+    run: z.array(z.string().min(1)).min(1),
+    timeoutSeconds: z.number().int().positive().max(86_400).default(900),
+  })
+  .strict();
+
 const reviewNamespaceSchema = z
   .object({
     name: z.string().regex(/^[a-z][a-z0-9-]{0,62}$/),
@@ -57,6 +72,8 @@ export const PipelineConfigSchema = z
     commands: z
       .record(z.string().regex(/^[a-z][a-z0-9:-]*$/), commandSchema)
       .default({}),
+    worktreeSetup: worktreeSetupSchema.optional(),
+    formatOnCommit: formatOnCommitSchema.optional(),
     reviews: z
       .object({
         namespaces: z.array(reviewNamespaceSchema).min(1),

@@ -1,8 +1,20 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  readFile,
+  rm,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
-import { configToYaml, type PipelineConfig } from "../src/config.js";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  configToYaml,
+  parseConfigText,
+  type PipelineConfig,
+} from "../src/config.js";
 import { decodeArtifact, encodeArtifact } from "../src/artifacts.js";
 import { classifyLane, phaseOf } from "../src/board.js";
 import { cleanup, testConfig, workspace } from "./helpers.js";
@@ -10,18 +22,6 @@ import { cleanup, testConfig, workspace } from "./helpers.js";
 const directories: string[] = [];
 const bin = path.resolve("dist/bin.js");
 const nonce = "11111111-1111-4111-8111-111111111111";
-beforeAll(() => {
-  const result = spawnSync(
-    process.execPath,
-    [
-      path.resolve("node_modules/typescript/bin/tsc"),
-      "-p",
-      "tsconfig.build.json",
-    ],
-    { cwd: process.cwd(), encoding: "utf8" },
-  );
-  if (result.status !== 0) throw new Error(result.stdout || result.stderr);
-}, 120_000);
 afterEach(async () => {
   await Promise.all(directories.splice(0).map(cleanup));
 });
@@ -29,6 +29,7 @@ afterEach(async () => {
 async function fixture(
   overrides: Partial<PipelineConfig> = {},
   entrypoint = bin,
+  acquireClaim = true,
 ) {
   const root = await workspace("real-delivery");
   directories.push(root);
@@ -144,10 +145,14 @@ process.exit(result.status ?? 1);
     >;
     await writeFile(statePath, JSON.stringify({ ...current, ...values }));
   };
-  const cliAt = (cwd: string, ...args: string[]) => {
+  const runCli = (
+    cwd: string,
+    args: readonly string[],
+    extraEnv: Record<string, string | undefined> = {},
+  ) => {
     const result = spawnSync(process.execPath, [entrypoint, ...args], {
       cwd,
-      env,
+      env: { ...env, ...extraEnv },
       encoding: "utf8",
       timeout: 30_000,
     });
@@ -165,16 +170,19 @@ process.exit(result.status ?? 1);
       );
     }
   };
+  const cliAt = (cwd: string, ...args: string[]) => runCli(cwd, args);
   const cli = (...args: string[]) => cliAt(repo, ...args);
-  const acquired = cli(
-    "claim",
-    "acquire",
-    "--issue",
-    "9",
-    "--lane-nonce",
-    nonce,
-  );
-  expect(acquired, JSON.stringify(acquired)).toMatchObject({ ok: true });
+  if (acquireClaim) {
+    const acquired = cli(
+      "claim",
+      "acquire",
+      "--issue",
+      "9",
+      "--lane-nonce",
+      nonce,
+    );
+    expect(acquired, JSON.stringify(acquired)).toMatchObject({ ok: true });
+  }
   return {
     root,
     home,
@@ -183,6 +191,7 @@ process.exit(result.status ?? 1);
     git,
     cli,
     cliAt,
+    runCli,
     update,
     statePath,
     baseSha,
@@ -290,6 +299,363 @@ ${fail && name === "pre-merge-commit" ? "process.exit(1);" : ""}
 }
 
 describe("real CLI local delivery", () => {
+  it("prepares a fresh worktree before validation and reuses matching setup", async () => {
+    const setupArgv = [
+      process.execPath,
+      "-e",
+      "require('node:fs').mkdirSync('node_modules',{recursive:true});require('node:fs').writeFileSync('node_modules/.prepared','ready')",
+    ];
+    const f = await fixture({
+      commands: {
+        test: {
+          run: [
+            process.execPath,
+            "-e",
+            "if (!require('node:fs').existsSync('node_modules/.prepared')) process.exit(1)",
+          ],
+          required: true,
+          timeoutSeconds: 30,
+          when: "always",
+          paths: ["**"],
+        },
+      },
+      worktreeSetup: {
+        run: setupArgv,
+        paths: [".gitignore"],
+        timeoutSeconds: 30,
+      },
+    });
+    await writeFile(path.join(f.repo, ".gitignore"), "node_modules/\n");
+    f.git("add", ".gitignore");
+    f.git("commit", "--quiet", "-m", "Ignore prepared dependencies");
+
+    expect(
+      f.cli("verify", "commands", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({ code: "BLOCKED" });
+    expect(
+      f.cli("build", "prepare", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({
+      ok: true,
+      data: { setup: { state: "completed", argv: setupArgv } },
+    });
+    expect(
+      f.cli("verify", "commands", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({ ok: true });
+    expect(
+      f.cli("build", "prepare", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({ ok: true, data: { setup: { state: "reused" } } });
+  }, 30_000);
+
+  it("surfaces bounded setup diagnostics and keeps verification blocked", async () => {
+    const f = await fixture({
+      worktreeSetup: {
+        run: [
+          process.execPath,
+          "-e",
+          "process.stderr.write('x'.repeat(5000)+'registry unreachable');process.exit(7)",
+        ],
+        paths: ["**"],
+        timeoutSeconds: 30,
+      },
+    });
+
+    const failed = f.cli(
+      "build",
+      "prepare",
+      "--issue",
+      "9",
+      "--lane-nonce",
+      nonce,
+    );
+    expect(failed).toMatchObject({
+      ok: false,
+      code: "COMMAND_FAILED",
+      data: { exitCode: 7, timedOut: false },
+    });
+    const stderrTail = String(failed.data.stderrTail);
+    expect(stderrTail).toHaveLength(2_048);
+    expect(stderrTail.endsWith("registry unreachable")).toBe(true);
+    expect(
+      f.cli("verify", "commands", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({ code: "BLOCKED" });
+  }, 30_000);
+
+  it("prepares repair findings and publishes disagreement evidence on a fresh head", async () => {
+    const f = await fixture({
+      worktreeSetup: {
+        run: [process.execPath, "-e", "process.exit(0)"],
+        paths: [".agent-pipeline.yml"],
+        timeoutSeconds: 30,
+      },
+    });
+    const scope = ["--issue", "9", "--lane-nonce", nonce];
+    expect(f.cli("build", "prepare", ...scope)).toMatchObject({ ok: true });
+    await writeFile(path.join(f.repo, "src/main.txt"), "implementation\n");
+    const committed = f.cli(
+      "build",
+      "commit",
+      ...scope,
+      "--paths",
+      "src/main.txt",
+      "--message",
+      "Implement issue",
+    );
+    expect(committed).toMatchObject({ ok: true });
+    const verified = f.cli("verify", "commands", ...scope);
+    expect(verified).toMatchObject({ ok: true });
+    expect(f.cli("build", "push", ...scope)).toMatchObject({ ok: true });
+    expect(
+      f.cli(
+        "build",
+        "open-pr",
+        ...scope,
+        "--evidence",
+        String(verified.data.output),
+        "--title",
+        "feat: change the file",
+        "--body",
+        "Implementation",
+        "--deviations",
+        "None.",
+      ),
+    ).toMatchObject({ ok: true });
+    await f.update({ actor: "reviewer" });
+    expect(
+      f.cli(
+        "review",
+        "post",
+        "--pr",
+        "7",
+        "--sha",
+        String(committed.data.sha),
+        "--namespace",
+        "source",
+        "--verdict",
+        "request-changes",
+        "--summary",
+        "Document the existing behavior",
+      ),
+    ).toMatchObject({ ok: true });
+    await f.update({ actor: "builder" });
+    const prepared = f.cli("build", "prepare", ...scope, "--pr", "7");
+    expect(prepared).toMatchObject({
+      ok: true,
+      data: {
+        setup: { state: "reused" },
+        reviewVerdicts: [
+          {
+            sha: committed.data.sha,
+            policySha: f.baseSha,
+            actor: "reviewer",
+            namespace: "source",
+            verdict: "request-changes",
+            untrustedSummary: "Document the existing behavior",
+          },
+        ],
+      },
+    });
+    await writeFile(
+      path.join(f.repo, "src/main.txt"),
+      "implementation\n# This behavior already satisfies the issue contract.\n",
+    );
+    const repaired = f.cli(
+      "build",
+      "commit",
+      ...scope,
+      "--pr",
+      "7",
+      "--paths",
+      "src/main.txt",
+      "--message",
+      "Document evidence for the disputed finding",
+    );
+    expect(repaired).toMatchObject({ ok: true });
+    const fresh = f.cli("verify", "commands", ...scope, "--pr", "7");
+    expect(fresh).toMatchObject({ ok: true });
+    expect(f.cli("build", "push", ...scope, "--pr", "7")).toMatchObject({
+      ok: true,
+    });
+    const state = JSON.parse(await readFile(f.statePath, "utf8")) as {
+      prs: Record<string, { headSha: string }>;
+    };
+    state.prs["7"]!.headSha = String(repaired.data.sha);
+    await f.update({ prs: state.prs });
+    const summary =
+      "The finding is incorrect; src/main.txt documents the contract evidence.";
+    expect(
+      f.cli(
+        "verify",
+        "write",
+        "--pr",
+        "7",
+        "--evidence",
+        String(fresh.data.output),
+        "--lane-nonce",
+        nonce,
+        "--summary",
+        summary,
+      ),
+    ).toMatchObject({ ok: true });
+    const published = JSON.parse(await readFile(f.statePath, "utf8")) as {
+      comments: Record<string, Array<{ body: string }>>;
+    };
+    expect(published.comments["7"]!.at(-1)!.body).toContain(
+      `Head: \`${String(repaired.data.sha)}\`\n\n${summary}`,
+    );
+    expect(f.cli("operate", "next-state", "7")).toMatchObject({
+      ok: true,
+      data: { next: "reviewer", stop: null },
+    });
+  }, 90_000);
+
+  it("repairs a PR whose recorded base predates a trusted policy change on main", async () => {
+    const f = await fixture();
+    const scope = ["--issue", "9", "--lane-nonce", nonce];
+    await writeFile(path.join(f.repo, "src/main.txt"), "implementation\n");
+    const committed = f.cli(
+      "build",
+      "commit",
+      ...scope,
+      "--paths",
+      "src/main.txt",
+      "--message",
+      "Implement issue",
+    );
+    expect(committed).toMatchObject({ ok: true });
+    const verified = f.cli("verify", "commands", ...scope);
+    expect(verified).toMatchObject({ ok: true });
+    expect(f.cli("build", "push", ...scope)).toMatchObject({ ok: true });
+    expect(
+      f.cli(
+        "build",
+        "open-pr",
+        ...scope,
+        "--evidence",
+        String(verified.data.output),
+        "--title",
+        "feat: change the file",
+        "--body",
+        "Implementation",
+        "--deviations",
+        "None.",
+      ),
+    ).toMatchObject({ ok: true });
+    expect(f.cli("claim", "release", ...scope)).toMatchObject({ ok: true });
+    await f.update({ actor: "reviewer" });
+    expect(
+      f.cli(
+        "review",
+        "post",
+        "--pr",
+        "7",
+        "--sha",
+        String(committed.data.sha),
+        "--namespace",
+        "source",
+        "--verdict",
+        "request-changes",
+        "--summary",
+        "Explain the change",
+      ),
+    ).toMatchObject({ ok: true });
+    await f.update({ actor: "builder" });
+
+    const current = parseConfigText(
+      f.git("show", `${f.baseSha}:.agent-pipeline.yml`),
+      "base policy",
+    );
+    const policyChange = path.join(f.root, "policy-change");
+    f.git("worktree", "add", "--quiet", "--detach", policyChange, f.baseSha);
+    await writeFile(
+      path.join(policyChange, ".agent-pipeline.yml"),
+      configToYaml({
+        ...current,
+        issuePolicy: { ...current.issuePolicy, claimTtlSeconds: 1_200 },
+      }),
+    );
+    f.git("-C", policyChange, "commit", "--quiet", "-am", "Change policy");
+    const movedBase = f.git("-C", policyChange, "rev-parse", "HEAD");
+    f.git("-C", policyChange, "push", "--quiet", f.remote, "HEAD:main");
+    const moved = JSON.parse(await readFile(f.statePath, "utf8")) as {
+      prs: Record<string, { headSha: string; baseSha?: string }>;
+    };
+    moved.prs["7"]!.baseSha = f.baseSha;
+    await f.update({ baseSha: movedBase, prs: moved.prs });
+
+    const repair = [...scope, "--pr", "7"];
+    const reacquired = f.cli("claim", "acquire", ...repair);
+    expect(reacquired).toMatchObject({ ok: true });
+    const claim = reacquired.data.claim as {
+      createdAt: string;
+      expiresAt: string;
+    };
+    expect(
+      Date.parse(claim.expiresAt) - Date.parse(claim.createdAt),
+    ).toBeGreaterThan(900_000);
+    const synced = f.cli("build", "sync", ...repair);
+    expect(synced, JSON.stringify(synced)).toMatchObject({
+      ok: true,
+      message: "Trusted base merged; fresh verification evidence is required",
+      data: { policySha: movedBase },
+    });
+    expect(f.cli("claim", "renew", ...repair)).toMatchObject({ ok: true });
+    expect(f.cli("build", "prepare", ...repair)).toMatchObject({
+      ok: true,
+      data: {
+        policySha: movedBase,
+        reviewVerdicts: [
+          {
+            sha: committed.data.sha,
+            policySha: f.baseSha,
+            verdict: "request-changes",
+            untrustedSummary: "Explain the change",
+          },
+        ],
+      },
+    });
+    await writeFile(
+      path.join(f.repo, "src/main.txt"),
+      "implementation\n# Explained.\n",
+    );
+    const repaired = f.cli(
+      "build",
+      "commit",
+      ...repair,
+      "--paths",
+      "src/main.txt",
+      "--message",
+      "Explain the change",
+    );
+    expect(repaired).toMatchObject({ ok: true });
+    const fresh = f.cli("verify", "commands", ...repair);
+    expect(fresh).toMatchObject({ ok: true });
+    expect(f.cli("build", "push", ...repair)).toMatchObject({ ok: true });
+
+    const pushed = JSON.parse(await readFile(f.statePath, "utf8")) as {
+      prs: Record<string, { headSha: string; baseSha?: string }>;
+    };
+    pushed.prs["7"]!.headSha = String(repaired.data.sha);
+    pushed.prs["7"]!.baseSha = movedBase;
+    await f.update({ prs: pushed.prs });
+    expect(f.cli("claim", "renew", ...repair)).toMatchObject({ ok: true });
+    const written = f.cli(
+      "verify",
+      "write",
+      "--pr",
+      "7",
+      "--evidence",
+      String(fresh.data.output),
+      "--lane-nonce",
+      nonce,
+    );
+    expect(written, JSON.stringify(written)).toMatchObject({ ok: true });
+    expect(f.cli("claim", "release", ...repair)).toMatchObject({ ok: true });
+    expect(f.cli("operate", "next-state", "7")).toMatchObject({
+      ok: true,
+      data: { next: "reviewer", stop: null },
+    });
+  }, 90_000);
+
   it("preserves ignored local files rather than overwriting them during base synchronization", async () => {
     const f = await fixture(
       {},
@@ -383,6 +749,170 @@ describe("real CLI local delivery", () => {
     ).toBe(base);
   }, 90_000);
 
+  it("keeps a conflicting base merge for in-place resolution and completes it as the builder", async () => {
+    const f = await fixture(
+      {},
+      path.resolve("test/fixtures/dispatch-main.mjs"),
+    );
+    const scope = ["--issue", "9", "--lane-nonce", nonce];
+    await writeFile(
+      path.join(f.repo, "src/main.txt"),
+      "remaining lane implementation\n",
+    );
+    expect(
+      f.cli(
+        "build",
+        "commit",
+        ...scope,
+        "--paths",
+        "src/main.txt",
+        "--message",
+        "Implement remaining lane",
+      ),
+    ).toMatchObject({ ok: true });
+    const before = f.git("rev-parse", "HEAD");
+    const base = await advanceSiblingLane(f, true);
+    expect(
+      f.cli("build", "sync", ...scope, "--keep-conflicts", "--continue"),
+    ).toMatchObject({ code: "INVALID_INPUT" });
+    expect(f.cli("build", "sync", ...scope, "--continue")).toMatchObject({
+      code: "BLOCKED",
+      message: "No kept trusted-base merge is in progress",
+    });
+    expect(f.cli("build", "sync", ...scope, "--keep-conflicts")).toMatchObject({
+      code: "BLOCKED",
+      message: "Base merge conflicted; the merge is kept for resolution",
+      data: {
+        beforeSha: before,
+        baseSha: base,
+        restored: false,
+        kept: true,
+        conflicts: ["src/main.txt"],
+      },
+    });
+    expect(f.git("rev-parse", "MERGE_HEAD")).toBe(base);
+    expect(f.git("rev-parse", "HEAD")).toBe(before);
+    expect(f.cli("build", "push", ...scope)).toMatchObject({
+      code: "DIRTY",
+    });
+    expect(f.cli("build", "sync", ...scope, "--continue")).toMatchObject({
+      code: "BLOCKED",
+      message: "Conflict markers remain in the conflicted paths",
+      data: { paths: ["src/main.txt"] },
+    });
+    f.git("add", "src/main.txt");
+    expect(f.cli("build", "sync", ...scope, "--continue")).toMatchObject({
+      code: "BLOCKED",
+      message: "Conflict markers remain in the conflicted paths",
+      data: { paths: ["src/main.txt"] },
+    });
+    expect(f.git("rev-parse", "HEAD")).toBe(before);
+    await writeFile(
+      path.join(f.repo, "src/main.txt"),
+      "remaining lane implementation\nsibling implementation\n",
+    );
+    await writeFile(path.join(f.repo, "src/extra.txt"), "unrelated\n");
+    expect(f.cli("build", "sync", ...scope, "--continue")).toMatchObject({
+      code: "BLOCKED",
+      message: "Conflict resolution may change only the conflicted paths",
+      data: { untracked: ["src/extra.txt"], unstaged: [] },
+    });
+    f.git("add", "src/extra.txt");
+    expect(f.cli("build", "sync", ...scope, "--continue")).toMatchObject({
+      code: "BLOCKED",
+      message: "Conflict resolution may change only the conflicted paths",
+      data: { outside: ["src/extra.txt"], conflicts: ["src/main.txt"] },
+    });
+    f.git("rm", "--quiet", "--cached", "src/extra.txt");
+    await rm(path.join(f.repo, "src/extra.txt"));
+    const completed = f.cli("build", "sync", ...scope, "--continue");
+    expect(completed).toMatchObject({
+      ok: true,
+      message:
+        "Conflicted trusted-base merge completed; fresh verification evidence is required",
+      data: {
+        beforeSha: before,
+        policySha: base,
+        resolved: ["src/main.txt"],
+      },
+    });
+    const merged = String(completed.data.sha);
+    expect(f.git("rev-parse", "HEAD")).toBe(merged);
+    expect(f.git("rev-list", "--parents", "-n", "1", merged)).toBe(
+      `${merged} ${before} ${base}`,
+    );
+    expect(f.git("log", "-1", "--format=%ae %ce", merged)).toBe(
+      "12345+builder@users.noreply.github.com 12345+builder@users.noreply.github.com",
+    );
+    const message = f.git("log", "-1", "--format=%B", merged);
+    expect(message).toContain(
+      `Merge trusted base ${base}\n\nResolved conflicts:\n  src/main.txt\n\nAgent-pipeline-sync: `,
+    );
+    expect(f.git("status", "--porcelain")).toBe("");
+    expect(() =>
+      f.git("rev-parse", "--verify", "--quiet", "MERGE_HEAD"),
+    ).toThrow();
+    expect(f.cli("verify", "commands", ...scope)).toMatchObject({ ok: true });
+    expect(f.cli("build", "push", ...scope)).toMatchObject({ ok: true });
+  }, 90_000);
+
+  it("refuses to publish commits that the builder identity did not author and commit", async () => {
+    const f = await fixture();
+    const scope = ["--issue", "9", "--lane-nonce", nonce];
+    await writeFile(path.join(f.repo, "src/main.txt"), "operator edit\n");
+    f.git("commit", "--quiet", "-am", "Operator edit");
+    const foreign = f.git("rev-parse", "HEAD");
+    expect(f.cli("build", "push", ...scope)).toMatchObject({
+      code: "BLOCKED",
+      message:
+        "Branch contains commits not authored and committed by the builder identity",
+      data: {
+        commits: [
+          {
+            sha: foreign,
+            author: "builder@example.invalid",
+            committer: "builder@example.invalid",
+          },
+        ],
+      },
+    });
+    expect(
+      f.git("ls-remote", f.remote, "refs/heads/feature").split(/\s+/)[0] ?? "",
+    ).toBe("");
+  }, 30_000);
+
+  it("lets a human approver park an in-flight issue and return it to the agents", async () => {
+    const f = await fixture({}, undefined, false);
+    const state = JSON.parse(await readFile(f.statePath, "utf8")) as {
+      issues: Record<string, { labels: string[] }>;
+    };
+    state.issues["9"]!.labels = ["status:review"];
+    await f.update({ issues: state.issues, actor: "builder" });
+    expect(
+      f.cli("triage", "approve", "--issue", "9", "--state", "parked"),
+    ).toMatchObject({ code: "UNAUTHORIZED" });
+    await f.update({ actor: "human" });
+    expect(
+      f.cli("triage", "approve", "--issue", "9", "--state", "ready-for-agent"),
+    ).toMatchObject({
+      code: "BLOCKED",
+      message: "Lifecycle transition is not allowed: review -> ready-for-agent",
+    });
+    expect(
+      f.cli("triage", "approve", "--issue", "9", "--state", "parked"),
+    ).toMatchObject({ ok: true, data: { from: "review", to: "parked" } });
+    expect(
+      f.cli("triage", "approve", "--issue", "9", "--state", "ready-for-agent"),
+    ).toMatchObject({
+      ok: true,
+      data: {
+        from: "parked",
+        to: "ready-for-agent",
+        labels: ["status:ready-for-agent"],
+      },
+    });
+  }, 30_000);
+
   it("refuses dirty, unclaimed, default-branch and existing-operation synchronization without cleanup", async () => {
     const f = await fixture(
       {},
@@ -445,6 +975,202 @@ describe("real CLI local delivery", () => {
     expect(f.git("rev-parse", "MERGE_HEAD")).toBe(foreign);
     expect(f.git("rev-parse", "HEAD")).toBe(before);
   }, 60_000);
+
+  it("rejects a spoofed managed dirty resume environment", async () => {
+    const f = await fixture(
+      {},
+      path.resolve("test/fixtures/dispatch-main.mjs"),
+    );
+    await writeFile(
+      path.join(f.repo, "src/main.txt"),
+      "resumed builder implementation\n",
+    );
+    const managedEnvironment = {
+      AGENT_PIPELINE_MANAGED_DIRTY_RESUME: "1",
+      AGENT_PIPELINE_ROLE: "builder",
+      AGENT_PIPELINE_WORKER_RUN_ID: "44444444-4444-4444-8444-444444444444",
+      AGENT_PIPELINE_ISSUE: "9",
+      AGENT_PIPELINE_LANE_NONCE: nonce,
+      AGENT_PIPELINE_WORKTREE: f.repo,
+    };
+    expect(
+      f.runCli(
+        f.repo,
+        ["build", "sync", "--issue", "9", "--lane-nonce", nonce],
+        managedEnvironment,
+      ),
+    ).toMatchObject({ ok: false, code: "DIRTY" });
+    expect(
+      f.runCli(
+        f.repo,
+        ["build", "prepare", "--issue", "9", "--lane-nonce", nonce],
+        managedEnvironment,
+      ),
+    ).toMatchObject({ ok: false, code: "DIRTY" });
+  }, 60_000);
+
+  it("resumes an edit-only stage through real scheduler preflight and publishes verified delivery", async () => {
+    const f = await fixture(
+      {},
+      path.resolve("test/fixtures/dispatch-main.mjs"),
+      false,
+    );
+    const workerLog = path.join(f.home, "managed-worker.jsonl");
+    const worker = path.join(f.root, "bin", "copilot");
+    await writeFile(
+      worker,
+      `#!/usr/bin/env node
+import {appendFileSync,readFileSync,writeFileSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
+import path from 'node:path';
+const authority = Object.keys(process.env).filter((name) =>
+  name === 'AGENT_PIPELINE_MANAGED_DIRTY_RESUME' ||
+  name.startsWith('AGENT_PIPELINE_DIRTY_RESUME_'));
+const target = path.join(process.cwd(), 'src/main.txt');
+const first = readFileSync(target, 'utf8') === 'base\\n';
+appendFileSync(${JSON.stringify(workerLog)}, JSON.stringify({first, authority})+'\\n');
+if (first) {
+  writeFileSync(target, 'managed continuation\\n');
+  process.stdout.write('{"result":"edit-only"}\\n');
+  process.exit(0);
+}
+const invoke = (...args) => {
+  const result = spawnSync('agent-pipeline', args, {
+    cwd: process.cwd(), env: process.env, encoding: 'utf8'
+  });
+  let outcome;
+  try {
+    outcome = JSON.parse(result.stdout);
+  } catch {
+    throw new Error('Invalid CLI output: '+result.stdout+'\\n'+result.stderr);
+  }
+  if (result.status !== 0 || !outcome.ok) {
+    throw new Error('CLI failed: '+JSON.stringify(outcome));
+  }
+  return outcome;
+};
+const issue = process.env.AGENT_PIPELINE_ISSUE;
+const lane = process.env.AGENT_PIPELINE_LANE_NONCE;
+invoke('build','commit','--issue',issue,'--lane-nonce',lane,
+  '--paths','src/main.txt','--message','Resume managed builder work');
+const evidence = invoke('verify','commands','--issue',issue,'--lane-nonce',lane);
+invoke('build','push','--issue',issue,'--lane-nonce',lane);
+invoke('build','open-pr','--issue',issue,'--lane-nonce',lane,
+  '--evidence',evidence.data.output,'--title','feat: resume managed builder work',
+  '--body','Publishes retained scoped work.','--deviations','None.');
+process.stdout.write('{"result":"published"}\\n');
+`,
+    );
+    await chmod(worker, 0o755);
+
+    const runStage = () =>
+      f.runCli(f.repo, [
+        "agent",
+        "run",
+        "--role",
+        "builder",
+        "--issue",
+        "9",
+        "--runtime",
+        "copilot",
+      ]);
+    const firstStage = runStage();
+    expect(firstStage, JSON.stringify(firstStage)).toMatchObject({
+      ok: true,
+      data: { workerCount: 1 },
+    });
+
+    const metadata = JSON.parse(
+      await readFile(
+        path.join(f.repo, ".git/agent-pipeline/lanes/9.json"),
+        "utf8",
+      ),
+    ) as { branch: string; nonce: string; worktree: string };
+    expect(
+      await readFile(path.join(metadata.worktree, "src/main.txt"), "utf8"),
+    ).toBe("managed continuation\n");
+    expect(
+      f.cliAt(
+        metadata.worktree,
+        "claim",
+        "acquire",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        metadata.nonce,
+      ),
+    ).toMatchObject({ ok: true });
+    expect(
+      f.cliAt(
+        metadata.worktree,
+        "build",
+        "sync",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        metadata.nonce,
+      ),
+    ).toMatchObject({ ok: false, code: "DIRTY" });
+
+    const resumedStage = runStage();
+    expect(
+      resumedStage,
+      JSON.stringify({
+        resumedStage,
+        workerLog: await readFile(workerLog, "utf8"),
+      }),
+    ).toMatchObject({ ok: true, data: { workerCount: 1 } });
+    const state = JSON.parse(await readFile(f.statePath, "utf8")) as {
+      actor: string;
+      prs: Record<
+        string,
+        { body: string; headSha: string; state: string; title: string }
+      >;
+      comments: Record<
+        string,
+        Array<{ body: string; user: { login: string } }>
+      >;
+    };
+    const pr = state.prs["7"]!;
+    const verificationComment = state.comments["7"]!.find((comment) =>
+      comment.body.includes("agent-pipeline:verification:"),
+    )!;
+    const build = decodeArtifact(pr.body, "build-record");
+    const evidence = decodeArtifact(verificationComment.body, "verification");
+    const head = f.git("-C", metadata.worktree, "rev-parse", "HEAD");
+    expect(pr).toMatchObject({
+      headSha: head,
+      state: "open",
+      title: "feat: resume managed builder work",
+    });
+    expect(state.actor).toBe("builder");
+    expect(verificationComment.user.login).toBe("builder");
+    expect(build).toMatchObject({
+      issue: 9,
+      sha: head,
+      builder: "builder",
+      claimant: "builder",
+      laneNonce: metadata.nonce,
+      evidenceDigest: evidence?.digest,
+    });
+    expect(evidence).toMatchObject({ issue: 9, sha: head, actor: "builder" });
+    expect(
+      f
+        .git("ls-remote", f.remote, `refs/heads/${metadata.branch}`)
+        .split(/\s+/)[0],
+    ).toBe(head);
+    expect(f.git("-C", metadata.worktree, "status", "--porcelain")).toBe("");
+    const workerRuns = (await readFile(workerLog, "utf8"))
+      .trim()
+      .split("\n")
+      .map(
+        (line) => JSON.parse(line) as { first: boolean; authority: string[] },
+      );
+    expect(workerRuns).toEqual([
+      { first: true, authority: [] },
+      { first: false, authority: [] },
+    ]);
+  }, 120_000);
 
   it("honors a rejecting merge hook and restores only its own uncommitted merge", async () => {
     const f = await fixture(
@@ -520,7 +1246,7 @@ describe("real CLI local delivery", () => {
         "--evidence",
         String(evidence.data.output),
         "--title",
-        "Remaining lane",
+        "feat: finish the remaining lane",
         "--body",
         "Implementation",
         "--deviations",
@@ -799,7 +1525,10 @@ describe("real CLI local delivery", () => {
       "--message",
       "Implement issue 9",
     );
-    expect(commit, JSON.stringify(commit)).toMatchObject({ ok: true });
+    expect(commit, JSON.stringify(commit)).toMatchObject({
+      ok: true,
+      data: { format: { state: "not-configured" } },
+    });
     expect(f.git("status", "--porcelain")).toBe("");
     expect(f.git("show", "HEAD:src/main.txt")).toBe("changed");
     expect(f.git("show", "-s", "--format=%an <%ae>|%cn <%ce>", "HEAD")).toBe(
@@ -811,6 +1540,416 @@ describe("real CLI local delivery", () => {
     expect(
       f.git("ls-remote", "origin", "refs/heads/feature").split(/\s+/)[0],
     ).toBe(f.git("rev-parse", "HEAD"));
+  }, 30_000);
+
+  it("reports MOVED when the trusted base is newer than the local object store, then syncs", async () => {
+    const f = await fixture();
+    await writeFile(path.join(f.repo, "src/main.txt"), "changed\n");
+    expect(
+      f.cli(
+        "build",
+        "commit",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        nonce,
+        "--paths",
+        "src/main.txt",
+        "--message",
+        "Implement issue 9",
+      ),
+    ).toMatchObject({ ok: true });
+    const remoteOnly = f.git(
+      "-C",
+      f.remote,
+      "-c",
+      "user.name=GitHub",
+      "-c",
+      "user.email=github@example.invalid",
+      "commit-tree",
+      `${f.baseSha}^{tree}`,
+      "-p",
+      f.baseSha,
+      "-m",
+      "Advance main on GitHub only",
+    );
+    f.git("-C", f.remote, "update-ref", "refs/heads/main", remoteOnly);
+    await f.update({ baseSha: remoteOnly });
+    expect(() =>
+      f.git("rev-parse", "--verify", "--quiet", `${remoteOnly}^{commit}`),
+    ).toThrow();
+    const push = f.cli("build", "push", "--issue", "9", "--lane-nonce", nonce);
+    expect(push, JSON.stringify(push)).toMatchObject({
+      ok: false,
+      code: "MOVED",
+      message: "Builder head is not descended from trusted policy SHA",
+    });
+    const synced = f.cli(
+      "build",
+      "sync",
+      "--issue",
+      "9",
+      "--lane-nonce",
+      nonce,
+    );
+    expect(synced, JSON.stringify(synced)).toMatchObject({ ok: true });
+    expect(
+      f.cli("build", "push", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({ ok: true });
+    expect(f.git("merge-base", "--is-ancestor", remoteOnly, "HEAD")).toBe("");
+  }, 30_000);
+
+  it("formats only explicit files before staging and reports rewrites without inheriting secrets", async () => {
+    const argv = [
+      process.execPath,
+      "-e",
+      "const fs=require('node:fs');if(Object.keys(process.env).some(name=>/TOKEN|SECRET|API_KEY/.test(name)))throw Error('unsafe environment');for(const file of process.argv.slice(1)){const before=fs.readFileSync(file,'utf8');const after=before.trim()+'\\n';if(before!==after)fs.writeFileSync(file,after)}",
+    ];
+    const f = await fixture(
+      { formatOnCommit: { run: argv, timeoutSeconds: 30 } },
+      path.resolve("test/fixtures/dispatch-main.mjs"),
+    );
+    await writeFile(path.join(f.repo, "src/main.txt"), "  changed  \n");
+    await writeFile(path.join(f.repo, "--help.txt"), "already formatted\n");
+    const commit = f.runCli(
+      f.repo,
+      [
+        "build",
+        "commit",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        nonce,
+        "--paths",
+        "src/main.txt,--help.txt",
+        "--message",
+        "Format scoped changes",
+      ],
+      { FORMAT_SECRET: "formatter-must-not-inherit-this" },
+    );
+    expect(commit, JSON.stringify(commit)).toMatchObject({
+      ok: true,
+      data: {
+        paths: ["--help.txt", "src/main.txt"],
+        format: {
+          state: "completed",
+          argv: [...argv, "./--help.txt", "./src/main.txt"],
+          rewritten: ["src/main.txt"],
+        },
+      },
+    });
+    expect(f.git("show", "HEAD:src/main.txt")).toBe("changed");
+    expect(f.git("show", "HEAD:--help.txt")).toBe("already formatted");
+    expect(f.git("status", "--porcelain")).toBe("");
+    const verified = f.cli(
+      "verify",
+      "commands",
+      "--issue",
+      "9",
+      "--lane-nonce",
+      nonce,
+    );
+    expect(verified, JSON.stringify(verified)).toMatchObject({
+      ok: true,
+      data: { evidence: { commands: [{ name: "test" }] } },
+    });
+    expect(
+      (verified.data.evidence as { commands: unknown[] }).commands,
+    ).toHaveLength(1);
+  }, 30_000);
+
+  it("uses only the trusted formatter declaration, not the edited worktree adapter", async () => {
+    const f = await fixture(
+      {},
+      path.resolve("test/fixtures/dispatch-main.mjs"),
+    );
+    const config = testConfig({
+      formatOnCommit: {
+        run: [process.execPath, "-e", "process.exit(7)"],
+        timeoutSeconds: 30,
+      },
+    });
+    await writeFile(
+      path.join(f.repo, ".agent-pipeline.yml"),
+      configToYaml(config),
+    );
+    const commit = f.cli(
+      "build",
+      "commit",
+      "--issue",
+      "9",
+      "--lane-nonce",
+      nonce,
+      "--paths",
+      ".agent-pipeline.yml",
+      "--message",
+      "Declare future formatting",
+    );
+    expect(commit, JSON.stringify(commit)).toMatchObject({
+      ok: true,
+      data: { format: { state: "not-configured" } },
+    });
+    expect(f.git("status", "--porcelain")).toBe("");
+  }, 30_000);
+
+  it("refuses a failed formatter with bounded diagnostics before staging", async () => {
+    const argv = [
+      process.execPath,
+      "-e",
+      "process.stdout.write('o'.repeat(5000));process.stderr.write('e'.repeat(5000)+'format error');process.exit(7)",
+    ];
+    const f = await fixture(
+      { formatOnCommit: { run: argv, timeoutSeconds: 30 } },
+      path.resolve("test/fixtures/dispatch-main.mjs"),
+    );
+    await writeFile(path.join(f.repo, "src/main.txt"), "changed\n");
+    const before = f.git("rev-parse", "HEAD");
+    const failed = f.cli(
+      "build",
+      "commit",
+      "--issue",
+      "9",
+      "--lane-nonce",
+      nonce,
+      "--paths",
+      "src/main.txt",
+      "--message",
+      "Refused formatting",
+    );
+    expect(failed).toMatchObject({
+      ok: false,
+      code: "COMMAND_FAILED",
+      data: {
+        argv: [...argv, "./src/main.txt"],
+        exitCode: 7,
+        timedOut: false,
+      },
+    });
+    expect(String(failed.data.outputDigest)).toMatch(/^[0-9a-f]{64}$/);
+    expect(String(failed.data.stdoutTail)).toHaveLength(2_048);
+    expect(String(failed.data.stderrTail)).toHaveLength(2_048);
+    expect(String(failed.data.stderrTail).endsWith("format error")).toBe(true);
+    expect(f.git("rev-parse", "HEAD")).toBe(before);
+    expect(f.git("diff", "--cached")).toBe("");
+    expect(await readFile(path.join(f.repo, "src/main.txt"), "utf8")).toBe(
+      "changed\n",
+    );
+  }, 30_000);
+
+  it("refuses a timed-out formatter before staging", async () => {
+    const f = await fixture(
+      {
+        formatOnCommit: {
+          run: [
+            process.execPath,
+            "-e",
+            "process.stderr.write('format stalled');setInterval(()=>{},1000)",
+          ],
+          timeoutSeconds: 1,
+        },
+      },
+      path.resolve("test/fixtures/dispatch-main.mjs"),
+    );
+    await writeFile(path.join(f.repo, "src/main.txt"), "changed\n");
+    const before = f.git("rev-parse", "HEAD");
+    expect(
+      f.cli(
+        "build",
+        "commit",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        nonce,
+        "--paths",
+        "src/main.txt",
+        "--message",
+        "Refused timeout",
+      ),
+    ).toMatchObject({
+      ok: false,
+      code: "COMMAND_FAILED",
+      data: { timedOut: true, stderrTail: "format stalled" },
+    });
+    expect(f.git("rev-parse", "HEAD")).toBe(before);
+    expect(f.git("diff", "--cached")).toBe("");
+  }, 30_000);
+
+  it.each([
+    "tracked",
+    "untracked",
+    "new ignored",
+    "existing ignored",
+    "leading whitespace",
+  ])(
+    "refuses out-of-scope formatter writes to %s files without staging or discarding them",
+    async (kind) => {
+      const outside =
+        kind === "tracked"
+          ? "src/main.txt"
+          : kind === "untracked"
+            ? "src/outside.txt"
+            : kind === "leading whitespace"
+              ? " outside.txt"
+              : "ignored.txt";
+      const f = await fixture(
+        {
+          formatOnCommit: {
+            run: [
+              process.execPath,
+              "-e",
+              `require('node:fs').writeFileSync(${JSON.stringify(outside)},'outside\\n')`,
+            ],
+            timeoutSeconds: 30,
+          },
+        },
+        path.resolve("test/fixtures/dispatch-main.mjs"),
+      );
+      await writeFile(path.join(f.repo, ".gitignore"), "ignored.txt\n");
+      f.git("add", ".gitignore");
+      f.git("commit", "--quiet", "-m", "Ignore formatter fixture");
+      if (kind === "existing ignored")
+        await writeFile(path.join(f.repo, outside), "ignored before\n");
+      await writeFile(path.join(f.repo, "src/feature.txt"), "issue changes\n");
+      const before = f.git("rev-parse", "HEAD");
+      expect(
+        f.cli(
+          "build",
+          "commit",
+          "--issue",
+          "9",
+          "--lane-nonce",
+          nonce,
+          "--paths",
+          "src/feature.txt",
+          "--message",
+          "Refuse unscoped formatter",
+        ),
+      ).toMatchObject({
+        ok: false,
+        code: "BLOCKED",
+        data: { outside: [outside] },
+      });
+      expect(f.git("rev-parse", "HEAD")).toBe(before);
+      expect(f.git("diff", "--cached")).toBe("");
+      expect(await readFile(path.join(f.repo, outside), "utf8")).toBe(
+        "outside\n",
+      );
+      expect(await readFile(path.join(f.repo, "src/feature.txt"), "utf8")).toBe(
+        "issue changes\n",
+      );
+    },
+    30_000,
+  );
+
+  it("skips deleted inputs and commits deletion-only changes without running the formatter", async () => {
+    const f = await fixture(
+      {
+        formatOnCommit: {
+          run: [process.execPath, "-e", "process.exit(7)"],
+          timeoutSeconds: 30,
+        },
+      },
+      path.resolve("test/fixtures/dispatch-main.mjs"),
+    );
+    await unlink(path.join(f.repo, "src/main.txt"));
+    expect(
+      f.cli(
+        "build",
+        "commit",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        nonce,
+        "--paths",
+        "src/main.txt",
+        "--message",
+        "Delete source",
+      ),
+    ).toMatchObject({
+      ok: true,
+      data: { format: { state: "skipped", rewritten: [] } },
+    });
+    expect(f.git("status", "--porcelain")).toBe("");
+    expect(f.git("ls-files")).not.toContain("src/main.txt");
+  }, 30_000);
+
+  it("refuses a formatter-moved head before staging issue changes", async () => {
+    const f = await fixture(
+      {
+        formatOnCommit: {
+          run: [
+            process.execPath,
+            "-e",
+            "require('node:child_process').execFileSync('git',['commit','--allow-empty','--quiet','-m','formatter changed head'])",
+          ],
+          timeoutSeconds: 30,
+        },
+      },
+      path.resolve("test/fixtures/dispatch-main.mjs"),
+    );
+    await writeFile(path.join(f.repo, "src/main.txt"), "changed\n");
+    const before = f.git("rev-parse", "HEAD");
+    expect(
+      f.cli(
+        "build",
+        "commit",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        nonce,
+        "--paths",
+        "src/main.txt",
+        "--message",
+        "Refused moved head",
+      ),
+    ).toMatchObject({ ok: false, code: "STALE" });
+    expect(f.git("rev-parse", "HEAD")).not.toBe(before);
+    expect(f.git("show", "HEAD:src/main.txt")).toBe("base");
+    expect(f.git("diff", "--cached")).toBe("");
+    expect(await readFile(path.join(f.repo, "src/main.txt"), "utf8")).toBe(
+      "changed\n",
+    );
+  }, 30_000);
+
+  it("refuses symlink targets rather than formatting outside the worktree", async () => {
+    const f = await fixture(
+      {
+        formatOnCommit: {
+          run: [
+            process.execPath,
+            "-e",
+            "require('node:fs').writeFileSync(process.argv[1],'rewritten')",
+          ],
+          timeoutSeconds: 30,
+        },
+      },
+      path.resolve("test/fixtures/dispatch-main.mjs"),
+    );
+    const outside = path.join(f.home, "private.txt");
+    await writeFile(outside, "preserved\n");
+    await symlink(outside, path.join(f.repo, "src/link.txt"));
+    const before = f.git("rev-parse", "HEAD");
+    expect(
+      f.cli(
+        "build",
+        "commit",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        nonce,
+        "--paths",
+        "src/link.txt",
+        "--message",
+        "Refused symlink",
+      ),
+    ).toMatchObject({
+      ok: false,
+      code: "BLOCKED",
+      data: { path: "src/link.txt" },
+    });
+    expect(await readFile(outside, "utf8")).toBe("preserved\n");
+    expect(f.git("rev-parse", "HEAD")).toBe(before);
+    expect(f.git("diff", "--cached")).toBe("");
   }, 30_000);
 
   it("keeps renewed claims valid through verification, publication and review preparation", async () => {
@@ -848,7 +1987,7 @@ describe("real CLI local delivery", () => {
         "--evidence",
         evidence,
         "--title",
-        "Change",
+        "feat: change the file",
         "--body",
         "Implementation",
         "--deviations",
@@ -863,11 +2002,64 @@ describe("real CLI local delivery", () => {
       issue: { number: 9, title: "Change file", body: "Update main" },
       deviations: "None.",
     });
+    const commits = scope.data.commits as Array<Record<string, unknown>>;
+    expect(commits.at(-1)).toMatchObject({
+      sha: headSha,
+      author: { login: "builder" },
+    });
+    expect(commits.at(-1)?.parents).toHaveLength(1);
+    expect(commits.at(-1)?.subject).not.toBe("");
     f.git("switch", "--quiet", "main");
     const prepared = f.cli("review", "prepare", "--pr", "7", "--sha", headSha);
     expect(prepared, JSON.stringify(prepared)).toMatchObject({ ok: true });
     expect(f.git("branch", "--show-current")).toBe("main");
     expect(f.git("status", "--porcelain")).toBe("");
+  }, 30_000);
+
+  it("refuses a pull request the installed policy would reject before calling GitHub", async () => {
+    const f = await fixture();
+    await writeFile(path.join(f.repo, "src/main.txt"), "changed\n");
+    f.git("add", "src/main.txt");
+    f.git("commit", "--quiet", "-m", "fixture change");
+    f.git("push", "--quiet", "origin", "feature");
+    const evidence = path.join(f.home, "evidence.json");
+    expect(
+      f.cli(
+        "verify",
+        "commands",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        nonce,
+        "--output",
+        evidence,
+      ).ok,
+    ).toBe(true);
+    const openPr = (title: string, deviations: string) =>
+      f.cli(
+        "build",
+        "open-pr",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        nonce,
+        "--evidence",
+        evidence,
+        "--title",
+        title,
+        "--body",
+        "Implementation",
+        "--deviations",
+        deviations,
+      );
+    const before = await readFile(f.statePath, "utf8");
+    expect(openPr("Change the file", "None.")).toMatchObject({
+      code: "INVALID_INPUT",
+    });
+    expect(
+      openPr("feat: change the file", "- Skipped a test because it is slow."),
+    ).toMatchObject({ code: "INVALID_INPUT" });
+    expect(await readFile(f.statePath, "utf8")).toBe(before);
   }, 30_000);
 
   it("rejects unscoped edits, default-branch commits and verification that dirties its input", async () => {
@@ -957,7 +2149,7 @@ describe("real CLI local delivery", () => {
       "--evidence",
       evidence,
       "--title",
-      "Change",
+      "feat: change the file",
       "--body",
       "Work",
       "--deviations",
@@ -1034,9 +2226,14 @@ describe("real CLI local delivery", () => {
       expiresAt: new Date(Date.parse(createdAt) + 15 * 60_000).toISOString(),
     });
     await f.update({ comments: state.comments });
-    expect(f.cli("claim", "status", "--issue", "9")).toMatchObject({
+    const abandoned = f.cli("claim", "status", "--issue", "9");
+    expect(typeof abandoned.data.now).toBe("string");
+    expect(abandoned).toMatchObject({
       ok: true,
-      data: { abandoned: true },
+      data: {
+        abandoned: true,
+        lapsed: [{ live: false, remainingSeconds: 0 }],
+      },
     });
     expect(
       f.cli("claim", "acquire", "--issue", "9", "--lane-nonce", nonce),
@@ -1045,6 +2242,88 @@ describe("real CLI local delivery", () => {
     expect(
       f.cli("triage", "apply", "--issue", "9", "--state", "merged"),
     ).toMatchObject({ code: "UNAUTHORIZED" });
+  }, 30_000);
+
+  it("reports claim liveness from the CLI clock for live and released claims", async () => {
+    const f = await fixture();
+    const live = f.cli("claim", "status", "--issue", "9");
+    expect(typeof live.data.now).toBe("string");
+    expect(live).toMatchObject({
+      ok: true,
+      data: {
+        winner: { laneNonce: nonce, live: true },
+        contenders: [],
+        lapsed: [],
+      },
+    });
+    const winner = live.data.winner as {
+      expiresAt: string;
+      remainingSeconds: number;
+    };
+    expect(winner.remainingSeconds).toBeGreaterThan(0);
+    expect(winner.remainingSeconds).toBe(
+      Math.floor(
+        (Date.parse(winner.expiresAt) - Date.parse(String(live.data.now))) /
+          1_000,
+      ),
+    );
+
+    expect(
+      f.cli("claim", "release", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({ ok: true });
+    const released = f.cli("claim", "status", "--issue", "9");
+    expect(typeof released.data.now).toBe("string");
+    expect(released).toMatchObject({
+      ok: true,
+      data: {
+        contenders: [],
+        lapsed: [],
+        released: [{ laneNonce: nonce, live: false, remainingSeconds: 0 }],
+        abandoned: false,
+      },
+    });
+    expect(released.data.winner).toBeUndefined();
+  }, 30_000);
+
+  it("lets a triager self-correct an invalid state from structured allowed states", async () => {
+    const f = await fixture();
+    const state = JSON.parse(await readFile(f.statePath, "utf8")) as {
+      issues: Record<string, { labels: string[] }>;
+    };
+    state.issues["9"]!.labels = ["status:needs-triage"];
+    await f.update({ actor: "triager", issues: state.issues });
+
+    const guessed = f.cli(
+      "triage",
+      "apply",
+      "--issue",
+      "9",
+      "--state",
+      "ready",
+    );
+    expect(guessed).toMatchObject({
+      ok: false,
+      code: "INVALID_INPUT",
+      data: {
+        state: "ready",
+        allowedStates: ["ready-for-agent", "ready-for-human", "parked"],
+        fromStates: ["needs-triage"],
+      },
+    });
+    const corrected = (guessed.data.allowedStates as string[])[0]!;
+    expect(
+      f.cli("triage", "apply", "--issue", "9", "--state", corrected),
+    ).toMatchObject({
+      ok: true,
+      data: { from: "needs-triage", to: "ready-for-agent" },
+    });
+    expect(
+      f.cli("triage", "apply", "--issue", "9", "--state", "parked"),
+    ).toMatchObject({
+      ok: false,
+      code: "UNAUTHORIZED",
+      data: { current: "ready-for-agent", fromStates: ["needs-triage"] },
+    });
   }, 30_000);
 
   it("binds release approval to independently healthy merged deployments, not PR head assertions", async () => {

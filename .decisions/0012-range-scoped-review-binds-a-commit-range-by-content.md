@@ -31,8 +31,9 @@ A range binds its content through a SHA-256 digest over a canonical `base..head`
 The diff is produced with every byte-affecting option pinned on the command line, including prefixes, quoting, algorithm, context, renames, external drivers, textconv, submodule format, and an empty attribute source, so user, repository, and worktree configuration cannot change it.
 The diff is written to Git-owned state and hashed from its exact bytes, not from decoded process output.
 Normalization is header-aware.
-In a file section with text hunks, the `index` line is dropped because whole-file blob ids change when a rebase moves unrelated lines of the same file.
-Each hunk header keeps only its line counts, because start lines and function context move with unrelated edits.
+In a file section with text hunks, the `index` line is dropped because whole-file blob ids change when a rebase edits unrelated lines of the same file.
+Each hunk header keeps its start lines and line counts and drops only the function-context suffix.
+Hunk text alone cannot tell identical blocks apart, so without start lines an approved change could move to another identical block and keep its digest.
 A file section with no text hunks, such as a binary change, keeps its full-index `index` line so the blob ids bind the content.
 The digest input starts with the format tag `agent-pipeline-range-diff:v1` so the format can evolve, and an empty diff is refused.
 
@@ -57,7 +58,8 @@ Builder and reviewer worktrees share one object store on one machine, so unpushe
 
 ## Consequences
 
-A rebase that preserves a child's content keeps its record, evidence, and verdicts current, and any change to its content voids them.
+A rebase that preserves a child's changed lines and where they land keeps its record, evidence, and verdicts current, and any change to its content voids them.
+A rebase that inserts or removes lines above a child's hunk in the same file shifts the hunk, changes the digest, and requires a new review, which fails closed.
 A rebase that changes context lines within three lines of a child's hunks changes the digest and requires a new review, which fails closed.
 Context lines remain part of the digest, so the reviewer judges the same surrounding code the builder verified.
 `$GIT_COMMON_DIR/info/attributes` cannot be disabled from the command line, but every worktree shares it, and a change to it can only produce a different digest, never a shared one.

@@ -130,6 +130,31 @@ describe("pull request body", () => {
     expect(composed).toContain("&lt;!-- hidden -->");
   });
 
+  it("lists an epic's children inside the issue contract and passes the installed PR policy", () => {
+    const composed = pullRequestBody({
+      issue: 9,
+      summary: "Assembles the epic.",
+      deviations: "None.",
+      evidence,
+      baseSha,
+      build,
+      epicChildren: [
+        {
+          issue: 10,
+          taskId: "first",
+          range: { baseSha, headSha, contentDigest: "d".repeat(64) },
+        },
+      ],
+    });
+    expect(policy("feat: assemble the epic", composed)).toEqual({
+      status: 0,
+      stderr: "",
+    });
+    expect(composed).toContain(
+      `## Issue contract\n\nCloses #9\nCloses #10\n\n### Epic children\n\n- #10 (task \`first\`): \`${baseSha}..${headSha}\` content \`${"d".repeat(64)}\``,
+    );
+  });
+
   it("names the issue, the verification commands, and the review range", () => {
     const composed = body("Changed the file.", "None.");
     expect(composed).toContain("## Issue contract\n\nCloses #9");

@@ -911,6 +911,203 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     expect(reads).toBe(0);
   });
 
+  it("runs an epic lane's child build and range review with child claims on the epic branch", async () => {
+    const { root, dependencies, calls, log } = await fixture();
+    const baseSha = (
+      await runner.run({
+        command: "git",
+        args: ["rev-parse", "HEAD"],
+        cwd: root,
+      })
+    ).stdout.trim();
+    const contentDigest = "d".repeat(64);
+    const done = (name: string) => existsSync(path.join(root, ".git", name));
+    const laneBranch = async () =>
+      (
+        JSON.parse(
+          await readFile(
+            path.join(root, ".git/agent-pipeline/lanes/10.json"),
+            "utf8",
+          ),
+        ) as { branch: string }
+      ).branch;
+    const execute = dependencies.execute;
+    dependencies.execute = async (argv, scope) => {
+      if (argv[0] === "operate") {
+        calls.push({ argv, cwd: scope.cwd, role: scope.role });
+        const base = { kind: "issue", number: 10, policySha: baseSha };
+        if (!done("11-builder")) {
+          return success("route", {
+            ...base,
+            next: "builder",
+            stop: null,
+            epic: 10,
+            child: 11,
+            childBase: baseSha,
+          });
+        }
+        if (!done("11-reviewer")) {
+          return success("route", {
+            ...base,
+            next: "reviewer",
+            stop: null,
+            epic: 10,
+            child: 11,
+            range: {
+              issue: 11,
+              branch: await laneBranch(),
+              baseSha,
+              headSha: baseSha,
+              contentDigest,
+            },
+          });
+        }
+        return success("route", { ...base, next: null, stop: "epic done" });
+      }
+      if (argv[0] === "review" && argv[1] === "prepare") {
+        calls.push({ argv, cwd: scope.cwd, role: scope.role });
+        const directory = path.join(root, ".git", "range-review");
+        await mkdir(directory, { recursive: true });
+        await writeFile(path.join(directory, "review.patch"), "range patch\n");
+        return success("prepared", {
+          shape: "range",
+          issue: 11,
+          range: { headSha: baseSha, contentDigest },
+          directory,
+          diffFile: path.join(directory, "review.patch"),
+        });
+      }
+      return execute(argv, scope);
+    };
+    const result = await operateRun(
+      { issues: [10], runtime: "claude" },
+      dependencies,
+    );
+    expect(result.lanes[0]).toMatchObject({
+      status: "parked",
+      reason: "epic done",
+      steps: 2,
+      claimRelease: "OK",
+    });
+    const branch = await laneBranch();
+    expect(branch).toMatch(/^agent-pipeline\/issue-10-[0-9a-f]{8}$/);
+    const acquires = calls.filter(
+      (call) => call.argv[0] === "claim" && call.argv[1] === "acquire",
+    );
+    expect(
+      acquires.map((call) => call.argv[call.argv.indexOf("--issue") + 1]),
+    ).toEqual(["10", "11"]);
+    const nonces = new Set(
+      acquires.map((call) => call.argv[call.argv.indexOf("--lane-nonce") + 1]),
+    );
+    expect(nonces.size).toBe(1);
+    expect(branch.slice(-8)).toBe([...nonces][0]!.slice(0, 8));
+    expect(calls.find((call) => call.argv[0] === "review")?.argv).toEqual([
+      "review",
+      "prepare",
+      "--issue",
+      "11",
+      "--branch",
+      branch,
+      "--base",
+      baseSha,
+      "--head",
+      baseSha,
+    ]);
+    const releases = calls.filter(
+      (call) => call.argv[0] === "claim" && call.argv[1] === "release",
+    );
+    expect(
+      releases.map((call) => call.argv[call.argv.indexOf("--issue") + 1]),
+    ).toEqual(["11", "10"]);
+    const starts = (await readFile(log, "utf8"))
+      .trim()
+      .split("\n")
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            event: string;
+            issue: number;
+            role: string;
+            cwd: string;
+          },
+      )
+      .filter((event) => event.event === "start");
+    expect(starts.map((event) => [event.issue, event.role])).toEqual([
+      [11, "builder"],
+      [11, "reviewer"],
+    ]);
+    expect(path.basename(starts[0]!.cwd)).toBe("issue-10");
+    expect(starts[1]!.cwd).not.toBe(starts[0]!.cwd);
+  });
+
+  it("validates epic route stages before any worktree or claim", async () => {
+    const { root, dependencies, calls } = await fixture();
+    const baseSha = (
+      await runner.run({
+        command: "git",
+        args: ["rev-parse", "HEAD"],
+        cwd: root,
+      })
+    ).stdout.trim();
+    const range = {
+      issue: 11,
+      branch: "agent-pipeline/issue-10-0123abcd",
+      baseSha,
+      headSha: baseSha,
+      contentDigest: "d".repeat(64),
+    };
+    const routes: Record<string, unknown>[] = [
+      { next: "reviewer", epic: 10, child: 11, range },
+      { next: "reviewer", epic: 10 },
+      { next: "reviewer", epic: 10, child: 12, range },
+      { next: "reviewer", child: 11, range },
+      { next: "builder", epic: 10, child: 11 },
+      { next: "builder", epic: 9, child: 11, childBase: baseSha },
+      { next: "builder", epic: 10, range },
+      {
+        next: "reviewer",
+        epic: 10,
+        child: 11,
+        range: { ...range, branch: "feature" },
+      },
+    ];
+    const execute = dependencies.execute;
+    let current: Record<string, unknown> = {};
+    dependencies.execute = async (argv, scope) =>
+      argv[0] === "operate"
+        ? success("route", {
+            kind: "issue",
+            number: 10,
+            stop: null,
+            policySha: baseSha,
+            ...current,
+          })
+        : execute(argv, scope);
+    const outcomes = [];
+    for (const route of routes) {
+      current = route;
+      const result = await operateRun(
+        { issues: [10], runtime: "claude", dryRun: true },
+        dependencies,
+      );
+      outcomes.push(
+        result.lanes[0]?.status === "dry-run" ? "ok" : result.lanes[0]?.reason,
+      );
+    }
+    expect(outcomes).toEqual([
+      "ok",
+      "MALFORMED",
+      "MALFORMED",
+      "MALFORMED",
+      "MALFORMED",
+      "MALFORMED",
+      "MALFORMED",
+      "MALFORMED",
+    ]);
+    expect(calls.filter((call) => call.argv[0] === "claim")).toEqual([]);
+  });
+
   it("refuses unreadable routing and unreadable stale lock metadata", async () => {
     const { root, dependencies } = await fixture();
     const malformed = {

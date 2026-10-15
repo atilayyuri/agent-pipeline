@@ -28,6 +28,7 @@ const commandHelp: Readonly<Record<string, string>> = {
   "plan-epic":
     "plan-epic inspect|check --issue NUMBER | plan-epic propose --issue NUMBER (--plan-json JSON | --file PATH) [--dry-run] | plan-epic approve --issue NUMBER --digest DIGEST [--decision approve|reject] [--dry-run] (human-only)",
   "check-epic-plan": "check-epic-plan <epic-issue-number> [--dry-run]",
+  epic: "epic materialize --epic NUMBER [--dry-run] (human-only; creates and links the approved plan's child issues)",
   plan: "plan validate --file PATH",
   claim:
     "claim acquire|release|status|renew --issue NUMBER [--pr NUMBER] [--lane-nonce UUID]",

@@ -51,6 +51,78 @@ export interface RuntimeWorkerRequest {
   workerRunId?: string;
   preparedIssueContract?: { title: string; body: string };
   preparedReviewVerdicts?: BuildReviewVerdict[];
+  epicStage?: EpicStage;
+}
+
+/** A stage inside an epic lane: one child build, one range review, or the epic's single pull request. */
+export interface EpicStage {
+  epic: number;
+  branch: string;
+  child?: number;
+  childBase?: string;
+  range?: {
+    issue: number;
+    branch: string;
+    baseSha: string;
+    headSha: string;
+    contentDigest: string;
+  };
+}
+
+function validEpicStage(request: RuntimeWorkerRequest): boolean {
+  const stage = request.epicStage;
+  if (stage === undefined) return true;
+  const sha = (value: string | undefined) =>
+    value !== undefined && /^[0-9a-f]{40}$/.test(value);
+  const branch = /^agent-pipeline\/issue-[1-9]\d*-[0-9a-f]{8}$/;
+  if (
+    !Number.isSafeInteger(stage.epic) ||
+    stage.epic < 1 ||
+    !branch.test(stage.branch) ||
+    request.pr !== undefined
+  ) {
+    return false;
+  }
+  if (stage.range !== undefined) {
+    return (
+      request.role === "reviewer" &&
+      stage.child === stage.range.issue &&
+      request.issue === stage.range.issue &&
+      stage.range.branch === stage.branch &&
+      sha(stage.range.baseSha) &&
+      sha(stage.range.headSha)
+    );
+  }
+  if (request.role !== "builder") return false;
+  return stage.child === undefined
+    ? request.issue === stage.epic && stage.childBase === undefined
+    : request.issue === stage.child && sha(stage.childBase);
+}
+
+function epicStageInstructions(request: RuntimeWorkerRequest): string[] {
+  const stage = request.epicStage;
+  if (stage === undefined) return [];
+  const nonce = request.laneNonce;
+  if (stage.range !== undefined) {
+    const range = `--issue ${stage.range.issue} --branch ${stage.range.branch} --base ${stage.range.baseSha} --head ${stage.range.headSha}`;
+    return [
+      `This is a range review inside epic #${stage.epic}. There is no pull request.`,
+      `Review child #${stage.range.issue}'s commit range ${stage.range.baseSha}..${stage.range.headSha} on branch ${stage.range.branch} (content digest ${stage.range.contentDigest}).`,
+      `Use only the range verbs with these exact flags: review scope ${range}, review check ${range}, and review post ${range} --namespace NAME --verdict approve|request-changes --summary TEXT.`,
+    ];
+  }
+  if (stage.child === undefined) {
+    return [
+      `Every child of epic #${stage.epic} passed its range review. Do not change code.`,
+      `Verify epic #${stage.epic} on branch ${stage.branch} with verify commands --issue ${stage.epic} --lane-nonce ${nonce}, then push and open its single pull request with build open-pr --issue ${stage.epic} --lane-nonce ${nonce} and the usual evidence, title, body and deviations. The command adds the child ranges and closing references itself.`,
+    ];
+  }
+  return [
+    `Build child #${stage.child} of epic #${stage.epic} on the epic branch ${stage.branch}: its range starts at ${stage.childBase} and ends at the branch head. Leave commits at or before ${stage.childBase} untouched; when the child's commits are already in place, only verify and record the range.`,
+    `Commit with build commit --issue ${stage.child} --lane-nonce ${nonce}. Verify the child range with verify commands --issue ${stage.child} --lane-nonce ${nonce} --base ${stage.childBase} --branch ${stage.branch}, then record it with verify write --issue ${stage.child} --lane-nonce ${nonce} --evidence PATH.`,
+    "Never run build sync, build push or build open-pr for a child; the epic opens one pull request after every child passes review.",
+    `Requested changes, if any, are range review verdicts on issue #${stage.child}.`,
+  ];
 }
 
 export interface RuntimeDependencies {
@@ -357,7 +429,8 @@ export async function runRuntimeWorker(
         !Array.isArray(request.preparedReviewVerdicts) ||
         request.preparedReviewVerdicts.some(
           (verdict) => !BuildReviewVerdictSchema.safeParse(verdict).success,
-        )))
+        ))) ||
+    !validEpicStage(request)
   ) {
     throw new OutcomeError("INVALID_INPUT", "Invalid managed worker request");
   }
@@ -420,9 +493,10 @@ export async function runRuntimeWorker(
     ...(request.review === undefined
       ? []
       : [
-          `The supervisor acquired the immutable PR patch at ${request.review.diffFile}. Read that patch, not the base worktree's working diff.`,
+          `The supervisor acquired the immutable ${request.epicStage?.range === undefined ? "PR" : "range"} patch at ${request.review.diffFile}. Read that patch, not the base worktree's working diff.`,
           `Exact review objects and evidence are isolated at ${request.review.directory}. The worktree starts at the trusted base and is not the builder's checkout.`,
         ]),
+    ...epicStageInstructions(request),
     `Managed lane nonce: ${request.laneNonce}.`,
     ...(request.namespace === undefined
       ? []
@@ -601,6 +675,20 @@ export async function runRuntimeWorker(
       AGENT_PIPELINE_BUNDLE_ROOT: bundleRoot,
       AGENT_PIPELINE_REVIEW_DIRECTORY: request.review?.directory,
       AGENT_PIPELINE_REVIEW_DIFF: request.review?.diffFile,
+      ...(request.epicStage === undefined
+        ? {}
+        : {
+            AGENT_PIPELINE_EPIC: String(request.epicStage.epic),
+            AGENT_PIPELINE_BRANCH: request.epicStage.branch,
+          }),
+      ...(request.epicStage?.range === undefined
+        ? request.epicStage?.childBase === undefined
+          ? {}
+          : { AGENT_PIPELINE_RANGE_BASE: request.epicStage.childBase }
+        : {
+            AGENT_PIPELINE_RANGE_BASE: request.epicStage.range.baseSha,
+            AGENT_PIPELINE_RANGE_HEAD: request.epicStage.range.headSha,
+          }),
       CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
       COPILOT_ALLOW_ALL: undefined,
       COPILOT_ALLOW_ALL_TOOLS: undefined,

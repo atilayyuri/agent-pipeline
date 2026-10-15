@@ -2526,3 +2526,645 @@ process.stdout.write('{"result":"published"}\\n');
     ).toMatchObject({ ok: true });
   }, 60_000);
 });
+
+describe("real CLI epic assembly", () => {
+  const plan = {
+    version: 1,
+    epic: 9,
+    tasks: [
+      {
+        id: "first",
+        title: "First part",
+        owner: "builder",
+        dependsOn: [],
+        acceptanceCriteria: ["first works"],
+        commands: ["test"],
+      },
+      {
+        id: "second",
+        title: "Second part",
+        owner: "builder",
+        dependsOn: ["first"],
+        acceptanceCriteria: ["second works"],
+        commands: ["test"],
+      },
+    ],
+  };
+  const branch = `agent-pipeline/issue-9-${nonce.slice(0, 8)}`;
+
+  async function epicFixture() {
+    const f = await fixture({}, bin, false);
+    const state = JSON.parse(await readFile(f.statePath, "utf8")) as {
+      issues: Record<string, Record<string, unknown>>;
+    };
+    await f.update({
+      issues: {
+        ...state.issues,
+        "9": {
+          ...state.issues["9"],
+          title: "Epic",
+          labels: ["status:ready-for-agent", "type:epic"],
+        },
+        "5": {
+          number: 5,
+          title: "Single issue",
+          body: "Not part of any epic",
+          state: "open",
+          labels: ["status:ready-for-agent"],
+        },
+      },
+    });
+    const as = async (actor: string) => await f.update({ actor });
+    const labels = async (issue: number) =>
+      (
+        JSON.parse(await readFile(f.statePath, "utf8")) as {
+          issues: Record<string, { labels: string[] }>;
+        }
+      ).issues[String(issue)]!.labels;
+    const approvePlan = async (
+      content: unknown,
+      between: (
+        stage: "proposed" | "approved",
+      ) => Promise<void> = async () => {},
+    ) => {
+      await as("planner");
+      const proposed = f.cli(
+        "plan-epic",
+        "propose",
+        "--issue",
+        "9",
+        "--plan-json",
+        JSON.stringify(content),
+      );
+      expect(proposed, JSON.stringify(proposed)).toMatchObject({ ok: true });
+      const { planDigest } = proposed.data.artifact as { planDigest: string };
+      await between("proposed");
+      await as("human");
+      expect(
+        f.cli("plan-epic", "approve", "--issue", "9", "--digest", planDigest),
+      ).toMatchObject({ ok: true });
+      await between("approved");
+      await as("plan-checker");
+      expect(f.cli("plan-epic", "check", "--issue", "9")).toMatchObject({
+        ok: true,
+      });
+      return planDigest;
+    };
+    const next = (issue: number) =>
+      f.cli("operate", "next-state", "--issue", String(issue));
+    const range = (issue: number, base: string, head: string) => [
+      "--issue",
+      String(issue),
+      "--branch",
+      branch,
+      "--base",
+      base,
+      "--head",
+      head,
+    ];
+    const buildChild = async (
+      issue: number,
+      base: string,
+      file: string,
+      content = `${file}\n`,
+    ) => {
+      await as("builder");
+      const claimed = f.cli(
+        "claim",
+        "acquire",
+        "--issue",
+        String(issue),
+        "--lane-nonce",
+        nonce,
+      );
+      expect(claimed, JSON.stringify(claimed)).toMatchObject({ ok: true });
+      await writeFile(path.join(f.repo, file), content);
+      expect(
+        f.cli(
+          "build",
+          "commit",
+          "--issue",
+          String(issue),
+          "--lane-nonce",
+          nonce,
+          "--paths",
+          file,
+          "--message",
+          `Build ${file}`,
+        ),
+      ).toMatchObject({ ok: true });
+      const evidence = path.join(f.home, `evidence-${issue}.json`);
+      const verified = f.cli(
+        "verify",
+        "commands",
+        "--issue",
+        String(issue),
+        "--lane-nonce",
+        nonce,
+        "--base",
+        base,
+        "--branch",
+        branch,
+        "--output",
+        evidence,
+      );
+      expect(verified, JSON.stringify(verified)).toMatchObject({ ok: true });
+      const written = f.cli(
+        "verify",
+        "write",
+        "--issue",
+        String(issue),
+        "--evidence",
+        evidence,
+        "--lane-nonce",
+        nonce,
+      );
+      expect(written, JSON.stringify(written)).toMatchObject({ ok: true });
+      return f.git("rev-parse", "HEAD");
+    };
+    const approveRange = async (issue: number, base: string, head: string) => {
+      await as("reviewer");
+      const posted = f.cli(
+        "review",
+        "post",
+        ...range(issue, base, head),
+        "--namespace",
+        "source",
+        "--verdict",
+        "approve",
+        "--summary",
+        "Range is right",
+      );
+      expect(posted, JSON.stringify(posted)).toMatchObject({ ok: true });
+      await as("builder");
+    };
+    const openPr = (issue: number, evidence = "missing.json") =>
+      f.cli(
+        "build",
+        "open-pr",
+        "--issue",
+        String(issue),
+        "--lane-nonce",
+        nonce,
+        "--evidence",
+        evidence,
+        "--title",
+        "feat: assemble the epic",
+        "--body",
+        "Assembled epic",
+        "--deviations",
+        "None.",
+      );
+    return {
+      ...f,
+      as,
+      labels,
+      approvePlan,
+      next,
+      range,
+      buildChild,
+      approveRange,
+      openPr,
+    };
+  }
+
+  it("materializes children once and assembles one pull request that closes the epic and every child", async () => {
+    const f = await epicFixture();
+    const single = f.next(5);
+    expect(single.data).toMatchObject({ next: "builder", stop: null });
+    expect(single.data.target).toEqual({
+      kind: "issue",
+      number: 5,
+      issue: 5,
+    });
+
+    const planDigest = await f.approvePlan(plan, async (stage) => {
+      await f.as("human");
+      expect(f.cli("epic", "materialize", "--epic", "9")).toMatchObject({
+        code: "BLOCKED",
+        message:
+          stage === "proposed"
+            ? "Current plan lacks human approval"
+            : "Current plan lacks an independent approving plan verdict",
+      });
+    });
+    expect(f.next(9).data).toMatchObject({
+      next: null,
+      stop: "epic plan approved; waiting for a human approver to run epic materialize",
+    });
+    for (const actor of ["planner", "builder"]) {
+      await f.as(actor);
+      expect(f.cli("epic", "materialize", "--epic", "9")).toMatchObject({
+        code: "UNAUTHORIZED",
+      });
+    }
+    await f.as("human");
+    expect(
+      f.cli("epic", "materialize", "--epic", "9", "--dry-run"),
+    ).toMatchObject({
+      ok: true,
+      data: {
+        planned: true,
+        children: [
+          { taskId: "first", create: true },
+          { taskId: "second", create: true },
+        ],
+      },
+    });
+    const materialized = f.cli("epic", "materialize", "--epic", "9");
+    expect(materialized, JSON.stringify(materialized)).toMatchObject({
+      ok: true,
+      data: {
+        planDigest,
+        children: [
+          { taskId: "first", issue: 10 },
+          { taskId: "second", issue: 11 },
+        ],
+        created: [10, 11],
+        idempotent: false,
+      },
+    });
+    expect(f.cli("epic", "materialize", "--epic", "9")).toMatchObject({
+      ok: true,
+      data: { created: [], idempotent: true },
+    });
+    expect(await f.labels(9)).toContain("status:ready-for-agent");
+    expect(await f.labels(10)).toEqual(["status:ready-for-agent"]);
+
+    expect(f.next(10).data).toMatchObject({
+      next: null,
+      stop: "child of epic #9; it lands inside the epic lane",
+    });
+    expect(f.next(9).data).toMatchObject({
+      next: "builder",
+      target: { epic: 9, child: 10, childBase: f.baseSha },
+    });
+
+    f.git("switch", "--quiet", "-c", branch);
+    await f.as("builder");
+    expect(
+      f.cli("claim", "acquire", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({ ok: true });
+    const first = await f.buildChild(10, f.baseSha, "src/first.txt");
+    expect(await f.labels(10)).toEqual(["status:review"]);
+    const reviewing = f.next(9).data;
+    expect(reviewing).toMatchObject({
+      next: "reviewer",
+      target: {
+        epic: 9,
+        child: 10,
+        range: { issue: 10, branch, baseSha: f.baseSha, headSha: first },
+      },
+    });
+    expect(
+      (reviewing.target as { range: { contentDigest: string } }).range
+        .contentDigest,
+    ).toMatch(/^[0-9a-f]{64}$/);
+
+    expect(f.openPr(10)).toMatchObject({
+      code: "BLOCKED",
+      message: "Child of epic #9 lands inside the epic lane",
+      data: { issue: 10, epic: 9, taskId: "first" },
+    });
+    expect(
+      f.cli("build", "push", "--issue", "10", "--lane-nonce", nonce),
+    ).toMatchObject({ code: "BLOCKED" });
+    expect(f.openPr(9)).toMatchObject({
+      code: "BLOCKED",
+      data: { child: 10, cursor: f.baseSha, passed: [], code: "BLOCKED" },
+    });
+
+    await f.approveRange(10, f.baseSha, first);
+    expect(f.next(9).data).toMatchObject({
+      next: "builder",
+      target: { epic: 9, child: 11, childBase: first },
+    });
+    expect(f.openPr(9)).toMatchObject({
+      code: "BLOCKED",
+      data: { child: 11, cursor: first, passed: [10] },
+    });
+
+    const draft = await f.buildChild(11, first, "src/second.txt");
+    expect(f.next(9).data).toMatchObject({
+      next: "reviewer",
+      target: { child: 11, range: { baseSha: first, headSha: draft } },
+    });
+    await f.as("reviewer");
+    expect(
+      f.cli(
+        "review",
+        "post",
+        ...f.range(11, first, draft),
+        "--namespace",
+        "source",
+        "--verdict",
+        "request-changes",
+        "--summary",
+        "Needs another line",
+      ),
+    ).toMatchObject({ ok: true });
+    expect(await f.labels(11)).toEqual(["status:repair"]);
+    expect(f.next(9).data).toMatchObject({
+      next: "builder",
+      target: { epic: 9, child: 11, childBase: first },
+    });
+    const second = await f.buildChild(11, first, "src/second-fix.txt");
+    expect(f.git("ls-remote", f.remote, `refs/heads/${branch}`)).toBe("");
+    expect(
+      (JSON.parse(await readFile(f.statePath, "utf8")) as { prs?: object })
+        .prs ?? {},
+    ).toEqual({});
+    expect(f.next(9).data).toMatchObject({
+      next: "reviewer",
+      target: { child: 11, range: { baseSha: first, headSha: second } },
+    });
+    await f.approveRange(11, first, second);
+
+    await writeFile(path.join(f.repo, "src/extra.txt"), "extra\n");
+    expect(
+      f.cli(
+        "build",
+        "commit",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        nonce,
+        "--paths",
+        "src/extra.txt",
+        "--message",
+        "Unreviewed extra",
+      ),
+    ).toMatchObject({ ok: true });
+    expect(f.next(9).data).toMatchObject({
+      next: null,
+      stop: "the epic branch has commits after the last child range",
+    });
+    expect(f.openPr(9)).toMatchObject({
+      code: "BLOCKED",
+      data: {
+        cursor: second,
+        passed: [10, 11],
+        reason: "The branch has commits after the last child range",
+      },
+    });
+    f.git("switch", "--quiet", "--detach");
+    f.git("branch", "--force", branch, second);
+    f.git("switch", "--quiet", branch);
+
+    expect(f.next(9).data).toMatchObject({
+      next: "builder",
+      stop: null,
+      target: { epic: 9, branch },
+    });
+    expect(f.next(9).data.target).not.toHaveProperty("child");
+    const evidence = path.join(f.home, "evidence-9.json");
+    expect(
+      f.cli(
+        "verify",
+        "commands",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        nonce,
+        "--output",
+        evidence,
+      ),
+    ).toMatchObject({ ok: true });
+    expect(
+      f.cli("build", "push", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({ ok: true });
+    const opened = f.openPr(9, evidence);
+    expect(opened, JSON.stringify(opened)).toMatchObject({
+      ok: true,
+      data: {
+        pr: 7,
+        epic: {
+          epic: 9,
+          planDigest,
+          links: [
+            { issue: 10, taskId: "first", range: { headSha: first } },
+            { issue: 11, taskId: "second", range: { headSha: second } },
+          ],
+        },
+      },
+    });
+    const state = JSON.parse(await readFile(f.statePath, "utf8")) as {
+      prs: Record<string, { body: string }>;
+    };
+    const body = state.prs["7"]!.body;
+    expect(body).toContain(
+      "## Issue contract\n\nCloses #9\nCloses #10\nCloses #11\n\n### Epic children",
+    );
+    expect(body).toContain(
+      `- #10 (task \`first\`): \`${f.baseSha}..${first}\``,
+    );
+    expect(body).toContain("Closes #9\nCloses #10\nCloses #11");
+    expect(await f.labels(10)).toEqual(["status:ready-to-ship"]);
+    expect(await f.labels(11)).toEqual(["status:ready-to-ship"]);
+    expect(f.next(10).data.stop).toBe(
+      "child of epic #9; it lands inside the epic lane",
+    );
+    expect(f.next(9).data.target).toMatchObject({
+      kind: "pull-request",
+      number: 7,
+      issue: 9,
+    });
+
+    await f.update({
+      prs: {
+        "7": {
+          ...state.prs["7"],
+          state: "closed",
+          merged_at: new Date().toISOString(),
+          merge_commit_sha: second,
+        },
+      },
+    });
+    await f.as("shipper");
+    expect(f.cli("ship", "enqueue", "--pr", "7")).toMatchObject({
+      ok: true,
+      data: { merged: true, children: [10, 11] },
+    });
+    for (const issue of [9, 10, 11]) {
+      expect(await f.labels(issue)).toContain("status:merged");
+    }
+  }, 180_000);
+
+  it("keeps a child it could not link with a human and finishes it on the rerun", async () => {
+    const f = await epicFixture();
+    const planDigest = await f.approvePlan(plan);
+    await f.as("human");
+    await f.update({ failEpicChildLink: true });
+    expect(f.cli("epic", "materialize", "--epic", "9")).toMatchObject({
+      ok: false,
+    });
+    expect(await f.labels(10)).toEqual(["status:ready-for-human"]);
+    expect(f.next(10).data).toMatchObject({
+      next: null,
+      stop: "waiting on a human",
+    });
+    await f.as("builder");
+    expect(
+      f.cli("claim", "acquire", "--issue", "10", "--lane-nonce", nonce),
+    ).toMatchObject({ ok: false });
+
+    await f.as("human");
+    expect(f.cli("epic", "materialize", "--epic", "9")).toMatchObject({
+      ok: true,
+      data: {
+        planDigest,
+        children: [
+          { taskId: "first", issue: 10 },
+          { taskId: "second", issue: 11 },
+        ],
+        created: [11],
+      },
+    });
+    for (const issue of [10, 11]) {
+      expect(await f.labels(issue)).toEqual(["status:ready-for-agent"]);
+      expect(f.next(issue).data).toMatchObject({
+        next: null,
+        stop: "child of epic #9; it lands inside the epic lane",
+      });
+    }
+  }, 180_000);
+
+  it("refuses an out-of-order chain and a child bound to a superseded plan", async () => {
+    const f = await epicFixture();
+    await f.approvePlan(plan);
+    await f.as("human");
+    expect(f.cli("epic", "materialize", "--epic", "9")).toMatchObject({
+      ok: true,
+    });
+    f.git("switch", "--quiet", "-c", branch);
+    await f.as("builder");
+    expect(
+      f.cli("claim", "acquire", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({ ok: true });
+    const second = await f.buildChild(11, f.baseSha, "src/second.txt");
+    const first = await f.buildChild(10, second, "src/first.txt");
+    await f.approveRange(11, f.baseSha, second);
+    await f.approveRange(10, second, first);
+    expect(f.openPr(9)).toMatchObject({
+      code: "BLOCKED",
+      data: {
+        child: 10,
+        cursor: f.baseSha,
+        passed: [],
+        reason: "No trusted range for this child starts at the cursor",
+      },
+    });
+    expect(f.next(9).data).toMatchObject({
+      next: null,
+      stop: "child #10 is in review without a current range on the epic branch; a human parks it and then returns it to ready-for-agent for a new range record and review",
+    });
+
+    await f.approvePlan({
+      ...plan,
+      tasks: plan.tasks.map((task) => ({
+        ...task,
+        acceptanceCriteria: [...task.acceptanceCriteria, "and is documented"],
+      })),
+    });
+    expect(f.next(9).data).toMatchObject({
+      next: null,
+      stop: "epic plan approved; waiting for a human approver to run epic materialize",
+    });
+    await f.as("human");
+    expect(f.cli("epic", "materialize", "--epic", "9")).toMatchObject({
+      code: "CONFLICT",
+      data: { epic: 9 },
+    });
+  }, 180_000);
+
+  it("keeps child verdicts across a rewrite that keeps every line in place and voids them when lines shift above a hunk", async () => {
+    const f = await epicFixture();
+    await f.approvePlan(plan);
+    await f.as("human");
+    expect(f.cli("epic", "materialize", "--epic", "9")).toMatchObject({
+      ok: true,
+    });
+    f.git("switch", "--quiet", "-c", branch);
+    await f.as("builder");
+    expect(
+      f.cli("claim", "acquire", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({ ok: true });
+    const lines = "one\ntwo\nthree\nfour\nfive\n";
+    const first = await f.buildChild(10, f.baseSha, "src/shared.txt", lines);
+    const second = await f.buildChild(
+      11,
+      first,
+      "src/shared.txt",
+      `${lines}six\n`,
+    );
+    await f.approveRange(10, f.baseSha, first);
+    await f.approveRange(11, first, second);
+    const openStage = { next: "builder", stop: null, target: { epic: 9 } };
+    expect(f.next(9).data).toMatchObject(openStage);
+
+    const moveBranch = (head: string) => {
+      f.git("switch", "--quiet", "--detach");
+      f.git("branch", "--force", branch, head);
+      f.git("switch", "--quiet", branch);
+    };
+    const rewrite = async (
+      parent: string,
+      content: string,
+      message: string,
+    ) => {
+      f.git("switch", "--quiet", "--detach", parent);
+      await writeFile(path.join(f.repo, "src/shared.txt"), content);
+      f.git("add", "src/shared.txt");
+      f.git("commit", "--quiet", "-m", message);
+      return f.git("rev-parse", "HEAD");
+    };
+
+    const kept10 = await rewrite(f.baseSha, lines, "Rewritten first");
+    const kept11 = await rewrite(kept10, `${lines}six\n`, "Rewritten second");
+    expect([kept10, kept11]).not.toEqual([first, second]);
+    moveBranch(kept11);
+    expect(f.next(9).data).toMatchObject(openStage);
+    expect(
+      f.cli("review", "check", ...f.range(11, kept10, kept11)),
+    ).toMatchObject({ ok: true });
+
+    const shifted10 = await rewrite(
+      f.baseSha,
+      `zero\n${lines}`,
+      "Shifted first",
+    );
+    const shifted11 = await rewrite(
+      shifted10,
+      `zero\n${lines}six\n`,
+      "Shifted second",
+    );
+    moveBranch(shifted11);
+    expect(f.next(9).data).toMatchObject({
+      next: null,
+      stop: "child #10 is in review without a current range on the epic branch; a human parks it and then returns it to ready-for-agent for a new range record and review",
+    });
+    expect(f.openPr(9)).toMatchObject({
+      code: "BLOCKED",
+      data: { child: 10, cursor: f.baseSha, passed: [] },
+    });
+    expect(
+      f.cli("review", "check", ...f.range(11, shifted10, shifted11)),
+    ).toMatchObject({ ok: false, code: "BLOCKED" });
+
+    await f.as("human");
+    expect(
+      f.cli("triage", "approve", "--issue", "10", "--state", "parked"),
+    ).toMatchObject({ ok: true });
+    expect(f.next(9).data).toMatchObject({
+      next: null,
+      stop: "child #10 is waiting on a human",
+    });
+    expect(
+      f.cli("triage", "approve", "--issue", "10", "--state", "ready-for-agent"),
+    ).toMatchObject({ ok: true });
+    expect(f.next(9).data).toMatchObject({
+      next: "builder",
+      target: { epic: 9, child: 10, childBase: f.baseSha },
+    });
+  }, 180_000);
+});

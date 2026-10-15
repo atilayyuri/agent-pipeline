@@ -2462,6 +2462,8 @@ describe("release-blocking command integrity", () => {
         );
       }
       if (joined.includes("/pulls?")) return result("[[]]");
+      if (joined.includes("repos/owner/repo/issues/3/comments?"))
+        return result("[[]]");
       if (joined === "api repos/owner/repo/issues/7") {
         return result(JSON.stringify({ ...prJson(""), pull_request: {} }));
       }

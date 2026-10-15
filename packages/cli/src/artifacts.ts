@@ -265,6 +265,43 @@ export const PlanVerdictSchema = z
   })
   .strict();
 
+export const EpicChildSchema = z
+  .object({
+    version: z.literal(1),
+    kind: z.literal("epic-child"),
+    epic: z.number().int().positive(),
+    taskId: z.string().regex(/^[a-z][a-z0-9-]{0,62}$/),
+    planDigest: digestSchema,
+    actor: actorSchema,
+    createdAt: timestampSchema,
+  })
+  .strict();
+
+export type EpicChild = z.infer<typeof EpicChildSchema>;
+
+export const EpicChildrenSchema = z
+  .object({
+    version: z.literal(1),
+    kind: z.literal("epic-children"),
+    epic: z.number().int().positive(),
+    planDigest: digestSchema,
+    actor: actorSchema,
+    children: z
+      .array(
+        z
+          .object({
+            taskId: z.string().regex(/^[a-z][a-z0-9-]{0,62}$/),
+            issue: z.number().int().positive(),
+          })
+          .strict(),
+      )
+      .min(1),
+    createdAt: timestampSchema,
+  })
+  .strict();
+
+export type EpicChildren = z.infer<typeof EpicChildrenSchema>;
+
 export const DeploymentRecordSchema = z
   .object({
     version: z.literal(2),
@@ -350,6 +387,8 @@ export const artifactSchemas = {
   "epic-plan": EpicPlanSchema,
   "epic-approval": EpicApprovalSchema,
   "plan-verdict": PlanVerdictSchema,
+  "epic-child": EpicChildSchema,
+  "epic-children": EpicChildrenSchema,
   deployment: DeploymentRecordSchema,
   "release-authorization": ReleaseAuthorizationSchema,
   "range-record": RangeRecordSchema,

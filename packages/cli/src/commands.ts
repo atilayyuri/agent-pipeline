@@ -15,6 +15,8 @@ import {
   ClaimRenewalRecordSchema,
   DeploymentRecordSchema,
   EpicApprovalSchema,
+  EpicChildSchema,
+  EpicChildrenSchema,
   EpicPlanSchema,
   PlanVerdictSchema,
   RangeEvidenceSchema,
@@ -106,7 +108,7 @@ import {
 import { absent, present, unreadable, type Reading } from "./reading.js";
 import { classifyTier, type TierDecision } from "./tier.js";
 import { reviewRubric } from "./review-rubric.js";
-import { loadPlan, validatePlan } from "./plan.js";
+import { loadPlan, validatePlan, type Plan } from "./plan.js";
 import {
   resolveDefaultPolicy,
   resolvePullRequestBasePolicy,
@@ -1528,6 +1530,541 @@ function validatedEpicContent(artifact: {
   return plan;
 }
 
+/** Plan order, except that a task never precedes a task it depends on. */
+function epicTaskOrder(plan: Plan): Plan["tasks"] {
+  const placed = new Set<string>();
+  const ordered: Plan["tasks"] = [];
+  while (ordered.length < plan.tasks.length) {
+    const next = plan.tasks.find(
+      (task) =>
+        !placed.has(task.id) && task.dependsOn.every((id) => placed.has(id)),
+    );
+    if (next === undefined) {
+      throw new OutcomeError("MALFORMED", "Plan dependencies form a cycle");
+    }
+    placed.add(next.id);
+    ordered.push(next);
+  }
+  return ordered;
+}
+
+// A child link fails closed: any trusted epic-child marks the issue as a child,
+// whether or not its plan is still current, so a stale link can never let a
+// child ship alone.
+function linkedEpicChild(
+  comments: readonly GitHubComment[],
+  config: PipelineConfig,
+) {
+  return trustedArtifacts(comments, "epic-child", config.github.humanApprovers)
+    .filter(({ artifact, comment }) => artifact.actor === comment.author)
+    .at(-1)?.artifact;
+}
+
+function trustedEpicChildren(
+  comments: readonly GitHubComment[],
+  epic: number,
+  config: PipelineConfig,
+) {
+  return trustedArtifacts(
+    comments,
+    "epic-children",
+    config.github.humanApprovers,
+  ).filter(
+    ({ artifact, comment }) =>
+      artifact.actor === comment.author && artifact.epic === epic,
+  );
+}
+
+type EpicLinkage =
+  | { kind: "none" }
+  | { kind: "unmaterialized"; planDigest: string }
+  | {
+      kind: "linked";
+      planDigest: string;
+      children: Array<{ taskId: string; issue: number }>;
+    };
+
+/**
+ * The trusted children of an epic: the latest human-approved `epic-children`
+ * for the current approved and checked plan, each child carrying a matching
+ * `epic-child`. An epic that was materialized for another plan is refused
+ * rather than read as a single issue.
+ */
+async function currentEpicLinkage(
+  githubAdapter: GitHubAdapter,
+  policy: TrustedPolicy,
+  epic: number,
+  comments: readonly GitHubComment[],
+): Promise<EpicLinkage> {
+  const recorded = trustedEpicChildren(comments, epic, policy.config);
+  const { plan, approval, checked } = currentEpicRecords(
+    comments,
+    epic,
+    policy,
+  );
+  if (
+    plan === undefined ||
+    approval?.artifact.decision !== "approve" ||
+    !checked
+  ) {
+    if (recorded.length === 0) return { kind: "none" };
+    throw new OutcomeError(
+      "BLOCKED",
+      "Epic children are not bound to a current approved and checked plan",
+      { epic },
+    );
+  }
+  const planDigest = plan.artifact.planDigest;
+  const current = recorded
+    .filter(({ artifact }) => artifact.planDigest === planDigest)
+    .at(-1)?.artifact;
+  if (current === undefined) return { kind: "unmaterialized", planDigest };
+  const order = epicTaskOrder(validatedEpicContent(plan.artifact)).map(
+    (task) => task.id,
+  );
+  if (
+    current.children.length !== order.length ||
+    current.children.some((child, index) => child.taskId !== order[index])
+  ) {
+    throw new OutcomeError(
+      "MALFORMED",
+      "Epic children do not follow the plan task order",
+      { epic, expected: order },
+    );
+  }
+  for (const child of current.children) {
+    const link = linkedEpicChild(
+      await githubAdapter.listIssueComments(child.issue),
+      policy.config,
+    );
+    if (
+      link?.epic !== epic ||
+      link.taskId !== child.taskId ||
+      link.planDigest !== planDigest
+    ) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Epic child lacks a matching trusted epic-child link",
+        { epic, child: child.issue },
+      );
+    }
+  }
+  return { kind: "linked", planDigest, children: current.children };
+}
+
+interface LocatedChildRange {
+  headSha: string;
+  contentDigest: string;
+}
+
+/**
+ * Finds where a child's range ends when it starts at `cursor`. A record whose
+ * base is the cursor is read directly; otherwise the range is found by its
+ * content digest, which survives a rebase only when every changed line and
+ * hunk start stayed the same.
+ */
+async function locateChildRange(
+  commandContext: CommandContext,
+  githubAdapter: GitHubAdapter,
+  policy: TrustedPolicy,
+  child: number,
+  branch: string,
+  cursor: string,
+  head: string,
+): Promise<LocatedChildRange | undefined> {
+  if (cursor === head) return undefined;
+  const records = trustedArtifacts(
+    await githubAdapter.listIssueComments(child),
+    "range-record",
+    policy.config.roles.builders,
+  ).filter(
+    ({ artifact, comment }) =>
+      artifact.builder === comment.author &&
+      artifact.issue === child &&
+      artifact.range.branch === branch &&
+      artifact.configDigest === policy.configDigest,
+  );
+  for (const { artifact } of [...records].reverse()) {
+    if (
+      artifact.range.baseSha === cursor &&
+      (await commandContext.git.hasCommit(artifact.range.headSha)) &&
+      (await commandContext.git.isAncestor(artifact.range.headSha, head))
+    ) {
+      return {
+        headSha: artifact.range.headSha,
+        contentDigest: artifact.range.contentDigest,
+      };
+    }
+  }
+  const latest = new Map<string, number>();
+  records.forEach(({ artifact }, index) =>
+    latest.set(artifact.range.contentDigest, index),
+  );
+  let found: (LocatedChildRange & { rank: number }) | undefined;
+  for (const { sha } of await commandContext.git.rangeCommits(cursor, head)) {
+    const contentDigest = await commandContext.git.rangeContentDigest(
+      cursor,
+      sha,
+    );
+    const rank = latest.get(contentDigest);
+    if (rank !== undefined && (found === undefined || rank > found.rank)) {
+      found = { headSha: sha, contentDigest, rank };
+    }
+  }
+  return found === undefined
+    ? undefined
+    : { headSha: found.headSha, contentDigest: found.contentDigest };
+}
+
+interface EpicChainLink {
+  issue: number;
+  taskId: string;
+  range: CommitRange;
+}
+
+type EpicChain =
+  | { complete: true; links: EpicChainLink[] }
+  | {
+      complete: false;
+      links: EpicChainLink[];
+      cursor: string;
+      failure: {
+        child?: number;
+        taskId?: string;
+        reason: string;
+        code?: string;
+        data?: unknown;
+        located?: LocatedChildRange;
+      };
+    };
+
+/**
+ * Walks the epic branch from `base`: each child's range must start where the
+ * previous one ended and pass `review check`, and the last must end at `head`.
+ */
+async function epicChain(
+  commandContext: CommandContext,
+  githubAdapter: GitHubAdapter,
+  policy: TrustedPolicy,
+  children: ReadonlyArray<{ taskId: string; issue: number }>,
+  branch: string,
+  base: string,
+  head: string,
+): Promise<EpicChain> {
+  const links: EpicChainLink[] = [];
+  let cursor = base;
+  for (const child of children) {
+    const located = await locateChildRange(
+      commandContext,
+      githubAdapter,
+      policy,
+      child.issue,
+      branch,
+      cursor,
+      head,
+    );
+    const failure = { child: child.issue, taskId: child.taskId };
+    if (located === undefined) {
+      return {
+        complete: false,
+        links,
+        cursor,
+        failure: {
+          ...failure,
+          reason: "No trusted range for this child starts at the cursor",
+        },
+      };
+    }
+    try {
+      await checkRange(commandContext, githubAdapter, {
+        issue: child.issue,
+        branch,
+        baseSha: cursor,
+        headSha: located.headSha,
+      });
+    } catch (error) {
+      if (!(error instanceof OutcomeError)) throw error;
+      return {
+        complete: false,
+        links,
+        cursor,
+        failure: {
+          ...failure,
+          reason: error.outcome.message,
+          code: error.outcome.code,
+          ...(error.outcome.data === undefined
+            ? {}
+            : { data: error.outcome.data }),
+          located,
+        },
+      };
+    }
+    links.push({
+      issue: child.issue,
+      taskId: child.taskId,
+      range: {
+        branch,
+        baseSha: cursor,
+        headSha: located.headSha,
+        contentDigest: located.contentDigest,
+      },
+    });
+    cursor = located.headSha;
+  }
+  if (cursor !== head) {
+    return {
+      complete: false,
+      links,
+      cursor,
+      failure: { reason: "The branch has commits after the last child range" },
+    };
+  }
+  return { complete: true, links };
+}
+
+function epicChildBody(
+  epic: number,
+  planDigest: string,
+  task: Plan["tasks"][number],
+) {
+  return [
+    `Part of #${epic}`,
+    "",
+    `Task \`${task.id}\` of epic plan \`${planDigest}\`.`,
+    "",
+    "## Acceptance criteria (untrusted narrative)",
+    "",
+    ...task.acceptanceCriteria.map((criterion) => `- ${criterion}`),
+    "",
+    "## Commands (untrusted narrative)",
+    "",
+    ...(task.commands.length === 0
+      ? ["- none"]
+      : task.commands.map((name) => `- \`${name}\``)),
+  ].join("\n");
+}
+
+async function commandEpicMaterialize(
+  commandContext: CommandContext,
+  parsed: ParsedArguments,
+): Promise<Outcome> {
+  rejectUnknownOptions(parsed, ["epic", "dry-run"]);
+  const epic = integerOption(parsed, "epic");
+  const githubAdapter = await github(commandContext);
+  const [policy, actor, comments, epicIssue] = await Promise.all([
+    resolveDefaultPolicy(githubAdapter),
+    githubAdapter.currentActor(),
+    githubAdapter.listIssueComments(epic),
+    githubAdapter.getIssue(epic),
+  ]);
+  const { roles } = policy.config;
+  if (
+    !policy.config.github.humanApprovers.includes(actor) ||
+    [
+      ...roles.builders,
+      ...roles.reviewers,
+      ...roles.planners,
+      ...roles.planCheckers,
+    ].includes(actor)
+  ) {
+    throw new OutcomeError(
+      "UNAUTHORIZED",
+      "Only a human approver outside the agent roles materializes an epic",
+    );
+  }
+  if (epicIssue.state.toLowerCase() !== "open") {
+    throw new OutcomeError("BLOCKED", "Epic issue is closed", { epic });
+  }
+  const { plan, approval, checked } = currentEpicRecords(
+    comments,
+    epic,
+    policy,
+  );
+  if (plan === undefined) {
+    throw new OutcomeError("BLOCKED", "No current trusted epic plan exists");
+  }
+  if (approval?.artifact.decision !== "approve") {
+    throw new OutcomeError("BLOCKED", "Current plan lacks human approval");
+  }
+  if (!checked) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Current plan lacks an independent approving plan verdict",
+    );
+  }
+  const planDigest = plan.artifact.planDigest;
+  const order = epicTaskOrder(validatedEpicContent(plan.artifact));
+  const existing = new Map<string, number>();
+  const adoptable = new Map<string, number>();
+  const childLabels = new Map<number, readonly string[]>();
+  for (const resource of await githubAdapter.listOpenIssueResources()) {
+    if (
+      resource.isPullRequest ||
+      resource.number === epic ||
+      !resource.body.startsWith(`Part of #${epic}\n`)
+    ) {
+      continue;
+    }
+    const link = linkedEpicChild(
+      await githubAdapter.listIssueComments(resource.number),
+      policy.config,
+    );
+    if (link === undefined) {
+      // A child whose link post was interrupted is adopted, never duplicated.
+      const task = order.find(
+        (candidate) =>
+          resource.author === actor &&
+          resource.title === candidate.title &&
+          resource.body === epicChildBody(epic, planDigest, candidate),
+      );
+      if (task !== undefined && !adoptable.has(task.id)) {
+        adoptable.set(task.id, resource.number);
+        childLabels.set(resource.number, resource.labels);
+      }
+      continue;
+    }
+    if (link.epic !== epic) continue;
+    if (link.planDigest !== planDigest) {
+      throw new OutcomeError(
+        "CONFLICT",
+        "A child of this epic is bound to a different plan digest",
+        { epic, child: resource.number, planDigest: link.planDigest },
+      );
+    }
+    if (existing.has(link.taskId)) {
+      throw new OutcomeError(
+        "CONFLICT",
+        "Two child issues are bound to one plan task",
+        {
+          epic,
+          taskId: link.taskId,
+          children: [existing.get(link.taskId), resource.number],
+        },
+      );
+    }
+    existing.set(link.taskId, resource.number);
+    childLabels.set(resource.number, resource.labels);
+  }
+  const unknown = [...existing.keys()].filter(
+    (taskId) => !order.some((task) => task.id === taskId),
+  );
+  if (unknown.length > 0) {
+    throw new OutcomeError(
+      "CONFLICT",
+      "A child of this epic is bound to a task outside the plan",
+      { epic, taskIds: unknown },
+    );
+  }
+  const plannedChildren = order.map((task) => ({
+    taskId: task.id,
+    issue: existing.get(task.id) ?? adoptable.get(task.id),
+    linked: existing.has(task.id),
+  }));
+  await assertPolicyCurrent(githubAdapter, policy);
+  if (booleanOption(parsed, "dry-run")) {
+    return planned("Epic materialization", {
+      epic,
+      planDigest,
+      children: plannedChildren.map(({ taskId, issue }) =>
+        issue === undefined ? { taskId, create: true } : { taskId, issue },
+      ),
+    });
+  }
+  const children: Array<{ taskId: string; issue: number }> = [];
+  const created: number[] = [];
+  for (const [index, task] of order.entries()) {
+    const entry = plannedChildren[index]!;
+    let issue = entry.issue;
+    let labels = issue === undefined ? [] : childLabels.get(issue)!;
+    if (issue === undefined) {
+      // Every child guard keys on the epic-child link, so a child stays with
+      // a human until its link exists; an interrupted run never leaves an
+      // unlinked child an agent could route, claim, or open alone.
+      const child = await githubAdapter.createIssue({
+        title: task.title,
+        body: epicChildBody(epic, planDigest, task),
+        labels: ["status:ready-for-human"],
+      });
+      issue = child.number;
+      labels = child.labels;
+      created.push(issue);
+    }
+    if (!entry.linked) {
+      await postCommentRecover(
+        githubAdapter,
+        issue,
+        encodeArtifact(
+          "epic-child",
+          EpicChildSchema.parse({
+            version: 1,
+            kind: "epic-child",
+            epic,
+            taskId: task.id,
+            planDigest,
+            actor,
+            createdAt: commandContext.clock.now().toISOString(),
+          }),
+        ),
+        actor,
+      );
+    }
+    if (stateFromLabels(labels) === "ready-for-human") {
+      await githubAdapter.transitionStatusLabel(
+        issue,
+        labels,
+        "status:ready-for-agent",
+      );
+    }
+    children.push({ taskId: task.id, issue });
+  }
+  const recorded = trustedEpicChildren(comments, epic, policy.config)
+    .filter(({ artifact }) => artifact.planDigest === planDigest)
+    .at(-1)?.artifact;
+  const unchanged =
+    recorded !== undefined &&
+    stableJson(recorded.children) === stableJson(children);
+  if (!unchanged) {
+    await postCommentRecover(
+      githubAdapter,
+      epic,
+      encodeArtifact(
+        "epic-children",
+        EpicChildrenSchema.parse({
+          version: 1,
+          kind: "epic-children",
+          epic,
+          planDigest,
+          actor,
+          children,
+          createdAt: commandContext.clock.now().toISOString(),
+        }),
+      ),
+      actor,
+    );
+  }
+  // `check epic-plan` parks the epic for this human step; the epic lane can
+  // only claim it once it is ready for an agent again.
+  if (stateFromLabels(epicIssue.labels) === "ready-for-human") {
+    await githubAdapter.transitionStatusLabel(
+      epic,
+      epicIssue.labels,
+      "status:ready-for-agent",
+    );
+  }
+  return success(
+    created.length === 0 && unchanged
+      ? "Epic children are idempotently materialized"
+      : "Epic children materialized",
+    {
+      epic,
+      planDigest,
+      children,
+      created,
+      idempotent: created.length === 0 && unchanged,
+    },
+  );
+}
+
 async function commandPlanEpicInspect(
   commandContext: CommandContext,
   parsed: ParsedArguments,
@@ -1810,7 +2347,7 @@ async function commandCheckEpicPlan(
   );
   await recordIssueState(githubAdapter, issueNumber, "ready-for-human");
   return success(
-    "Epic plan validated; operator must materialize scoped child issues",
+    "Epic plan validated; a human approver runs epic materialize to create its child issues",
     { artifact },
   );
 }
@@ -2118,11 +2655,14 @@ async function claimOperation(
     }
     return success("Claim renewed", { issue: issueNumber, claim: renewed });
   }
+  // An epic child returns to repair after its claim was released at the end of
+  // a lane, so its next claim needs no lapse to resume the repair.
   if (
     prNumber === undefined &&
     stateFromLabels(issue.labels) !== "ready-for-agent" &&
     !(
-      claimState.lapsed.length > 0 &&
+      (claimState.lapsed.length > 0 ||
+        linkedEpicChild(comments, policy.config) !== undefined) &&
       ["claimed", "planned", "building", "repair"].includes(
         stateFromLabels(issue.labels),
       )
@@ -2222,6 +2762,7 @@ async function assertBuildReady(
   sha: string;
   branch: string;
   claim: ReturnType<typeof resolveLiveClaims>[number];
+  comments: GitHubComment[];
 }> {
   if (mode === "clean" || mode === "range") {
     await commandContext.git.assertClean();
@@ -2310,7 +2851,23 @@ async function assertBuildReady(
     sha,
     branch,
     claim: claims[0],
+    comments,
   };
+}
+
+function refuseEpicChild(ready: {
+  comments: readonly GitHubComment[];
+  policy: TrustedPolicy;
+  issue: GitHubIssue;
+}): void {
+  const link = linkedEpicChild(ready.comments, ready.policy.config);
+  if (link !== undefined) {
+    throw new OutcomeError(
+      "BLOCKED",
+      `Child of epic #${link.epic} lands inside the epic lane`,
+      { issue: ready.issue.number, epic: link.epic, taskId: link.taskId },
+    );
+  }
 }
 
 async function commandBuildCommit(
@@ -2579,6 +3136,7 @@ async function commandBuildPush(
       ? undefined
       : integerOption(parsed, "pr"),
   );
+  refuseEpicChild(ready);
   const identity = await ready.github.currentActorIdentity();
   if (identity.login !== ready.actor) {
     throw new OutcomeError(
@@ -3634,6 +4192,60 @@ async function commandVerifyWrite(
   });
 }
 
+/**
+ * An epic opens its one pull request only when the branch from the trusted base
+ * to HEAD is exactly its children's approved ranges, in plan order.
+ * `undefined` means the issue is not an epic and opens as a single issue.
+ */
+async function epicOpenGate(
+  commandContext: CommandContext,
+  ready: Awaited<ReturnType<typeof assertBuildReady>>,
+) {
+  const linkage = await currentEpicLinkage(
+    ready.github,
+    ready.policy,
+    ready.issue.number,
+    ready.comments,
+  );
+  if (linkage.kind === "none") return undefined;
+  if (linkage.kind === "unmaterialized") {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Epic plan is approved but its children are not materialized",
+      { epic: ready.issue.number, planDigest: linkage.planDigest },
+    );
+  }
+  const chain = await epicChain(
+    commandContext,
+    ready.github,
+    ready.policy,
+    linkage.children,
+    ready.branch,
+    ready.policy.commitSha,
+    ready.sha,
+  );
+  if (!chain.complete) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Epic branch is not exactly its children's approved ranges in order",
+      {
+        epic: ready.issue.number,
+        branch: ready.branch,
+        base: ready.policy.commitSha,
+        head: ready.sha,
+        cursor: chain.cursor,
+        passed: chain.links.map((link) => link.issue),
+        ...chain.failure,
+      },
+    );
+  }
+  return {
+    epic: ready.issue.number,
+    planDigest: linkage.planDigest,
+    links: chain.links,
+  };
+}
+
 async function commandBuildOpenPr(
   commandContext: CommandContext,
   parsed: ParsedArguments,
@@ -3655,6 +4267,8 @@ async function commandBuildOpenPr(
   const deviations = requiredOption(parsed, "deviations");
   assertPullRequestContract(title, summary, deviations);
   const ready = await assertBuildReady(commandContext, issueNumber, laneNonce);
+  refuseEpicChild(ready);
+  const assembly = await epicOpenGate(commandContext, ready);
   const evidence = await readEvidenceFile(commandContext, parsed);
   const files = await commandContext.git.changedFiles(
     ready.policy.commitSha,
@@ -3703,6 +4317,7 @@ async function commandBuildOpenPr(
       evidence,
       baseSha: ready.policy.commitSha,
       build,
+      ...(assembly === undefined ? {} : { epicChildren: assembly.links }),
     }),
     draft: booleanOption(parsed, "draft"),
   };
@@ -3712,6 +4327,7 @@ async function commandBuildOpenPr(
       request,
       build,
       evidenceDigest: evidence.digest,
+      ...(assembly === undefined ? {} : { epic: assembly }),
     });
   }
   const existing = (await ready.github.listPullRequests()).filter(
@@ -3752,11 +4368,22 @@ async function commandBuildOpenPr(
   if (live.headSha !== ready.sha) {
     throw new OutcomeError("STALE", "Pull request head moved during creation");
   }
+  for (const link of assembly?.links ?? []) {
+    const child = await ready.github.getIssue(link.issue);
+    if (stateFromLabels(child.labels) === "review") {
+      await ready.github.transitionStatusLabel(
+        link.issue,
+        child.labels,
+        "status:ready-to-ship",
+      );
+    }
+  }
   return success("Pull request opened with verified evidence", {
     pr: live.number,
     url: live.url,
     sha: live.headSha,
     evidenceDigest: evidence.digest,
+    ...(assembly === undefined ? {} : { epic: assembly }),
   });
 }
 
@@ -3816,8 +4443,13 @@ export function pullRequestBody(input: {
   evidence: VerificationEvidence;
   baseSha: string;
   build: BuildRecord;
+  epicChildren?: readonly {
+    issue: number;
+    taskId: string;
+    range: { baseSha: string; headSha: string; contentDigest: string };
+  }[];
 }): string {
-  const { evidence } = input;
+  const { evidence, epicChildren } = input;
   const commands =
     evidence.commands.length === 0
       ? ["- No verification commands are configured."]
@@ -3828,7 +4460,20 @@ export function pullRequestBody(input: {
     "## Summary",
     builderSection(input.summary),
     "## Issue contract",
-    `Closes #${input.issue}`,
+    [input.issue, ...(epicChildren ?? []).map((child) => child.issue)]
+      .map((issue) => `Closes #${issue}`)
+      .join("\n"),
+    ...(epicChildren === undefined
+      ? []
+      : [
+          "### Epic children",
+          epicChildren
+            .map(
+              (child) =>
+                `- #${child.issue} (task \`${child.taskId}\`): \`${child.range.baseSha}..${child.range.headSha}\` content \`${child.range.contentDigest}\``,
+            )
+            .join("\n"),
+        ]),
     "## Verification",
     [`Verified at head \`${evidence.sha}\`:`, "", ...commands].join("\n"),
     "## Deviations",
@@ -4148,6 +4793,18 @@ async function commandReviewCheck(
   const input = rangeInput(parsed)!;
   rejectUnknownOptions(parsed, RANGE_FLAGS);
   const githubAdapter = await github(commandContext);
+  return success(
+    "Range review is approved",
+    await checkRange(commandContext, githubAdapter, input),
+  );
+}
+
+/** The `review check` gate for one range; throws BLOCKED when it fails. */
+async function checkRange(
+  commandContext: CommandContext,
+  githubAdapter: GitHubAdapter,
+  input: RangeInput,
+) {
   const scope = await rangeReviewScope(commandContext, githubAdapter, input);
   const verified = await verifiedRange(githubAdapter, scope);
   const latest = latestRangeVerdicts(verified.comments, scope);
@@ -4172,7 +4829,7 @@ async function commandReviewCheck(
       },
     );
   }
-  return success("Range review is approved", {
+  return {
     shape: "range",
     issue: scope.issue,
     range: scope.range,
@@ -4192,7 +4849,7 @@ async function commandReviewCheck(
         commentId: verdict.comment.id,
       };
     }),
-  });
+  };
 }
 
 async function commandReviewPrepare(
@@ -4756,6 +5413,27 @@ async function commandShipCheck(
   return success("Pull request satisfies ship policy", verified.data);
 }
 
+// A merge lands every child of the epic at once. This reads the latest
+// human-approved child list without requiring the plan to be current: the merge
+// itself moves the default branch, and the list only records lifecycle state.
+async function recordEpicChildrenState(
+  githubAdapter: GitHubAdapter,
+  config: PipelineConfig,
+  epic: number,
+  next: "merged" | "merge-queued",
+): Promise<number[]> {
+  const children =
+    trustedEpicChildren(
+      await githubAdapter.listIssueComments(epic),
+      epic,
+      config,
+    ).at(-1)?.artifact.children ?? [];
+  for (const child of children) {
+    await recordIssueState(githubAdapter, child.issue, next);
+  }
+  return children.map((child) => child.issue);
+}
+
 async function commandShipEnqueue(
   commandContext: CommandContext,
   parsed: ParsedArguments,
@@ -4798,7 +5476,14 @@ async function commandShipEnqueue(
       });
     }
     await recordIssueState(githubAdapter, identity.issue, "merged");
+    const children = await recordEpicChildrenState(
+      githubAdapter,
+      policy.config,
+      identity.issue,
+      "merged",
+    );
     return success("Merge is already confirmed", {
+      ...(children.length === 0 ? {} : { children }),
       pr: prNumber,
       sha: observed.headSha,
       merged: true,
@@ -4866,8 +5551,15 @@ async function commandShipEnqueue(
     verified.verified.build.issue,
     merged ? "merged" : "merge-queued",
   );
+  const children = await recordEpicChildrenState(
+    githubAdapter,
+    verified.scope.policy.config,
+    verified.verified.build.issue,
+    merged ? "merged" : "merge-queued",
+  );
   return success("Protected merge state verified", {
     ...verified.data,
+    ...(children.length === 0 ? {} : { children }),
     merged,
     queue,
     autoMergeEnabled: after.autoMergeEnabled,
@@ -5188,6 +5880,158 @@ async function commandStatus(
   });
 }
 
+const EPIC_MATERIALIZE_STOP =
+  "epic plan approved; waiting for a human approver to run epic materialize";
+
+const CHILD_BUILD_STATES: readonly LifecycleState[] = [
+  "ready-for-agent",
+  "claimed",
+  "planned",
+  "building",
+  "repair",
+];
+
+/**
+ * Routes an epic before its pull request exists: the first child whose range
+ * has not passed `review check` is the one active stage, and a complete chain
+ * routes the builder to open the single pull request.
+ */
+async function routeEpic(
+  commandContext: CommandContext,
+  githubAdapter: GitHubAdapter,
+  policy: TrustedPolicy,
+  epic: number,
+  comments: readonly GitHubComment[],
+  children: ReadonlyArray<{ taskId: string; issue: number }>,
+): Promise<{
+  next: NextOperation["next"];
+  stop: string | null;
+  target: Partial<OperationTarget>;
+}> {
+  const stop = (reason: string, target: Partial<OperationTarget> = {}) => ({
+    next: null,
+    stop: reason,
+    target: { epic, ...target },
+  });
+  const claims = resolveClaimState(
+    comments,
+    epic,
+    policy.config,
+    policy.commitSha,
+    policy.configDigest,
+    commandContext.clock.now(),
+  );
+  const lane =
+    claims.live[0] ??
+    [...claims.lapsed, ...claims.released]
+      .sort((first, second) => first.createdAt.localeCompare(second.createdAt))
+      .at(-1);
+  const branch =
+    lane === undefined
+      ? undefined
+      : `agent-pipeline/issue-${epic}-${lane.laneNonce.slice(0, 8)}`;
+  const tip =
+    branch === undefined
+      ? undefined
+      : await commandContext.git.branchTip(branch);
+  const located = { ...(branch === undefined ? {} : { branch }) };
+  let base = policy.commitSha;
+  let descends = true;
+  if (tip !== undefined) {
+    const known = await commandContext.git.hasCommit(policy.commitSha);
+    descends = known && (await commandContext.git.isAncestor(base, tip));
+    if (!descends) {
+      const forked = known
+        ? await commandContext.git.mergeBase(policy.commitSha, tip)
+        : undefined;
+      if (forked === undefined) {
+        return stop(
+          "the trusted default branch commit is not available locally; fetch it",
+          located,
+        );
+      }
+      base = forked;
+    }
+  }
+  const chain: EpicChain =
+    branch === undefined || tip === undefined
+      ? {
+          complete: false,
+          links: [],
+          cursor: base,
+          failure: {
+            child: children[0]!.issue,
+            reason: "The epic branch does not exist",
+          },
+        }
+      : await epicChain(
+          commandContext,
+          githubAdapter,
+          policy,
+          children,
+          branch,
+          base,
+          tip,
+        );
+  if (chain.complete) {
+    if (!descends) {
+      return stop(
+        "every child passed review; rebase the epic branch onto the current default branch before its pull request opens",
+        located,
+      );
+    }
+    return { next: "builder", stop: null, target: { epic, ...located } };
+  }
+  const child = chain.failure.child;
+  if (child === undefined) {
+    return stop(
+      "the epic branch has commits after the last child range",
+      located,
+    );
+  }
+  const issue = await githubAdapter.getIssue(child);
+  if (issue.state.toLowerCase() !== "open") {
+    return stop(`child #${child} is closed`, { child, ...located });
+  }
+  const state = stateFromLabels(issue.labels);
+  if (CHILD_BUILD_STATES.includes(state)) {
+    return {
+      next: "builder",
+      stop: null,
+      target: { epic, child, childBase: chain.cursor, ...located },
+    };
+  }
+  if (state === "review") {
+    if (branch === undefined || chain.failure.located === undefined) {
+      return stop(
+        `child #${child} is in review without a current range on the epic branch; a human parks it and then returns it to ready-for-agent for a new range record and review`,
+        { child, ...located },
+      );
+    }
+    return {
+      next: "reviewer",
+      stop: null,
+      target: {
+        epic,
+        child,
+        range: {
+          issue: child,
+          branch,
+          baseSha: chain.cursor,
+          headSha: chain.failure.located.headSha,
+          contentDigest: chain.failure.located.contentDigest,
+        },
+      },
+    };
+  }
+  return stop(
+    state === "parked" || state === "ready-for-human"
+      ? `child #${child} is waiting on a human`
+      : `child #${child} is ${state} before the epic pull request exists`,
+    { child, ...located },
+  );
+}
+
 async function commandOperate(
   commandContext: CommandContext,
   parsed: ParsedArguments,
@@ -5226,9 +6070,13 @@ async function commandOperate(
         number: resource.number,
         issue: resource.number,
       };
-      const answer = (next: NextOperation["next"], stop: string | null) =>
+      const answer = (
+        next: NextOperation["next"],
+        stop: string | null,
+        extra: Partial<OperationTarget> = {},
+      ) =>
         success("Next issue operation calculated", {
-          target,
+          target: { ...target, ...extra },
           current: state,
           next,
           stop,
@@ -5238,7 +6086,43 @@ async function commandOperate(
         });
       if (resource.state.toLowerCase() !== "open")
         return answer(null, "issue is closed");
+      const comments = await githubAdapter.listIssueComments(resource.number);
+      const link = linkedEpicChild(comments, policy.config);
+      if (link !== undefined) {
+        return answer(
+          null,
+          `child of epic #${link.epic}; it lands inside the epic lane`,
+        );
+      }
+      const epic = resource.labels.includes("type:epic");
+      const linkageOf = async (): Promise<
+        EpicLinkage | { kind: "invalid"; reason: string }
+      > => {
+        try {
+          return await currentEpicLinkage(
+            githubAdapter,
+            policy,
+            resource.number,
+            comments,
+          );
+        } catch (error) {
+          if (
+            error instanceof OutcomeError &&
+            ["BLOCKED", "MALFORMED"].includes(error.outcome.code)
+          ) {
+            return { kind: "invalid", reason: error.outcome.message };
+          }
+          throw error;
+        }
+      };
       if (state === "parked" || state === "ready-for-human") {
+        if (
+          epic &&
+          state === "ready-for-human" &&
+          (await linkageOf()).kind === "unmaterialized"
+        ) {
+          return answer(null, EPIC_MATERIALIZE_STOP);
+        }
         return answer(
           null,
           routeState(state).kind === "stop"
@@ -5272,8 +6156,7 @@ async function commandOperate(
         });
         return routed;
       }
-      if (resource.labels.includes("type:epic")) {
-        const comments = await githubAdapter.listIssueComments(resource.number);
+      if (epic) {
         const { plan, approval, checked } = currentEpicRecords(
           comments,
           resource.number,
@@ -5282,9 +6165,21 @@ async function commandOperate(
         if (plan === undefined) return answer("planner", null);
         if (approval?.artifact.decision !== "approve")
           return answer(null, "plan awaits human approval");
-        return checked
-          ? answer(null, "validated epic plan awaits scoped child issues")
-          : answer("plan-checker", null);
+        if (!checked) return answer("plan-checker", null);
+        const linkage = await linkageOf();
+        if (linkage.kind === "invalid")
+          return answer(null, `epic children are invalid: ${linkage.reason}`);
+        if (linkage.kind !== "linked")
+          return answer(null, EPIC_MATERIALIZE_STOP);
+        const routed = await routeEpic(
+          commandContext,
+          githubAdapter,
+          policy,
+          resource.number,
+          comments,
+          linkage.children,
+        );
+        return answer(routed.next, routed.stop, routed.target);
       }
       const route = routeState(state);
       return answer(
@@ -5518,6 +6413,8 @@ export async function executeCommand(
     if (/^[1-9]\d*$/.test(second ?? "")) setOption(parsed, "issue", second);
     return await commandCheckEpicPlan(commandContext, parsed);
   }
+  if (group === "epic" && second === "materialize" && third === undefined)
+    return await commandEpicMaterialize(commandContext, parsed);
   if (
     group === "claim" &&
     ["acquire", "release", "status", "renew"].includes(second ?? "")

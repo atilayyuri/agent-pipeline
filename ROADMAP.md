@@ -39,41 +39,15 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | #5 | `onboard` writes an `AGENTS.md` into the target repository | roadmap item 3 |
 | #7 | Bounded parallel independent lanes, fresh Claude/Copilot workers, scoped credentials | ADR 0010 |
 | #9 | Only the selected review rubric is loaded; issue contract and deviations remain visible | ADR 0009 implementation correction |
+| #10 | Range-scoped review verdicts bind commit ranges by content | [PR #70](https://github.com/atilayyuri/agent-pipeline/pull/70), [ADR 0012](.decisions/0012-range-scoped-review-binds-a-commit-range-by-content.md) |
+| #6 | Epic assembly uses one branch and one pull request per epic | [PR #75](https://github.com/atilayyuri/agent-pipeline/pull/75), [ADR 0013](.decisions/0013-epic-assembly-uses-one-branch-and-one-pull-request-per-epic.md) |
+| #8 | Scheduled sweep for abandoned work | [PR #62](https://github.com/atilayyuri/agent-pipeline/pull/62) |
 
 ---
 
-## Next, in this order
+## Next
 
-### 1. Range-scoped review: a verdict that binds a commit range
-
-[#10](https://github.com/atilayyuri/agent-pipeline/issues/10)
-
-**Found while starting epic assembly, and it blocks it.** Every review path is pull-request shaped: `reviewScope` takes a PR number, a verdict binds a PR head, evidence is written onto a PR. Epic assembly has children landing as commits with no pull request, so a child has nothing to be reviewed against.
-
-Building epic assembly first would have meant either children keep opening pull requests — the exact cost it exists to remove — or children merging with no verdict, which breaks the rule everything else rests on.
-
-A range-scoped verdict binds the **content** of the range rather than only a head, so a rebase that preserves content does not void it and a change to content does.
-
-### 2. Epic assembly: one pull request per epic
-
-[#6](https://github.com/atilayyuri/agent-pipeline/issues/6)
-
-Today a broken-down epic produces one pull request per child. That means one CI run and one board write per child, most of them on work no gate has accepted yet, and nothing ever reviews the epic as a whole.
-
-Children land as commits on one branch; the repair loop stays local and never leaves the machine.
-
-### 3. Scheduled sweep for abandoned work
-
-[#8](https://github.com/atilayyuri/agent-pipeline/issues/8)
-
-`board --claims` can already find a lapsed claim, but only when someone asks. Nothing notices on its own, so an abandoned lane sits until a person happens to look.
-
-`operate inspect` and explicit `operate recover` cover local managed-lane inspection and guarded recovery.
-They do not complete this issue's scheduled cross-project sweep, aged-park reporting, or durable announcement deduplication.
-No background service or schedule is installed implicitly.
-
-Bounded parallel dispatch moved ahead of assembly through the operator ruling in [ADR 0010](.decisions/0010-deterministic-supervisors-and-isolated-role-workers.md).
-Independent lanes still pay one PR and associated CI work each; this does not claim the savings of epic assembly.
+No open issues are currently scheduled.
 
 ---
 
@@ -81,7 +55,7 @@ Independent lanes still pay one PR and associated CI work each; this does not cl
 
 **Making the operator's own repos protected.** A plan or org decision, not code. [ADR 0007](.decisions/0007-on-an-unprotected-repository-the-pipeline-is-the-only-enforcement.md) covers what changes if it happens.
 
-**A governance gate** that judges whether a diff contradicts a standing decision. Worth having eventually; pointless while the corpus is eight records that one person wrote and remembers.
+**A governance gate** that judges whether a diff contradicts a standing decision. Worth having eventually; pointless while the corpus is thirteen records that one person wrote and remembers.
 
 **Non-GitHub forges, a GitHub App transport, native Windows.** Out of scope per the design document.
 
@@ -124,7 +98,7 @@ To resume cold, in a new session, with no history:
 
 1. `cd` into this repository and read this file plus [OPERATOR.md](OPERATOR.md).
 2. `agent-pipeline decide list` for the rules that bind the work.
-3. Pick the top item under **Next**, read its issue, and build only that.
+3. If **Next** lists an item, read its issue and build only that.
 4. Open one pull request for it. CI verifies it now.
 
 **Feature gaps do not waive setup or safety gates.**

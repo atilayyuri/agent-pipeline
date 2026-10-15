@@ -1,8 +1,132 @@
 import { OutcomeError } from "./outcome.js";
 import type { ProcessRunner } from "./process.js";
-import { lstat, mkdir, readFile, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
+
+export const RANGE_DIFF_FORMAT = "agent-pipeline-range-diff:v1\n";
+
+const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+// Every option that can change the bytes of a diff is pinned here, so user,
+// repository and worktree configuration (including .gitattributes) cannot make
+// the builder and the reviewer digest the same range differently. Git offers
+// no switch for $GIT_COMMON_DIR/info/attributes; every worktree of a
+// repository shares it, and a change to it can only turn text hunks into a
+// blob-id-bound binary section, which yields a different digest, never a
+// shared one.
+const PINNED_DIFF = [
+  `--attr-source=${EMPTY_TREE}`,
+  "-c",
+  "core.quotePath=true",
+  "-c",
+  "core.attributesFile=/dev/null",
+  "-c",
+  "diff.noprefix=false",
+  "-c",
+  "diff.mnemonicPrefix=false",
+  "-c",
+  "diff.relative=false",
+  "-c",
+  "diff.external=",
+  "-c",
+  "diff.orderFile=/dev/null",
+  "-c",
+  "diff.suppressBlankEmpty=false",
+  "diff",
+  "--no-color",
+  "--no-ext-diff",
+  "--no-textconv",
+  "--full-index",
+  "--no-renames",
+  "--diff-algorithm=myers",
+  "--indent-heuristic",
+  "--inter-hunk-context=0",
+  "--ignore-submodules=none",
+  "--submodule=short",
+  "--src-prefix=a/",
+  "--dst-prefix=b/",
+] as const;
+
+const INDEX_LINE = /^index [0-9a-f]+\.\.[0-9a-f]+(?: [0-7]{6})?$/;
+const HUNK_HEADER = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/;
+
+/**
+ * Canonicalizes a pinned `git diff` so that only the judged content remains.
+ *
+ * In a section with text hunks the `index` line is dropped (whole-file blob ids
+ * change when a rebase edits unrelated lines of the same file) and each hunk
+ * header drops only its function-context suffix. The start lines stay: hunk
+ * text alone cannot tell identical blocks apart, so without them an approved
+ * change could move to another block and keep its digest. A rebase that shifts
+ * lines above a hunk therefore needs a new review. A section with no text
+ * hunks, such as a binary change, keeps its full-index `index` line so the blob
+ * ids bind it.
+ * Input is latin1-decoded bytes, so the mapping back to bytes is lossless.
+ */
+export function normalizeRangeDiff(diff: string): string {
+  if (diff === "") return "";
+  const lines = diff.split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  if (!lines[0]?.startsWith("diff --git ")) {
+    throw new OutcomeError("MALFORMED", "Range diff has an unexpected format");
+  }
+  const sections: string[][] = [];
+  for (const line of lines) {
+    // Hunk body lines always carry a one-character prefix, so only a file
+    // header can start with `diff --git `.
+    if (line.startsWith("diff --git ")) sections.push([line]);
+    else sections.at(-1)!.push(line);
+  }
+  const output: string[] = [];
+  for (const section of sections) {
+    const firstHunk = section.findIndex((line) => line.startsWith("@@ "));
+    const header = firstHunk === -1 ? section : section.slice(0, firstHunk);
+    for (const line of header) {
+      if (firstHunk !== -1 && INDEX_LINE.test(line)) continue;
+      output.push(line);
+    }
+    if (firstHunk === -1) continue;
+    for (const line of section.slice(firstHunk)) {
+      const hunk = HUNK_HEADER.exec(line);
+      if (hunk !== null) {
+        output.push(hunk[0]);
+      } else if (line.startsWith("@@")) {
+        throw new OutcomeError("MALFORMED", "Range diff has an invalid hunk");
+      } else {
+        output.push(line);
+      }
+    }
+  }
+  return `${output.join("\n")}\n`;
+}
+
+export function rangeDigestFromDiff(diff: Buffer): string {
+  const normalized = normalizeRangeDiff(diff.toString("latin1"));
+  if (normalized === "") {
+    throw new OutcomeError("BLOCKED", "Range has no changed content");
+  }
+  return createHash("sha256")
+    .update(Buffer.from(`${RANGE_DIFF_FORMAT}${normalized}`, "latin1"))
+    .digest("hex");
+}
+
+export interface RangeInspection {
+  tip: string;
+  files: string[];
+  changedLines: number | undefined;
+  contentDigest: string;
+  commits: Array<{ sha: string; subject: string }>;
+}
+
+function assertRangeSha(value: string, name: string): void {
+  if (!/^[0-9a-f]{40}$/.test(value)) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      `${name} must be a full lowercase commit SHA`,
+    );
+  }
+}
 
 export class GitAdapter {
   constructor(
@@ -818,10 +942,216 @@ export class GitAdapter {
     }
   }
 
+  private async pinnedDiff(
+    args: readonly string[],
+    maxOutputBytes = 16 * 1024 * 1024,
+  ): Promise<string> {
+    const result = await this.runner.run({
+      command: "git",
+      args: [...PINNED_DIFF, ...args],
+      cwd: this.cwd,
+      inheritEnv: ["PATH", "HOME", "GIT_CONFIG_GLOBAL"],
+      env: { GIT_ATTR_NOSYSTEM: "1", LC_ALL: "C" },
+      timeoutMs: 60_000,
+      maxOutputBytes,
+    });
+    if (result.timedOut)
+      throw new OutcomeError("GIT_FAILURE", "Git range diff timed out");
+    if (result.exitCode !== 0) {
+      throw new OutcomeError("GIT_FAILURE", "Git range diff failed", {
+        stderr: result.stderr.trim(),
+      });
+    }
+    return result.stdout;
+  }
+
+  private async succeeds(args: readonly string[]): Promise<boolean> {
+    const result = await this.runner.run({
+      command: "git",
+      args,
+      cwd: this.cwd,
+      inheritEnv: ["PATH", "HOME", "LANG", "LC_ALL", "GIT_CONFIG_GLOBAL"],
+      timeoutMs: 30_000,
+    });
+    if (result.timedOut)
+      throw new OutcomeError("GIT_FAILURE", "Git command timed out", { args });
+    return result.exitCode === 0;
+  }
+
+  /**
+   * Validates a commit range from local objects only: one linear run of
+   * commits on a local branch, base strictly before head, head still on the
+   * branch. Returns the branch tip.
+   */
+  async validateRange(
+    branch: string,
+    baseSha: string,
+    headSha: string,
+  ): Promise<string> {
+    assertRangeSha(baseSha, "base");
+    assertRangeSha(headSha, "head");
+    if (
+      branch.startsWith("-") ||
+      !(await this.succeeds(["check-ref-format", `refs/heads/${branch}`]))
+    ) {
+      throw new OutcomeError("INVALID_INPUT", "Range branch name is invalid");
+    }
+    if (baseSha === headSha) {
+      throw new OutcomeError(
+        "INVALID_INPUT",
+        "Range base and head must differ",
+      );
+    }
+    const tip = await this.execute(
+      ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`],
+      true,
+    );
+    if (!/^[0-9a-f]{40}$/.test(tip)) {
+      throw new OutcomeError(
+        "NOT_FOUND",
+        "Range branch does not exist locally",
+        {
+          branch,
+        },
+      );
+    }
+    for (const sha of [baseSha, headSha]) {
+      if (!(await this.hasCommit(sha))) {
+        throw new OutcomeError(
+          "NOT_FOUND",
+          "Range commit is not available locally",
+          {
+            sha,
+          },
+        );
+      }
+    }
+    if (!(await this.isAncestor(baseSha, headSha))) {
+      throw new OutcomeError(
+        "INVALID_INPUT",
+        "Range base is not an ancestor of its head",
+      );
+    }
+    if (!(await this.isAncestor(headSha, tip))) {
+      throw new OutcomeError("MOVED", "Range head is not on the branch", {
+        branch,
+        tip,
+      });
+    }
+    const merges = await this.execute([
+      "rev-list",
+      "--min-parents=2",
+      `${baseSha}..${headSha}`,
+    ]);
+    if (merges !== "") {
+      throw new OutcomeError("BLOCKED", "Range contains merge commits", {
+        merges: merges.split("\n").filter(Boolean),
+      });
+    }
+    return tip;
+  }
+
+  async rangeContentDigest(baseSha: string, headSha: string): Promise<string> {
+    assertRangeSha(baseSha, "base");
+    assertRangeSha(headSha, "head");
+    // The runner decodes stdout as UTF-8, which is lossy for other encodings
+    // and would let two different byte sequences share a digest. The diff is
+    // written to Git-owned state and hashed from its exact bytes instead.
+    const file = await this.statePath("range-diff", `${randomUUID()}.patch`);
+    try {
+      // -U3 is passed only here: it implies patch output, which would
+      // otherwise leak into the --numstat and --name-only listings.
+      await this.pinnedDiff([
+        "-U3",
+        `--output=${file}`,
+        baseSha,
+        headSha,
+        "--",
+      ]);
+      return rangeDigestFromDiff(await readFile(file));
+    } finally {
+      await rm(file, { force: true });
+    }
+  }
+
+  async rangeFiles(baseSha: string, headSha: string): Promise<string[]> {
+    assertRangeSha(baseSha, "base");
+    assertRangeSha(headSha, "head");
+    const output = await this.pinnedDiff([
+      "--name-only",
+      "-z",
+      baseSha,
+      headSha,
+      "--",
+    ]);
+    return output.split("\0").filter(Boolean);
+  }
+
+  /** `undefined` when any entry is binary, which forces the full tier. */
+  async rangeChangedLines(
+    baseSha: string,
+    headSha: string,
+  ): Promise<number | undefined> {
+    assertRangeSha(baseSha, "base");
+    assertRangeSha(headSha, "head");
+    const output = await this.pinnedDiff([
+      "--numstat",
+      "-z",
+      baseSha,
+      headSha,
+      "--",
+    ]);
+    let total = 0;
+    for (const entry of output.split("\0").filter(Boolean)) {
+      const [added = "", deleted = ""] = entry.split("\t");
+      if (!/^\d+$/.test(added) || !/^\d+$/.test(deleted)) return undefined;
+      total += Number(added) + Number(deleted);
+    }
+    return total;
+  }
+
+  async rangeCommits(
+    baseSha: string,
+    headSha: string,
+  ): Promise<Array<{ sha: string; subject: string }>> {
+    assertRangeSha(baseSha, "base");
+    assertRangeSha(headSha, "head");
+    const output = await this.execute([
+      "log",
+      "-z",
+      "--no-show-signature",
+      "--reverse",
+      "--format=%H%x1f%s",
+      `${baseSha}..${headSha}`,
+      "--",
+    ]);
+    return output
+      .split("\0")
+      .filter(Boolean)
+      .map((entry) => {
+        const [sha = "", subject = ""] = entry.trim().split("\x1f");
+        return { sha, subject };
+      });
+  }
+
+  async inspectRange(
+    branch: string,
+    baseSha: string,
+    headSha: string,
+  ): Promise<RangeInspection> {
+    const tip = await this.validateRange(branch, baseSha, headSha);
+    const contentDigest = await this.rangeContentDigest(baseSha, headSha);
+    const files = await this.rangeFiles(baseSha, headSha);
+    const changedLines = await this.rangeChangedLines(baseSha, headSha);
+    const commits = await this.rangeCommits(baseSha, headSha);
+    return { tip, files, changedLines, contentDigest, commits };
+  }
+
   async prepareReview(
     repository: string,
     baseSha: string,
     headSha: string,
+    objectSource: "github" | "local" = "github",
   ): Promise<{
     directory: string;
     diffFile: string;
@@ -868,6 +1198,12 @@ export class GitAdapter {
       return result.stdout;
     };
     await run(["init", "--bare", "--quiet", objects]);
+    // A range is reviewed before it is pushed, so its objects come from the
+    // local object store the builder and reviewer worktrees share.
+    const source =
+      objectSource === "local"
+        ? await this.commonDirectory()
+        : `https://github.com/${repository}.git`;
     for (const sha of [baseSha, headSha]) {
       await run(
         [
@@ -876,10 +1212,10 @@ export class GitAdapter {
           "fetch",
           "--no-tags",
           "--no-write-fetch-head",
-          `https://github.com/${repository}.git`,
+          source,
           sha,
         ],
-        true,
+        objectSource === "github",
       );
       const actual = await run([
         "--git-dir",

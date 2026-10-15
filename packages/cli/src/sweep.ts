@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { link, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
@@ -123,6 +123,142 @@ async function readSweepState(file: string): Promise<SweepState> {
     });
   }
   return parsed.data;
+}
+
+const SweepLockSchema = z
+  .object({ pid: z.number().int().positive(), token: z.string().uuid() })
+  .strict();
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+type HeldFile = { text: string; pid?: number; token?: string };
+
+async function readHeld(file: string): Promise<HeldFile | undefined> {
+  let text: string;
+  try {
+    text = await readFile(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  let document: unknown;
+  try {
+    document = JSON.parse(text);
+  } catch {
+    document = undefined;
+  }
+  const parsed = SweepLockSchema.safeParse(document);
+  return parsed.success ? { text, ...parsed.data } : { text };
+}
+
+function abandoned(held: HeldFile): boolean {
+  return held.pid === undefined || !processAlive(held.pid);
+}
+
+/**
+ * Removes `file` only while it still holds the abandoned `text`. Breaking is
+ * itself claimed: a breaker file named for that exact content is linked from
+ * the caller's `claim`, so of several sweeps that saw the same abandoned lock
+ * only one removes it, and none can remove a lock that replaced it. A breaker
+ * left by a process that exited is broken the same way, one level down.
+ * Answers whether `file` was removed.
+ */
+export async function breakAbandoned(
+  file: string,
+  text: string,
+  claim: string,
+): Promise<boolean> {
+  const name = createHash("sha256").update(text).digest("hex").slice(0, 16);
+  const breaker = `${file}.${name}.break`;
+  try {
+    await link(claim, breaker);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    const other = await readHeld(breaker);
+    if (
+      other !== undefined &&
+      abandoned(other) &&
+      (await breakAbandoned(breaker, other.text, claim))
+    ) {
+      return await breakAbandoned(file, text, claim);
+    }
+    return false;
+  }
+  try {
+    if ((await readHeld(file))?.text !== text) return false;
+    await rm(file, { force: true });
+    return true;
+  } finally {
+    await rm(breaker, { force: true });
+  }
+}
+
+/**
+ * Serializes the read-merge-write of the sweep state. Two sweeps that read
+ * the same state and each write their own merge would both announce one
+ * stranding; under the lock the second re-reads the first's write. A lock left
+ * by a process that no longer exists is broken rather than waited on.
+ */
+export async function withSweepStateLock<T>(
+  file: string,
+  work: () => Promise<T>,
+  { waitMs = 15_000, pollMs = 50 } = {},
+): Promise<T> {
+  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  const lock = `${file}.lock`;
+  const token = randomUUID();
+  const deadline = Date.now() + waitMs;
+  // Linking a fully written file into place makes the lock appear with its
+  // owner already recorded, so a reader never mistakes a lock being created
+  // for an abandoned one.
+  const pending = `${lock}.${token}.pending`;
+  await writeFile(pending, JSON.stringify({ pid: process.pid, token }), {
+    flag: "wx",
+    mode: 0o600,
+  });
+  try {
+    for (;;) {
+      try {
+        await link(pending, lock);
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+      const holder = await readHeld(lock);
+      if (holder === undefined) continue;
+      if (
+        abandoned(holder) &&
+        (await breakAbandoned(lock, holder.text, pending))
+      ) {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new OutcomeError(
+          "CONFLICT",
+          "Another sweep is recording its announcements",
+          { lock, pid: holder.pid ?? null },
+          true,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, pollMs));
+    }
+  } finally {
+    await rm(pending, { force: true });
+  }
+  try {
+    return await work();
+  } finally {
+    if ((await readHeld(lock))?.token === token) {
+      await rm(lock, { force: true });
+    }
+  }
 }
 
 async function writeSweepState(file: string, state: SweepState) {
@@ -259,6 +395,7 @@ export async function commandSweep(
   commandContext: OrchestratorContext,
   parsed: ParsedArguments,
   resolveProject: (repository: string) => Promise<BoardAccess>,
+  lockOptions?: { waitMs?: number; pollMs?: number },
 ): Promise<Outcome> {
   rejectUnknownOptions(parsed, ["project", "parked-days", "dry-run"]);
   const dryRun = booleanOption(parsed, "dry-run");
@@ -273,7 +410,8 @@ export async function commandSweep(
     userConfig,
   );
   const stateFile = sweepStatePath(commandContext.environment);
-  const state = await readSweepState(stateFile);
+  // Read up front so an unreadable state file fails before any GitHub reads.
+  const initial = await readSweepState(stateFile);
   const now = commandContext.clock.now();
 
   const findings: Finding[] = [];
@@ -303,46 +441,75 @@ export async function commandSweep(
     }
   }
 
-  const announcedAt = now.toISOString();
-  const announced: SweepState["announced"] = { ...state.announced };
-  const stranded = findings.map((finding): StrandedLane => {
-    const earlier = state.announced[finding.key];
-    if (earlier === undefined) {
-      announced[finding.key] = {
-        repository: finding.repository.toLowerCase(),
-        announcedAt,
+  const announce = (state: SweepState) => {
+    const announcedAt = now.toISOString();
+    const announced: SweepState["announced"] = { ...state.announced };
+    const stranded = findings.map((finding): StrandedLane => {
+      const earlier = state.announced[finding.key];
+      if (earlier === undefined) {
+        announced[finding.key] = {
+          repository: finding.repository.toLowerCase(),
+          announcedAt,
+        };
+      }
+      return {
+        ...finding,
+        announcedAt: earlier?.announcedAt ?? announcedAt,
+        new: earlier === undefined,
       };
+    });
+    const current = new Set(findings.map((finding) => finding.key));
+    const sweptKeys = new Set(
+      swept.map((repository) => repository.toLowerCase()),
+    );
+    for (const [key, entry] of Object.entries(announced)) {
+      if (sweptKeys.has(entry.repository) && !current.has(key)) {
+        delete announced[key];
+      }
     }
-    return {
-      ...finding,
-      announcedAt: earlier?.announcedAt ?? announcedAt,
-      new: earlier === undefined,
+    const report: SweepReport = {
+      announcements: stranded.filter((lane) => lane.new),
+      stranded,
+      unreachable,
+      swept,
+      parkedAfterDays,
+      stateFile,
+      dryRun,
     };
-  });
-  const current = new Set(findings.map((finding) => finding.key));
-  const sweptKeys = new Set(
-    swept.map((repository) => repository.toLowerCase()),
-  );
-  for (const [key, entry] of Object.entries(announced)) {
-    if (sweptKeys.has(entry.repository) && !current.has(key)) {
-      delete announced[key];
-    }
-  }
-
-  const report: SweepReport = {
-    announcements: stranded.filter((lane) => lane.new),
-    stranded,
-    unreachable,
-    swept,
-    parkedAfterDays,
-    stateFile,
-    dryRun,
+    const next: SweepState = { version: 1, announced };
+    return { report, next };
   };
-  const next: SweepState = { version: 1, announced };
-  if (!dryRun && JSON.stringify(next) !== JSON.stringify(state)) {
+
+  let report = announce(initial).report;
+  if (!dryRun) {
     try {
-      await writeSweepState(stateFile, next);
+      report = await withSweepStateLock(
+        stateFile,
+        async () => {
+          const state = await readSweepState(stateFile);
+          const merged = announce(state);
+          report = merged.report;
+          if (JSON.stringify(merged.next) !== JSON.stringify(state)) {
+            await writeSweepState(stateFile, merged.next);
+          }
+          return merged.report;
+        },
+        lockOptions,
+      );
     } catch (error) {
+      if (error instanceof OutcomeError && error.outcome.code === "CONFLICT") {
+        // Nothing was recorded, so the findings are reported as a dry run would.
+        throw new OutcomeError(
+          "CONFLICT",
+          error.message,
+          {
+            ...(error.outcome.data as object),
+            report: { ...report, dryRun: true },
+          },
+          error.outcome.retryable,
+        );
+      }
+      if (error instanceof OutcomeError) throw error;
       throw new OutcomeError(
         "UNKNOWN",
         "Could not record sweep announcements; the next run may repeat them",

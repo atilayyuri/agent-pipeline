@@ -26,6 +26,9 @@ describe("lifecycle", () => {
     expect(() =>
       stateFromLabels(["status:claimed", "status:unrecognised"]),
     ).toThrow(/exactly one/);
+    expect(() => stateFromLabels(["status:unrecognised"])).toThrow(
+      /exactly one/,
+    );
   });
 });
 

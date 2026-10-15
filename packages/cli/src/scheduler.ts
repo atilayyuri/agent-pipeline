@@ -823,6 +823,10 @@ async function runLane(
     options.timeoutMs ?? 60 * 60_000,
   );
   const originalExecute = dependencies.execute;
+  // Stage checkouts must still be removed after the lane deadline or a
+  // cancellation aborts laneSignal.
+  const cleanupDependencies = dependencies;
+  const stageWorktrees: Array<{ path: string; role: WorkerRole }> = [];
   const laneSignal =
     options.signal === undefined
       ? deadline.signal
@@ -963,6 +967,7 @@ async function runLane(
           ],
           route.next,
         );
+        stageWorktrees.push({ path: cwd, role: route.next });
         report.worktrees.push(cwd);
       }
       if (route.next === "reviewer") {
@@ -1389,6 +1394,19 @@ async function runLane(
         report.claimRelease = outcome.code;
       } catch (error) {
         report.claimRelease = reason(error);
+      }
+    }
+    for (const tree of stageWorktrees) {
+      try {
+        await git(
+          cleanupDependencies,
+          context.cwd,
+          ["worktree", "remove", "--force", "--", tree.path],
+          tree.role,
+        );
+      } catch {
+        // A read-only stage checkout holds no lane work, so a failed removal
+        // only leaves disk space behind and must not change the lane outcome.
       }
     }
     if (owned !== undefined) {

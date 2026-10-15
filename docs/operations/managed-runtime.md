@@ -5,6 +5,8 @@
 Managed execution supports Claude and Copilot.
 It is an explicit, bounded CLI invocation, not a daemon.
 The deterministic supervisor owns lane routing, worktrees, claims, heartbeats, cancellation, and GitHub read-back.
+A builder keeps its lane worktree across stages.
+Each reviewer, shipper, or CI-healer stage runs in a new detached checkout, and the supervisor removes that checkout when the lane run ends, including after a timeout or cancellation.
 Workers receive one role and no previous worker transcript.
 Plan proposals awaiting human approval and checked epics awaiting explicit child-issue materialization remain visibly operator-owned on the board.
 Materializing child issues and epic assembly are not implemented by this runtime.

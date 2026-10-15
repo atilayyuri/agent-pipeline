@@ -1,4 +1,6 @@
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { encodeArtifact } from "../src/artifacts.js";
@@ -11,6 +13,7 @@ import { OutcomeError } from "../src/outcome.js";
 import {
   commandSweep,
   sweepStatePath,
+  withSweepStateLock,
   type SweepReport,
 } from "../src/sweep.js";
 import {
@@ -397,5 +400,78 @@ describe("stranded-lane sweep", () => {
     expect(sweepStatePath({ XDG_STATE_HOME: "/x" })).toBe(
       "/x/agent-pipeline/sweep.json",
     );
+    expect(sweepStatePath({ AGENT_PIPELINE_STATE_HOME: "" })).toBe(
+      path.join(homedir(), ".local", "state", "agent-pipeline", "sweep.json"),
+    );
+  });
+
+  it("announces a stranding once when two sweeps run at the same time", async () => {
+    const environment = await homes();
+    const { access } = project("owner/repo", lapsedFixture);
+    const resolve = () => Promise.resolve(access);
+
+    const reports = await Promise.all([
+      sweep(environment, ["--project", "owner/repo"], resolve),
+      sweep(environment, ["--project", "owner/repo"], resolve),
+    ]);
+
+    expect(
+      reports.flatMap((report) => report.announcements.map((lane) => lane.key)),
+    ).toEqual([`owner/repo#1:lapsed-claim:${tokenOne}`]);
+    const state = JSON.parse(
+      await readFile(sweepStatePath(environment), "utf8"),
+    ) as { announced: Record<string, unknown> };
+    expect(Object.keys(state.announced)).toEqual([
+      `owner/repo#1:lapsed-claim:${tokenOne}`,
+    ]);
+    expect(
+      (await readdir(environment.AGENT_PIPELINE_STATE_HOME)).sort(),
+    ).toEqual(["sweep.json"]);
+  });
+
+  it("breaks a sweep state lock whose owner no longer exists", async () => {
+    const environment = await homes();
+    const file = sweepStatePath(environment);
+    await mkdir(path.dirname(file), { recursive: true });
+    const exited = spawnSync(process.execPath, ["-e", ""]).pid;
+    await writeFile(
+      `${file}.lock`,
+      JSON.stringify({
+        pid: exited,
+        token: "55555555-5555-4555-8555-555555555555",
+      }),
+    );
+
+    await expect(
+      withSweepStateLock(file, () => Promise.resolve("ran"), { waitMs: 0 }),
+    ).resolves.toBe("ran");
+    await expect(stat(`${file}.lock`)).rejects.toThrow();
+  });
+
+  it("waits for a live sweep state lock and then reports the conflict", async () => {
+    const environment = await homes();
+    const file = sweepStatePath(environment);
+    await mkdir(path.dirname(file), { recursive: true });
+    const held = JSON.stringify({
+      pid: process.pid,
+      token: "66666666-6666-4666-8666-666666666666",
+    });
+    await writeFile(`${file}.lock`, held);
+    let ran = false;
+
+    await expect(
+      withSweepStateLock(
+        file,
+        () => {
+          ran = true;
+          return Promise.resolve();
+        },
+        { waitMs: 100, pollMs: 10 },
+      ),
+    ).rejects.toMatchObject({
+      outcome: { code: "CONFLICT", retryable: true },
+    });
+    expect(ran).toBe(false);
+    expect(await readFile(`${file}.lock`, "utf8")).toBe(held);
   });
 });

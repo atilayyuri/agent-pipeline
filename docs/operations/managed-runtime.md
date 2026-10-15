@@ -387,6 +387,8 @@ The record lives at `$AGENT_PIPELINE_STATE_HOME/sweep.json`, else `$XDG_STATE_HO
 A lane that recovers is dropped from the record, so a later claim lapse or a later parking is announced again.
 A project the sweep cannot read appears under `data.unreachable` on every run and is never reported as clean.
 Its earlier announcements stay recorded, so they are not repeated once it is readable again.
+Two sweeps that run at once take turns updating the record through a lock file beside it, so each stranding is announced once.
+A lock left by a process that no longer exists is removed, and a lock held for more than 15 seconds fails the sweep with a retryable `CONFLICT`.
 `--dry-run` reports without recording.
 Managed role workers cannot run the sweep, because a worker's sweep would mark strandings announced before the operator saw them.
 

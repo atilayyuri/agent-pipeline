@@ -412,7 +412,7 @@ describe("real CLI local delivery", () => {
         "--evidence",
         String(verified.data.output),
         "--title",
-        "Change",
+        "feat: change the file",
         "--body",
         "Implementation",
         "--deviations",
@@ -533,7 +533,7 @@ describe("real CLI local delivery", () => {
         "--evidence",
         String(verified.data.output),
         "--title",
-        "Change",
+        "feat: change the file",
         "--body",
         "Implementation",
         "--deviations",
@@ -1056,7 +1056,7 @@ invoke('build','commit','--issue',issue,'--lane-nonce',lane,
 const evidence = invoke('verify','commands','--issue',issue,'--lane-nonce',lane);
 invoke('build','push','--issue',issue,'--lane-nonce',lane);
 invoke('build','open-pr','--issue',issue,'--lane-nonce',lane,
-  '--evidence',evidence.data.output,'--title','Resume managed builder work',
+  '--evidence',evidence.data.output,'--title','feat: resume managed builder work',
   '--body','Publishes retained scoped work.','--deviations','None.');
 process.stdout.write('{"result":"published"}\\n');
 `,
@@ -1141,7 +1141,7 @@ process.stdout.write('{"result":"published"}\\n');
     expect(pr).toMatchObject({
       headSha: head,
       state: "open",
-      title: "Resume managed builder work",
+      title: "feat: resume managed builder work",
     });
     expect(state.actor).toBe("builder");
     expect(verificationComment.user.login).toBe("builder");
@@ -1246,7 +1246,7 @@ process.stdout.write('{"result":"published"}\\n');
         "--evidence",
         String(evidence.data.output),
         "--title",
-        "Remaining lane",
+        "feat: finish the remaining lane",
         "--body",
         "Implementation",
         "--deviations",
@@ -1987,7 +1987,7 @@ process.stdout.write('{"result":"published"}\\n');
         "--evidence",
         evidence,
         "--title",
-        "Change",
+        "feat: change the file",
         "--body",
         "Implementation",
         "--deviations",
@@ -2014,6 +2014,52 @@ process.stdout.write('{"result":"published"}\\n');
     expect(prepared, JSON.stringify(prepared)).toMatchObject({ ok: true });
     expect(f.git("branch", "--show-current")).toBe("main");
     expect(f.git("status", "--porcelain")).toBe("");
+  }, 30_000);
+
+  it("refuses a pull request the installed policy would reject before calling GitHub", async () => {
+    const f = await fixture();
+    await writeFile(path.join(f.repo, "src/main.txt"), "changed\n");
+    f.git("add", "src/main.txt");
+    f.git("commit", "--quiet", "-m", "fixture change");
+    f.git("push", "--quiet", "origin", "feature");
+    const evidence = path.join(f.home, "evidence.json");
+    expect(
+      f.cli(
+        "verify",
+        "commands",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        nonce,
+        "--output",
+        evidence,
+      ).ok,
+    ).toBe(true);
+    const openPr = (title: string, deviations: string) =>
+      f.cli(
+        "build",
+        "open-pr",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        nonce,
+        "--evidence",
+        evidence,
+        "--title",
+        title,
+        "--body",
+        "Implementation",
+        "--deviations",
+        deviations,
+      );
+    const before = await readFile(f.statePath, "utf8");
+    expect(openPr("Change the file", "None.")).toMatchObject({
+      code: "INVALID_INPUT",
+    });
+    expect(
+      openPr("feat: change the file", "- Skipped a test because it is slow."),
+    ).toMatchObject({ code: "INVALID_INPUT" });
+    expect(await readFile(f.statePath, "utf8")).toBe(before);
   }, 30_000);
 
   it("rejects unscoped edits, default-branch commits and verification that dirties its input", async () => {
@@ -2103,7 +2149,7 @@ process.stdout.write('{"result":"published"}\\n');
       "--evidence",
       evidence,
       "--title",
-      "Change",
+      "feat: change the file",
       "--body",
       "Work",
       "--deviations",

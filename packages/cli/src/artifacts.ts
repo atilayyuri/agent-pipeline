@@ -207,6 +207,8 @@ export const BuildRecordSchema = z
   })
   .strict();
 
+export type BuildRecord = z.infer<typeof BuildRecordSchema>;
+
 export const CiRerunSchema = z
   .object({
     version: z.literal(1),

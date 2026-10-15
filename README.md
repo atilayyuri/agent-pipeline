@@ -539,6 +539,18 @@ The sweep reports lanes whose claim lapsed and lanes parked longer than the thre
 It never merges, reruns, or dispatches.
 See [sweeping for stranded lanes](docs/operations/managed-runtime.md#sweeping-for-stranded-lanes) for scheduling.
 
+Open a lane's pull request with its verified evidence:
+
+```bash
+agent-pipeline build open-pr --issue 123 --lane-nonce <nonce> --evidence evidence.json \
+  --title "feat(api): add the orders endpoint" --body "Adds GET /orders." --deviations "None."
+```
+
+The CLI checks the title and deviations against the installed PR policy before it calls GitHub, and returns `INVALID_INPUT` on a mismatch.
+The title must use Conventional Commits syntax: a type such as `feat`, `fix`, or `docs`, an optional scope in parentheses, a colon, and a description.
+`--deviations` must be exactly `None.` or a bullet list in which every entry has a `Reason:` line and an `Impact:` line.
+`--body` becomes the `## Summary` section, and the CLI writes the `## Issue contract`, `## Verification`, `## Deviations`, and `## Evidence` sections itself.
+
 Read and write the decision corpus:
 
 ```bash

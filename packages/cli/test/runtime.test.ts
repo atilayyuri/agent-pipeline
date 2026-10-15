@@ -278,11 +278,93 @@ writeFileSync('arguments.json', JSON.stringify({
           "--available-tools=bash,view,grep,glob,apply_patch",
         );
         expect(args).toContain("--allow-tool=write");
-        expect(args.join(",")).not.toContain(",edit,");
-        expect(args.join(",")).not.toContain(",create,");
       }
     },
   );
+
+  it.each([
+    ["GPT", "gpt-5.6-terra", "bash,view,grep,glob,apply_patch"],
+    ["Claude", "claude-opus-5.5", "bash,view,grep,glob,edit,create"],
+  ])(
+    "gives a Copilot builder the supported %s write tools",
+    async (_family, model, tools) => {
+      const root = await workspace(`runtime-copilot-${model}`);
+      directories.push(root);
+      const script = path.join(root, "worker.mjs");
+      await writeFile(
+        script,
+        `import {writeFileSync} from 'node:fs';
+writeFileSync('arguments.json', JSON.stringify(process.argv.slice(2)));`,
+      );
+      const result = await runRuntimeWorker(
+        {
+          runtime: "copilot",
+          role: "builder",
+          issue: 42,
+          cwd: root,
+          laneNonce: "builder-lane",
+          stageDirectory: path.join(root, "stage"),
+          timeoutMs: 5_000,
+          modelSelection: { model, effort: "high" },
+        },
+        {
+          runner: new NodeProcessRunner(),
+          bundleRoot,
+          workerEnvironment: () => ({ PATH: process.env.PATH }),
+          executable: process.execPath,
+          executableArgs: [script],
+        },
+      );
+      expect(result.exitCode).toBe(0);
+      const args = JSON.parse(
+        await readFile(path.join(root, "arguments.json"), "utf8"),
+      ) as string[];
+      expect(args).toContain(`--available-tools=${tools}`);
+    },
+  );
+
+  it.each([
+    "triager",
+    "planner",
+    "plan-checker",
+    "reviewer",
+    "ci-healer",
+    "shipper",
+  ] as const)("gives the Copilot %s no write tool", async (role) => {
+    const root = await workspace(`runtime-copilot-read-only-${role}`);
+    directories.push(root);
+    const script = path.join(root, "worker.mjs");
+    await writeFile(
+      script,
+      `import {writeFileSync} from 'node:fs';
+writeFileSync('arguments.json', JSON.stringify(process.argv.slice(2)));`,
+    );
+    const result = await runRuntimeWorker(
+      {
+        runtime: "copilot",
+        role,
+        issue: 42,
+        cwd: root,
+        laneNonce: "read-only-lane",
+        stageDirectory: path.join(root, "stage"),
+        timeoutMs: 5_000,
+        modelSelection: { model: "claude-opus-5.5", effort: "high" },
+      },
+      {
+        runner: new NodeProcessRunner(),
+        bundleRoot,
+        workerEnvironment: () => ({ PATH: process.env.PATH }),
+        executable: process.execPath,
+        executableArgs: [script],
+      },
+    );
+    expect(result.exitCode).toBe(0);
+    const args = JSON.parse(
+      await readFile(path.join(root, "arguments.json"), "utf8"),
+    ) as string[];
+    expect(args).toContain("--available-tools=bash,view,grep,glob");
+    expect(args).not.toContain("--allow-tool=write");
+  });
 
   it("binds an epic stage's branch and range into the worker environment and prompt", async () => {
     const root = await workspace("runtime-epic");

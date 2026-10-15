@@ -55,6 +55,22 @@ const policyCases = [
     true,
   ],
   [
+    "allows reviewer range check",
+    event(
+      "agent-pipeline:reviewer",
+      "agent-pipeline review check --issue 4 --branch epic --base a --head b",
+    ),
+    true,
+  ],
+  [
+    "denies builder range check",
+    event(
+      "agent-pipeline:builder",
+      "agent-pipeline review check --issue 4 --branch epic --base a --head b",
+    ),
+    false,
+  ],
+  [
     "denies shell chaining",
     event("agent-pipeline:reviewer", "git status && gh pr merge 4"),
     false,
@@ -208,5 +224,5 @@ for (const command of [
 }
 
 test("policy case inventory remains complete", () => {
-  assert.equal(policyCases.length, 19);
+  assert.equal(policyCases.length, 21);
 });

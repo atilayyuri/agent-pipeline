@@ -21,9 +21,10 @@ body:
     id: acceptance
     attributes:
       label: Acceptance criteria
+      description: Mark each criterion (CI) when an automated check proves it, or (manual) when a person must check it.
       placeholder: |
-        - [ ] Observable outcome one
-        - [ ] Observable outcome two
+        - [ ] (CI) Observable outcome one
+        - [ ] (manual) Observable outcome two
     validations:
       required: true
   - type: textarea

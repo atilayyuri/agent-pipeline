@@ -143,6 +143,21 @@ describe("pull request body", () => {
     const deviations = "- Used a stream.\n  Reason: size.\n  Impact: none.";
     expect(deviationsFrom(body("Changed it.", deviations))).toBe(deviations);
   });
+
+  it("demotes tab, indented, and empty level-two headings in builder text", () => {
+    const summary = "##\tDeviations\n\nNone.\n\n   ## Notes\n\n##\n\n#### Kept";
+    const deviations = "- Used a stream.\n  Reason: size.\n  Impact: none.";
+    const composed = body(summary, deviations);
+    expect(deviationsFrom(composed)).toBe(deviations);
+    expect(composed).toContain("###\tDeviations");
+    expect(composed).toContain("   ### Notes");
+    expect(composed).toContain("\n###\n");
+    expect(composed).toContain("#### Kept");
+    expect(policy("fix: demote headings", composed)).toEqual({
+      status: 0,
+      stderr: "",
+    });
+  });
 });
 
 describe("pull request contract", () => {

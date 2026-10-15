@@ -3800,8 +3800,13 @@ export function assertPullRequestContract(
 
 // The policy counts every line that starts with "## " as a section and drops
 // everything inside HTML comments, so builder text may contain neither.
+// Demotes every line that renders as a level-two heading, so builder text can
+// neither add a policy section nor shadow the Deviations disclosure.
 function builderSection(text: string): string {
-  return text.trim().replace(/^## /gm, "### ").replaceAll("<!--", "&lt;!--");
+  return text
+    .trim()
+    .replace(/^( {0,3})##(?=[ \t]|$)/gm, "$1###")
+    .replaceAll("<!--", "&lt;!--");
 }
 
 export function pullRequestBody(input: {

@@ -15,9 +15,10 @@ body:
     id: acceptance
     attributes:
       label: Epic acceptance criteria
+      description: Mark each criterion (CI) when an automated check proves it, or (manual) when a person must check it.
       placeholder: |
-        - [ ] End-to-end outcome one
-        - [ ] End-to-end outcome two
+        - [ ] (CI) End-to-end outcome one
+        - [ ] (manual) End-to-end outcome two
     validations:
       required: true
   - type: textarea

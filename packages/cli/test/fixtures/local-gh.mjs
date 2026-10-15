@@ -199,11 +199,14 @@ else if (endpoint?.startsWith("repos/owner/repo/commits/")) {
       : { user: { login: "operator" }, ...state.issues[number] },
   );
 } else if (endpoint?.includes("/issues?")) {
+  const openOnly = endpoint.includes("state=open");
   emit([
-    Object.values(state.issues).map((issue) => ({
-      user: { login: "operator" },
-      ...issue,
-    })),
+    Object.values(state.issues)
+      .filter((issue) => !openOnly || issue.state === "open")
+      .map((issue) => ({
+        user: { login: "operator" },
+        ...issue,
+      })),
   ]);
 } else if (/\/pulls\/\d+\/commits/.test(endpoint ?? "")) {
   const pr = state.prs[endpoint.split("/")[4]];

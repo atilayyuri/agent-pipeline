@@ -656,7 +656,8 @@ agent-pipeline operate next-state --issue 7
 ```
 
 Once the epic plan is approved and checked, a human approver runs `epic materialize`.
-It creates one child issue per plan task, or adopts children it already linked, and records the links as trusted `epic-child` and `epic-children` comments; a rerun creates nothing.
+It creates one child issue per plan task, or adopts children it already created, and records the links as trusted `epic-child` and `epic-children` comments; once a run completes, a rerun creates nothing.
+Each new child starts as ready-for-human and moves to ready-for-agent only after its `epic-child` link is posted, so an interrupted run leaves no unlinked child that an agent could route, claim or open alone; the rerun adopts that child and finishes it.
 The epic issue's own lane is the epic branch, and each child lands on it as commits under a child claim that carries the epic lane's nonce.
 `operate next-state` on the epic routes the first unfinished child to the builder, then its commit range to the reviewer, so each review judges only that child's range.
 A `request-changes` range verdict sends the child to repair on the same branch, with no push and no CI run.

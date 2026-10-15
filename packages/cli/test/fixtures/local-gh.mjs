@@ -139,6 +139,15 @@ else if (endpoint?.startsWith("repos/owner/repo/commits/")) {
       );
       process.exit(1);
     }
+    if (
+      state.failEpicChildLink &&
+      input.body.includes("agent-pipeline:epic-child:")
+    ) {
+      state.failEpicChildLink = false;
+      save();
+      process.stderr.write("503 deliberately interrupted epic-child link\n");
+      process.exit(1);
+    }
     const comment = {
       id: ++state.sequence,
       body: input.body,
@@ -163,10 +172,11 @@ else if (endpoint?.startsWith("repos/owner/repo/commits/")) {
     body: input.body,
     state: "open",
     labels: input.labels ?? [],
+    user: { login: state.actor },
   };
   state.issues[String(number)] = issue;
   save();
-  emit({ ...issue, user: { login: state.actor } });
+  emit(issue);
 } else if (/\/issues\/\d+\/labels/.test(endpoint ?? "")) {
   const number = /\/issues\/(\d+)/.exec(endpoint)[1];
   const issue = state.issues[number];
@@ -186,13 +196,13 @@ else if (endpoint?.startsWith("repos/owner/repo/commits/")) {
   emit(
     pr
       ? { ...prJson(pr), pull_request: {} }
-      : { ...state.issues[number], user: { login: "operator" } },
+      : { user: { login: "operator" }, ...state.issues[number] },
   );
 } else if (endpoint?.includes("/issues?")) {
   emit([
     Object.values(state.issues).map((issue) => ({
-      ...issue,
       user: { login: "operator" },
+      ...issue,
     })),
   ]);
 } else if (/\/pulls\/\d+\/commits/.test(endpoint ?? "")) {

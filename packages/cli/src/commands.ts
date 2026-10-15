@@ -1896,6 +1896,7 @@ async function commandEpicMaterialize(
   const order = epicTaskOrder(validatedEpicContent(plan.artifact));
   const existing = new Map<string, number>();
   const adoptable = new Map<string, number>();
+  const childLabels = new Map<number, readonly string[]>();
   for (const resource of await githubAdapter.listOpenIssueResources()) {
     if (
       resource.isPullRequest ||
@@ -1918,6 +1919,7 @@ async function commandEpicMaterialize(
       );
       if (task !== undefined && !adoptable.has(task.id)) {
         adoptable.set(task.id, resource.number);
+        childLabels.set(resource.number, resource.labels);
       }
       continue;
     }
@@ -1941,6 +1943,7 @@ async function commandEpicMaterialize(
       );
     }
     existing.set(link.taskId, resource.number);
+    childLabels.set(resource.number, resource.labels);
   }
   const unknown = [...existing.keys()].filter(
     (taskId) => !order.some((task) => task.id === taskId),
@@ -1972,14 +1975,18 @@ async function commandEpicMaterialize(
   for (const [index, task] of order.entries()) {
     const entry = plannedChildren[index]!;
     let issue = entry.issue;
+    let labels = issue === undefined ? [] : childLabels.get(issue)!;
     if (issue === undefined) {
-      issue = (
-        await githubAdapter.createIssue({
-          title: task.title,
-          body: epicChildBody(epic, planDigest, task),
-          labels: ["status:ready-for-agent"],
-        })
-      ).number;
+      // Every child guard keys on the epic-child link, so a child stays with
+      // a human until its link exists; an interrupted run never leaves an
+      // unlinked child an agent could route, claim, or open alone.
+      const child = await githubAdapter.createIssue({
+        title: task.title,
+        body: epicChildBody(epic, planDigest, task),
+        labels: ["status:ready-for-human"],
+      });
+      issue = child.number;
+      labels = child.labels;
       created.push(issue);
     }
     if (!entry.linked) {
@@ -1999,6 +2006,13 @@ async function commandEpicMaterialize(
           }),
         ),
         actor,
+      );
+    }
+    if (stateFromLabels(labels) === "ready-for-human") {
+      await githubAdapter.transitionStatusLabel(
+        issue,
+        labels,
+        "status:ready-for-agent",
       );
     }
     children.push({ taskId: task.id, issue });

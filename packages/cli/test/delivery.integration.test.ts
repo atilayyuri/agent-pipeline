@@ -2990,6 +2990,45 @@ describe("real CLI epic assembly", () => {
     }
   }, 180_000);
 
+  it("keeps a child it could not link with a human and finishes it on the rerun", async () => {
+    const f = await epicFixture();
+    const planDigest = await f.approvePlan(plan);
+    await f.as("human");
+    await f.update({ failEpicChildLink: true });
+    expect(f.cli("epic", "materialize", "--epic", "9")).toMatchObject({
+      ok: false,
+    });
+    expect(await f.labels(10)).toEqual(["status:ready-for-human"]);
+    expect(f.next(10).data).toMatchObject({
+      next: null,
+      stop: "waiting on a human",
+    });
+    await f.as("builder");
+    expect(
+      f.cli("claim", "acquire", "--issue", "10", "--lane-nonce", nonce),
+    ).toMatchObject({ ok: false });
+
+    await f.as("human");
+    expect(f.cli("epic", "materialize", "--epic", "9")).toMatchObject({
+      ok: true,
+      data: {
+        planDigest,
+        children: [
+          { taskId: "first", issue: 10 },
+          { taskId: "second", issue: 11 },
+        ],
+        created: [11],
+      },
+    });
+    for (const issue of [10, 11]) {
+      expect(await f.labels(issue)).toEqual(["status:ready-for-agent"]);
+      expect(f.next(issue).data).toMatchObject({
+        next: null,
+        stop: "child of epic #9; it lands inside the epic lane",
+      });
+    }
+  }, 180_000);
+
   it("refuses an out-of-order chain and a child bound to a superseded plan", async () => {
     const f = await epicFixture();
     await f.approvePlan(plan);

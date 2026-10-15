@@ -3029,6 +3029,43 @@ describe("real CLI epic assembly", () => {
     }
   }, 180_000);
 
+  it("refuses to recreate a child closed by hand until it is reopened", async () => {
+    const f = await epicFixture();
+    await f.approvePlan(plan);
+    await f.as("human");
+    expect(f.cli("epic", "materialize", "--epic", "9")).toMatchObject({
+      ok: true,
+    });
+    const issues = async () =>
+      (
+        JSON.parse(await readFile(f.statePath, "utf8")) as {
+          issues: Record<string, Record<string, unknown>>;
+        }
+      ).issues;
+    const setState = async (issue: string, state: string) => {
+      const current = await issues();
+      await f.update({
+        issues: { ...current, [issue]: { ...current[issue], state } },
+      });
+    };
+    const count = Object.keys(await issues()).length;
+    await setState("10", "closed");
+    for (const dryRun of [["--dry-run"], []]) {
+      expect(
+        f.cli("epic", "materialize", "--epic", "9", ...dryRun),
+      ).toMatchObject({
+        code: "BLOCKED",
+        data: { epic: 9, children: [{ taskId: "first", issue: 10 }] },
+      });
+    }
+    expect(Object.keys(await issues())).toHaveLength(count);
+    await setState("10", "open");
+    expect(f.cli("epic", "materialize", "--epic", "9")).toMatchObject({
+      ok: true,
+      data: { created: [], idempotent: true },
+    });
+  }, 180_000);
+
   it("refuses an out-of-order chain and a child bound to a superseded plan", async () => {
     const f = await epicFixture();
     await f.approvePlan(plan);

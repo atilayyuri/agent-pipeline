@@ -25,6 +25,7 @@ import {
   encodeArtifact,
   evidenceDigest,
   stableJson,
+  type BuildRecord,
   type BuildReviewVerdict,
   type VerificationEvidence,
 } from "./artifacts.js";
@@ -3018,6 +3019,10 @@ async function commandBuildOpenPr(
   ]);
   const issueNumber = integerOption(parsed, "issue");
   const laneNonce = requiredOption(parsed, "lane-nonce");
+  const title = requiredOption(parsed, "title");
+  const summary = requiredOption(parsed, "body");
+  const deviations = requiredOption(parsed, "deviations");
+  assertPullRequestContract(title, summary, deviations);
   const ready = await assertBuildReady(commandContext, issueNumber, laneNonce);
   const evidence = await readEvidenceFile(commandContext, parsed);
   const files = await commandContext.git.changedFiles(
@@ -3059,8 +3064,15 @@ async function commandBuildOpenPr(
   const request = {
     head: ready.branch,
     base: ready.policy.refName,
-    title: requiredOption(parsed, "title"),
-    body: `${requiredOption(parsed, "body")}\n\n## Deviations\n\n${requiredOption(parsed, "deviations")}\n\nCloses #${issueNumber}\n\n${encodeArtifact("build-record", build)}`,
+    title,
+    body: pullRequestBody({
+      issue: issueNumber,
+      summary,
+      deviations,
+      evidence,
+      baseSha: ready.policy.commitSha,
+      build,
+    }),
     draft: booleanOption(parsed, "draft"),
   };
   await assertPolicyCurrent(ready.github, ready.policy);
@@ -3115,6 +3127,83 @@ async function commandBuildOpenPr(
     sha: live.headSha,
     evidenceDigest: evidence.digest,
   });
+}
+
+// The title and deviations rules mirror .github/workflows/reusable-pr-policy.yml,
+// which target repositories install as their pull request policy.
+const CONVENTIONAL_TITLE =
+  /^(?:feat|fix|docs|refactor|perf|test|build|ci|chore|revert)(?:\([a-z0-9][a-z0-9._/-]*\))?!?: .{3,}$/;
+
+export function assertPullRequestContract(
+  title: string,
+  summary: string,
+  deviations: string,
+): void {
+  if (!CONVENTIONAL_TITLE.test(title)) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      'Pull request title must use Conventional Commits syntax, such as "fix(cli): reject an empty body"',
+    );
+  }
+  if (summary.trim() === "") {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "Pull request body must not be empty",
+    );
+  }
+  const disclosed = deviations.trim();
+  if (
+    disclosed !== "None." &&
+    !(
+      /^-\s+.+/im.test(disclosed) &&
+      /^\s*Reason:\s+\S/im.test(disclosed) &&
+      /^\s*Impact:\s+\S/im.test(disclosed)
+    )
+  ) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      'Deviations must be "None." or a bullet list whose entries include "Reason:" and "Impact:" lines',
+    );
+  }
+}
+
+// The policy counts every line that starts with "## " as a section and drops
+// everything inside HTML comments, so builder text may contain neither.
+function builderSection(text: string): string {
+  return text.trim().replace(/^## /gm, "### ").replaceAll("<!--", "&lt;!--");
+}
+
+export function pullRequestBody(input: {
+  issue: number;
+  summary: string;
+  deviations: string;
+  evidence: VerificationEvidence;
+  baseSha: string;
+  build: BuildRecord;
+}): string {
+  const { evidence } = input;
+  const commands =
+    evidence.commands.length === 0
+      ? ["- No verification commands are configured."]
+      : evidence.commands.map(
+          (command) => `- \`${command.name}\`: \`${command.argv.join(" ")}\``,
+        );
+  return [
+    "## Summary",
+    builderSection(input.summary),
+    "## Issue contract",
+    `Closes #${input.issue}`,
+    "## Verification",
+    [`Verified at head \`${evidence.sha}\`:`, "", ...commands].join("\n"),
+    "## Deviations",
+    builderSection(input.deviations),
+    "## Evidence",
+    [
+      `Verification evidence \`${evidence.digest}\` binds head \`${evidence.sha}\`.`,
+      `Review range: \`${input.baseSha}..${evidence.sha}\`.`,
+    ].join("\n"),
+    encodeArtifact("build-record", input.build),
+  ].join("\n\n");
 }
 
 function withoutArtifactMarkers(body: string): string {

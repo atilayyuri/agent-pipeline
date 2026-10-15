@@ -412,7 +412,7 @@ describe("real CLI local delivery", () => {
         "--evidence",
         String(verified.data.output),
         "--title",
-        "Change",
+        "feat: change the file",
         "--body",
         "Implementation",
         "--deviations",
@@ -533,7 +533,7 @@ describe("real CLI local delivery", () => {
         "--evidence",
         String(verified.data.output),
         "--title",
-        "Change",
+        "feat: change the file",
         "--body",
         "Implementation",
         "--deviations",
@@ -1056,7 +1056,7 @@ invoke('build','commit','--issue',issue,'--lane-nonce',lane,
 const evidence = invoke('verify','commands','--issue',issue,'--lane-nonce',lane);
 invoke('build','push','--issue',issue,'--lane-nonce',lane);
 invoke('build','open-pr','--issue',issue,'--lane-nonce',lane,
-  '--evidence',evidence.data.output,'--title','Resume managed builder work',
+  '--evidence',evidence.data.output,'--title','feat: resume managed builder work',
   '--body','Publishes retained scoped work.','--deviations','None.');
 process.stdout.write('{"result":"published"}\\n');
 `,
@@ -1141,7 +1141,7 @@ process.stdout.write('{"result":"published"}\\n');
     expect(pr).toMatchObject({
       headSha: head,
       state: "open",
-      title: "Resume managed builder work",
+      title: "feat: resume managed builder work",
     });
     expect(state.actor).toBe("builder");
     expect(verificationComment.user.login).toBe("builder");
@@ -1246,7 +1246,7 @@ process.stdout.write('{"result":"published"}\\n');
         "--evidence",
         String(evidence.data.output),
         "--title",
-        "Remaining lane",
+        "feat: finish the remaining lane",
         "--body",
         "Implementation",
         "--deviations",
@@ -1987,7 +1987,7 @@ process.stdout.write('{"result":"published"}\\n');
         "--evidence",
         evidence,
         "--title",
-        "Change",
+        "feat: change the file",
         "--body",
         "Implementation",
         "--deviations",
@@ -2103,7 +2103,7 @@ process.stdout.write('{"result":"published"}\\n');
       "--evidence",
       evidence,
       "--title",
-      "Change",
+      "feat: change the file",
       "--body",
       "Work",
       "--deviations",

@@ -801,6 +801,90 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     );
   });
 
+  it.each([
+    { end: "finishes", stop: undefined, reason: "stage-executed" },
+    { end: "hits the lane deadline", stop: "deadline", reason: "lane-timeout" },
+    {
+      end: "is cancelled by the operator",
+      stop: "operator",
+      reason: "cancelled",
+    },
+  ] as const)(
+    "removes the read-only stage checkout when the review $end",
+    async ({ stop, reason }) => {
+      const { root, dependencies, log } = await fixture({
+        review: true,
+        ...(stop === undefined ? {} : { delay: 30_000 }),
+      });
+      await writeFile(path.join(root, ".git/1-builder"), "already published");
+      const onStart = (fire: () => void) => {
+        const poll = setInterval(() => {
+          if (
+            existsSync(log) &&
+            readFileSync(log, "utf8").includes('"event":"start"')
+          ) {
+            clearInterval(poll);
+            fire();
+          }
+        }, 20);
+        return () => clearInterval(poll);
+      };
+      if (stop === "deadline") dependencies.laneDeadline = onStart;
+      const operator = new AbortController();
+      let stopPolling = () => {};
+      if (stop === "operator") {
+        dependencies.signal = operator.signal;
+        stopPolling = onStart(() => operator.abort());
+      }
+      const report = await runAgentStage(
+        {
+          role: "reviewer",
+          pr: 101,
+          runtime: "claude",
+          ...(stop === "operator" ? { signal: operator.signal } : {}),
+        },
+        dependencies,
+      ).finally(stopPolling);
+      expect(report.observation.reason).toBe(reason);
+      const tree = report.observation.worktrees[0]!;
+      expect(tree).toContain("reviewer-1-");
+      expect(existsSync(tree)).toBe(false);
+      expect(
+        existsSync(path.join(root, ".git", "worktrees", path.basename(tree))),
+      ).toBe(false);
+      const listed = await runner.run({
+        command: "git",
+        args: ["worktree", "list", "--porcelain"],
+        cwd: root,
+      });
+      expect(listed.stdout.match(/^worktree /gm)).toHaveLength(1);
+    },
+  );
+
+  it("keeps the stage outcome when removing its read-only checkout fails", async () => {
+    const { root, dependencies } = await fixture({ review: true });
+    await writeFile(path.join(root, ".git/1-builder"), "already published");
+    dependencies.gitRunner = () => ({
+      run: (request) =>
+        request.args?.includes("remove")
+          ? Promise.resolve({
+              exitCode: 128,
+              stdout: "",
+              stderr: "fatal: cannot remove\n",
+              signal: null,
+              timedOut: false,
+            })
+          : runner.run(request),
+    });
+    const report = await runAgentStage(
+      { role: "reviewer", pr: 101, runtime: "claude" },
+      dependencies,
+    );
+    expect(report.execution).toBe("completed");
+    expect(report.observation.reason).toBe("stage-executed");
+    expect(existsSync(report.observation.worktrees[0]!)).toBe(true);
+  });
+
   it("heals an existing PR with only healer credentials and no builder checkout", async () => {
     const { dependencies, calls } = await fixture();
     const base = await runner.run({

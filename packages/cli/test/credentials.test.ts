@@ -573,6 +573,30 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
     ).toThrow("Resolve an explicit role credential");
   });
 
+  it("reports a network failure during identity verification as retryable, not as a bad credential", async () => {
+    const credential = resolveRoleCredential("builder", config, environment);
+    const failure = async (stderr: string) => {
+      const error: unknown = await validateRoleCredential(
+        new FakeProcessRunner([result("", 1, stderr)]),
+        credential,
+        "/repo",
+      ).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(OutcomeError);
+      return (error as OutcomeError).outcome;
+    };
+    const network = await failure(
+      'Get "https://api.github.com/user": net/http: TLS handshake timeout',
+    );
+    expect(network).toMatchObject({ code: "TRANSIENT", retryable: true });
+    expect(network.data).toEqual({
+      detail:
+        'Get "https://api.github.com/user": net/http: TLS handshake timeout',
+    });
+    const rejected = await failure("gh: Bad credentials (HTTP 401)");
+    expect(rejected).toMatchObject({ code: "UNAUTHORIZED", retryable: false });
+    expect(rejected.message).toContain("PIPELINE_BUILDER_TOKEN");
+  });
+
   it("verifies the expected GitHub actor case-insensitively with the assigned token", async () => {
     const runner = new FakeProcessRunner([result('{"login":"REVIEWER"}')]);
     const credential = resolveRoleCredential("reviewer", config, environment);

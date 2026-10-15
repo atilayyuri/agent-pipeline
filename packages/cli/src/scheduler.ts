@@ -823,9 +823,10 @@ async function runLane(
     options.timeoutMs ?? 60 * 60_000,
   );
   const originalExecute = dependencies.execute;
-  // Stage checkouts must still be removed after the lane deadline or a
-  // cancellation aborts laneSignal.
-  const cleanupDependencies = dependencies;
+  // Stage checkouts must still be removed after the lane deadline or an
+  // operator cancellation, so their removal runs without any abort signal.
+  const cleanupDependencies = { ...dependencies };
+  delete cleanupDependencies.signal;
   const stageWorktrees: Array<{ path: string; role: WorkerRole }> = [];
   const laneSignal =
     options.signal === undefined

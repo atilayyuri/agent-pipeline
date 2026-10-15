@@ -802,34 +802,49 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
   });
 
   it.each([
-    { end: "finishes", delay: undefined, reason: "stage-executed" },
-    { end: "hits the lane deadline", delay: 30_000, reason: "lane-timeout" },
-  ])(
+    { end: "finishes", stop: undefined, reason: "stage-executed" },
+    { end: "hits the lane deadline", stop: "deadline", reason: "lane-timeout" },
+    {
+      end: "is cancelled by the operator",
+      stop: "operator",
+      reason: "cancelled",
+    },
+  ] as const)(
     "removes the read-only stage checkout when the review $end",
-    async ({ delay, reason }) => {
+    async ({ stop, reason }) => {
       const { root, dependencies, log } = await fixture({
         review: true,
-        ...(delay === undefined ? {} : { delay }),
+        ...(stop === undefined ? {} : { delay: 30_000 }),
       });
       await writeFile(path.join(root, ".git/1-builder"), "already published");
-      if (delay !== undefined) {
-        dependencies.laneDeadline = (expire) => {
-          const poll = setInterval(() => {
-            if (
-              existsSync(log) &&
-              readFileSync(log, "utf8").includes('"event":"start"')
-            ) {
-              clearInterval(poll);
-              expire();
-            }
-          }, 20);
-          return () => clearInterval(poll);
-        };
+      const onStart = (fire: () => void) => {
+        const poll = setInterval(() => {
+          if (
+            existsSync(log) &&
+            readFileSync(log, "utf8").includes('"event":"start"')
+          ) {
+            clearInterval(poll);
+            fire();
+          }
+        }, 20);
+        return () => clearInterval(poll);
+      };
+      if (stop === "deadline") dependencies.laneDeadline = onStart;
+      const operator = new AbortController();
+      let stopPolling = () => {};
+      if (stop === "operator") {
+        dependencies.signal = operator.signal;
+        stopPolling = onStart(() => operator.abort());
       }
       const report = await runAgentStage(
-        { role: "reviewer", pr: 101, runtime: "claude" },
+        {
+          role: "reviewer",
+          pr: 101,
+          runtime: "claude",
+          ...(stop === "operator" ? { signal: operator.signal } : {}),
+        },
         dependencies,
-      );
+      ).finally(stopPolling);
       expect(report.observation.reason).toBe(reason);
       const tree = report.observation.worktrees[0]!;
       expect(tree).toContain("reviewer-1-");

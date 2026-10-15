@@ -14,6 +14,9 @@ describe("tier-scoped review context", () => {
       expect(rubric).toContain("acceptance criteria");
       expect(rubric).toContain("every disclosed deviation");
       expect(rubric).toContain("request-changes");
+      expect(rubric).toContain("critical, high, medium, or low");
+      expect(rubric).toContain("the file and line at the reviewed head SHA");
+      expect(rubric).toContain("a CI check or a manual check");
     }
   });
 

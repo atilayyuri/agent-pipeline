@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { NodeProcessRunner } from "../src/process.js";
 import {
   operateRun,
@@ -217,7 +217,7 @@ if (role === 'builder' && issue === ${options.commit ?? -1}) {
       return success("checked");
     },
   };
-  return { root, dependencies, calls, log };
+  return { root, dependencies, calls, log, baseSha };
 }
 
 describe("bounded managed scheduling with real git worktrees and workers", () => {
@@ -577,20 +577,309 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     expect(terminal.lanes[0]?.status).toBe("completed");
   });
 
-  it("cancels the active worker on an uncertain renewal and never retries it", async () => {
-    // The worker outlives several renewal intervals after cancellation.
-    const { dependencies, calls } = await fixture({
-      delay: 5_000,
-      cancelDelay: 400,
-    });
+  it("retries a transient renewal while the claim remains live", async () => {
+    const { dependencies, calls } = await fixture({ delay: 1_200 });
     const execute = dependencies.execute;
     let renewals = 0;
     dependencies.execute = (argv, scope) => {
+      if (argv[0] === "claim" && argv[1] === "acquire") {
+        return Promise.resolve(
+          success("claim", {
+            claim: {
+              laneNonce: argv[argv.indexOf("--lane-nonce") + 1],
+              expiresAt: new Date(Date.now() + 10_000).toISOString(),
+            },
+          }),
+        );
+      }
       if (argv[0] === "claim" && argv[1] === "renew") {
         renewals += 1;
-        return Promise.resolve(
-          new OutcomeError("UNKNOWN", "Uncertain claim renewal").outcome,
+        if (renewals <= 2) {
+          expect(scope.signal?.aborted).toBe(false);
+          return Promise.resolve(
+            new OutcomeError("TRANSIENT", "GitHub is briefly unreachable")
+              .outcome,
+          );
+        }
+      }
+      return execute(argv, scope);
+    };
+    const result = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    expect(result.lanes[0]?.reason).toBe("done");
+    expect(result.lanes[0]?.workers[0]?.cancelled).toBe(false);
+    expect(renewals).toBeGreaterThanOrEqual(3);
+    expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(1);
+  });
+
+  it.each(["completion", "setup failure"] as const)(
+    "does not re-arm claim expiry after worker %s with an in-flight renewal",
+    async (ending) => {
+      const { dependencies, calls } = await fixture();
+      const execute = dependencies.execute;
+      const workerEnvironment = dependencies.workerEnvironment;
+      const clearIntervalNormally = clearInterval;
+      const setTimerNormally = setTimeout;
+      const expiryTimers = new Set<ReturnType<typeof setTimeout>>();
+      const setTimer = vi
+        .spyOn(globalThis, "setTimeout")
+        .mockImplementation((...args: Parameters<typeof setTimeout>) => {
+          const timer = setTimerNormally(...args);
+          const [, ms] = args;
+          if (ms !== undefined && ms > 30_000 && ms <= 60_000) {
+            expiryTimers.add(timer);
+          }
+          return timer;
+        });
+      const clearTimer = vi.spyOn(globalThis, "clearTimeout");
+      let finishRenewal: (() => void) | undefined;
+      let markRenewalStarted: (() => void) | undefined;
+      const renewalStarted = new Promise<void>((resolve) => {
+        markRenewalStarted = resolve;
+      });
+      // Complete renewal only after teardown stops its interval.
+      const stopInterval = vi
+        .spyOn(globalThis, "clearInterval")
+        .mockImplementation((timer) => {
+          clearIntervalNormally(timer);
+          finishRenewal?.();
+        });
+      let renewals = 0;
+      let expiryTimersDuringReadBack: number | undefined;
+      dependencies.workerEnvironment = async (role) => {
+        await renewalStarted;
+        if (ending === "setup failure") {
+          throw new OutcomeError("CONFIG_INVALID", "Worker setup failed");
+        }
+        return workerEnvironment(role);
+      };
+      dependencies.execute = (argv, scope) => {
+        if (
+          argv[0] === "claim" &&
+          (argv[1] === "acquire" || argv[1] === "renew")
+        ) {
+          const renewedClaim = () =>
+            success("claim", {
+              claim: {
+                laneNonce: argv[argv.indexOf("--lane-nonce") + 1],
+                expiresAt: new Date(Date.now() + 60_000).toISOString(),
+              },
+            });
+          if (argv[1] === "acquire") {
+            return Promise.resolve(renewedClaim());
+          }
+          renewals += 1;
+          return new Promise((resolve) => {
+            finishRenewal = () => resolve(renewedClaim());
+            markRenewalStarted?.();
+          });
+        }
+        if (argv[0] === "operate" && renewals > 0) {
+          expiryTimersDuringReadBack = [...expiryTimers].filter(
+            (timer) =>
+              !clearTimer.mock.calls.some(([cleared]) => cleared === timer),
+          ).length;
+        }
+        return execute(argv, scope);
+      };
+      try {
+        const result = await operateRun(
+          { issues: [1], runtime: "claude" },
+          dependencies,
         );
+        expect(result.lanes[0]?.reason).toBe(
+          ending === "completion" ? "done" : "CONFIG_INVALID",
+        );
+        expect(renewals).toBe(1);
+        expect(expiryTimers.size).toBe(1);
+        for (const timer of expiryTimers) {
+          expect(clearTimer).toHaveBeenCalledWith(timer);
+        }
+        if (ending === "completion") {
+          expect(expiryTimersDuringReadBack).toBe(0);
+          expect(result.lanes[0]?.workers[0]?.cancelled).toBe(false);
+        }
+        expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(
+          1,
+        );
+      } finally {
+        for (const timer of expiryTimers) clearTimeout(timer);
+        setTimer.mockRestore();
+        clearTimer.mockRestore();
+        stopInterval.mockRestore();
+      }
+    },
+  );
+
+  it.each(["UNKNOWN", "STALE", "CONFLICT"] as const)(
+    "cancels the active worker on a %s renewal and reports its error",
+    async (code) => {
+      // The worker outlives several renewal intervals after cancellation.
+      const { dependencies, calls } = await fixture({
+        delay: 5_000,
+        cancelDelay: 400,
+      });
+      const execute = dependencies.execute;
+      let renewals = 0;
+      dependencies.execute = (argv, scope) => {
+        if (argv[0] === "claim" && argv[1] === "renew") {
+          renewals += 1;
+          return Promise.resolve(
+            new OutcomeError(code, "Claim renewal failed", {
+              operation: "claim renew",
+            }).outcome,
+          );
+        }
+        return execute(argv, scope);
+      };
+      const result = await operateRun(
+        { issues: [1], runtime: "claude" },
+        dependencies,
+      );
+      expect(result.lanes[0]?.reason).toBe("claim-renewal-failed");
+      expect(result.lanes[0]?.workers[0]?.cancelled).toBe(true);
+      expect(result.lanes[0]?.error).toMatchObject({
+        code,
+        message: "Claim renewal failed",
+        data: { operation: "claim renew" },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(renewals).toBe(1);
+      expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(
+        1,
+      );
+    },
+  );
+
+  it.each(["lane", "child"] as const)(
+    "cancels before the %s claim's safety deadline when another retry cannot fit",
+    async (target) => {
+      const { dependencies, calls, baseSha } = await fixture({
+        delay: 5_000,
+        cancelDelay: 100,
+      });
+      dependencies.claimRenewalMs = 1_000;
+      const execute = dependencies.execute;
+      let renewalAttempts = 0;
+      let expiresAt = 0;
+      let abortedAt = 0;
+      const lastRenewalError = new OutcomeError(
+        "TRANSIENT",
+        "GitHub remains unreachable",
+        { operation: "claim renew" },
+      ).outcome;
+      dependencies.execute = (argv, scope) => {
+        if (target === "child" && argv[0] === "operate") {
+          return Promise.resolve(
+            success("route", {
+              kind: "issue",
+              number: 1,
+              next: "builder",
+              stop: null,
+              policySha: baseSha,
+              epic: 1,
+              child: 2,
+              childBase: baseSha,
+            }),
+          );
+        }
+        const issue = Number(argv[argv.indexOf("--issue") + 1]);
+        const expiringClaim = target === "lane" ? 1 : 2;
+        if (
+          argv[0] === "claim" &&
+          argv[1] === "acquire" &&
+          issue === expiringClaim
+        ) {
+          expiresAt = Date.now() + 6_500;
+          return Promise.resolve(
+            success("claim", {
+              claim: {
+                laneNonce: argv[argv.indexOf("--lane-nonce") + 1],
+                expiresAt: new Date(expiresAt).toISOString(),
+              },
+            }),
+          );
+        }
+        if (
+          argv[0] === "claim" &&
+          argv[1] === "renew" &&
+          issue === expiringClaim
+        ) {
+          renewalAttempts += 1;
+          scope.signal?.addEventListener(
+            "abort",
+            () => {
+              abortedAt = Date.now();
+            },
+            { once: true },
+          );
+          return Promise.resolve(lastRenewalError);
+        }
+        return execute(argv, scope);
+      };
+      const result = await operateRun(
+        { issues: [1], runtime: "claude" },
+        dependencies,
+      );
+      expect(result.lanes[0]?.reason).toBe("claim-renewal-failed");
+      expect(result.lanes[0]?.workers[0]?.cancelled).toBe(true);
+      expect(result.lanes[0]?.error).toMatchObject({
+        code: "STALE",
+        message: "Claim renewal could not complete safely before lease expiry",
+        data: { lastRenewalError },
+      });
+      expect(renewalAttempts).toBe(1);
+      expect(abortedAt).toBeGreaterThan(0);
+      expect(abortedAt).toBeLessThan(expiresAt - 5_000);
+      expect(Date.now()).toBeLessThan(expiresAt);
+      if (target === "child") {
+        expect(calls.filter((call) => call.argv[1] === "renew").length).toBe(1);
+      }
+      expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(
+        target === "child" ? 2 : 1,
+      );
+    },
+  );
+
+  it("cancels before claim expiry even while a renewal is still in flight", async () => {
+    const { dependencies, calls } = await fixture({ delay: 5_000 });
+    const execute = dependencies.execute;
+    let renewalAttempts = 0;
+    let interrupted = false;
+    let expiresAt = 0;
+    let abortedAt = 0;
+    dependencies.execute = (argv, scope) => {
+      if (argv[0] === "claim" && argv[1] === "acquire") {
+        expiresAt = Date.now() + 6_000;
+        return Promise.resolve(
+          success("claim", {
+            claim: {
+              laneNonce: argv[argv.indexOf("--lane-nonce") + 1],
+              expiresAt: new Date(expiresAt).toISOString(),
+            },
+          }),
+        );
+      }
+      if (argv[0] === "claim" && argv[1] === "renew") {
+        renewalAttempts += 1;
+        const signal = scope.signal;
+        if (signal === undefined)
+          throw new Error("Renewal must be cancellable");
+        return new Promise((resolve) => {
+          signal.addEventListener(
+            "abort",
+            () => {
+              interrupted = true;
+              abortedAt = Date.now();
+              resolve(
+                new OutcomeError("TRANSIENT", "Renewal interrupted").outcome,
+              );
+            },
+            { once: true },
+          );
+        });
       }
       return execute(argv, scope);
     };
@@ -600,8 +889,52 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     );
     expect(result.lanes[0]?.reason).toBe("claim-renewal-failed");
     expect(result.lanes[0]?.workers[0]?.cancelled).toBe(true);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(renewals).toBe(1);
+    expect(result.lanes[0]?.error).toMatchObject({
+      code: "STALE",
+      message: "Claim renewal could not complete safely before lease expiry",
+    });
+    expect(renewalAttempts).toBe(1);
+    expect(interrupted).toBe(true);
+    expect(abortedAt).toBeGreaterThanOrEqual(expiresAt - 5_000);
+    expect(abortedAt).toBeLessThan(expiresAt - 4_000);
+    expect(Date.now()).toBeLessThan(expiresAt);
+    expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(1);
+  });
+
+  it("preserves the renewal diagnosis when GitHub read-back also fails", async () => {
+    const { dependencies, calls } = await fixture({ delay: 5_000 });
+    const execute = dependencies.execute;
+    const renewalError = new OutcomeError(
+      "CONFLICT",
+      "Another lane holds the claim",
+      { operation: "claim renew" },
+    ).outcome;
+    const followUpError = new OutcomeError(
+      "TRANSIENT",
+      "GitHub read-back also failed",
+    ).outcome;
+    let failed = false;
+    dependencies.execute = (argv, scope) => {
+      if (argv[0] === "claim" && argv[1] === "renew") {
+        failed = true;
+        return Promise.resolve(renewalError);
+      }
+      if (argv[0] === "operate" && failed) {
+        return Promise.resolve(followUpError);
+      }
+      return execute(argv, scope);
+    };
+    const result = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    expect(result.lanes[0]?.reason).toBe("claim-renewal-failed");
+    expect(result.lanes[0]?.workers[0]?.cancelled).toBe(true);
+    expect(result.lanes[0]?.error).toEqual({
+      code: renewalError.code,
+      message: renewalError.message,
+      data: { renewalError, followUpError },
+    });
     expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(1);
   });
 

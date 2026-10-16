@@ -47,6 +47,20 @@ Renewal re-reads the winner before writing, refuses lapsed or non-advancing wind
 GitHub comment replacement is not an atomic compare-and-swap; identical simultaneous replacements coalesce, and conflicting read-back reports `UNKNOWN`.
 If simultaneous first renewals post duplicate heartbeat comments, the lowest comment ID is the token's only heartbeat and later duplicates never extend the claim.
 Renew well before expiry.
+A transient GitHub failure during renewal does not stop a running builder while
+there is time to retry safely: the supervisor keeps the worker running and
+retries at the normal renewal cadence. It reserves at least five seconds, or one
+renewal interval if longer, before the earliest held claim's expiry for cancellation.
+A non-transient renewal failure, or insufficient time for another retry before
+that safety deadline, cancels the worker and reports the last renewal error in
+the lane result. Reaching the safety deadline reports `STALE` and retains the
+last failed renewal's code, message, and diagnostics. The deadline stays armed
+even while a renewal request is in flight and covers every held claim, including
+epic children; renewing the epic does not extend a child's lease.
+The deadline stops when the worker step ends, before awaiting any
+in-flight renewal or reading its next route.
+If GitHub read-back also fails after cancellation, the lane still reports
+`claim-renewal-failed` and includes both errors.
 A heartbeat stored outside its window does not extend the claim.
 This covers a GitHub write arriving after the preceding window closes and a GitHub timestamp more than the allowed clock skew from the client timestamp.
 The claim keeps its acquisition window and lapses when that window closes, so status, release, and takeover keep working.

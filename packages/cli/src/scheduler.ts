@@ -38,6 +38,7 @@ import {
   type BuildReviewVerdict,
 } from "./artifacts.js";
 import { GitAdapter } from "./git.js";
+import type { RetryStageUpdate } from "./retry-budget.js";
 
 export const maximumConcurrency = 8;
 const GIT_DIAGNOSTIC_TAIL_CHARACTERS = 2_048;
@@ -87,6 +88,7 @@ export interface SchedulerDependencies extends RuntimeDependencies {
   cwd: string;
   repo: string;
   execute: (argv: readonly string[], scope: SchedulerScope) => Promise<Outcome>;
+  retryStage: (update: RetryStageUpdate) => Promise<void>;
   claimRenewalMs?: number;
   gitRunner?: (role: WorkerRole) => ProcessRunner;
   signal?: AbortSignal;
@@ -112,6 +114,7 @@ export interface LaneReport {
   commit?: { before: string; after: string };
   pullRequest?: { number: number; before?: string; after: string };
   claimRelease?: string;
+  phase?: "needs-operator";
   error?: { code: string; message: string; data?: unknown };
   observed?: {
     next: WorkerRole | null;
@@ -271,6 +274,28 @@ function sha(value: unknown): value is string {
 
 function reason(error: unknown): string {
   return error instanceof OutcomeError ? error.outcome.code : "INTERNAL";
+}
+
+function machineryCode(code: string): boolean {
+  return [
+    "TRANSIENT",
+    "GIT_FAILURE",
+    "GITHUB_FAILURE",
+    "NOT_FOUND",
+    "COMMAND_FAILED",
+    "UNKNOWN",
+    "INTERNAL",
+  ].includes(code);
+}
+
+function machineryOutcome(failure: FailureOutcome): boolean {
+  if (failure.retryable || machineryCode(failure.code)) return true;
+  return (
+    object(failure.data) &&
+    object(failure.data.lastRenewalError) &&
+    typeof failure.data.lastRenewalError.code === "string" &&
+    machineryCode(failure.data.lastRenewalError.code)
+  );
 }
 
 function checked(outcome: Outcome): unknown {
@@ -870,6 +895,23 @@ async function runLane(
   let leaseExpiresAt: number | undefined;
   const childLeases = new Map<number, number>();
   let renewalFailure: FailureOutcome | undefined;
+  let activeStage:
+    Pick<RetryStageUpdate, "issue" | "stageId" | "role"> | undefined;
+  let settlingStage = false;
+  const settleStage = async (
+    status: RetryStageUpdate["status"],
+    code?: string,
+  ) => {
+    if (activeStage === undefined) return;
+    settlingStage = true;
+    await dependencies.retryStage({
+      ...activeStage,
+      status,
+      ...(code === undefined ? {} : { code }),
+    });
+    activeStage = undefined;
+    settlingStage = false;
+  };
   const readRole = options.requestedRole ?? "builder";
   const observe = (route: Route) => {
     report.next = route.next;
@@ -879,6 +921,15 @@ async function runLane(
       ...(route.pr === undefined ? {} : { pr: route.pr }),
       ...(route.headSha === undefined ? {} : { headSha: route.headSha }),
     };
+    if (
+      [
+        "repair-budget-spent",
+        "machinery-budget-spent",
+        "retry-budget-unreadable",
+      ].includes(route.stop ?? "")
+    ) {
+      report.phase = "needs-operator";
+    }
   };
   try {
     let route =
@@ -924,6 +975,7 @@ async function runLane(
         report.reason = "lane-timeout";
         return report;
       }
+      activeStage = { issue, stageId: randomUUID(), role: route.next };
       metadata ??= await laneWorktree(dependencies, context, route);
       if (route.branch !== undefined && route.branch !== metadata.branch) {
         throw new OutcomeError(
@@ -1027,6 +1079,7 @@ async function runLane(
             .startsWith("..") ||
           prepared.diffFile !== path.join(prepared.directory, "review.patch")
         ) {
+          activeStage = undefined;
           throw new OutcomeError(
             "MALFORMED",
             "Review preparation returned no matching immutable patch",
@@ -1091,6 +1144,7 @@ async function runLane(
       }
       route = beforeWorker;
       if (lease !== undefined) lease = beforeWorker;
+      await dependencies.retryStage({ ...activeStage, status: "running" });
       const controller = new AbortController();
       const signal = AbortSignal.any([controller.signal, laneSignal]);
       let lastRenewalError: FailureOutcome | undefined;
@@ -1383,6 +1437,27 @@ async function runLane(
         if (renewal !== undefined) await renewal;
         report.workers.push(worker);
         report.steps += 1;
+        const failed =
+          worker.cancelled || worker.timedOut || worker.exitCode !== 0;
+        const machineryFailure =
+          deadline.signal.aborted ||
+          (renewalFailure !== undefined && machineryOutcome(renewalFailure)) ||
+          (renewalFailure === undefined &&
+            failed &&
+            !worker.cancelled &&
+            (worker.failure === undefined || machineryCode(worker.failure)));
+        await settleStage(
+          machineryFailure
+            ? "machinery-failed"
+            : failed || renewalFailure !== undefined
+              ? "stopped"
+              : "completed",
+          renewalFailure?.code ??
+            (failed
+              ? (worker.failure ??
+                (worker.timedOut ? "worker-timeout" : "worker-failed"))
+              : undefined),
+        );
         const after = await readRoute(
           { ...dependencies, execute: originalExecute },
           issue,
@@ -1391,6 +1466,11 @@ async function runLane(
         );
         observe(after);
         if (lease !== undefined) lease = after;
+        if (report.phase === "needs-operator") {
+          report.reason = after.stop!;
+          if (renewalFailure !== undefined) report.error = renewalFailure;
+          return report;
+        }
         if (renewalFailure !== undefined) {
           report.reason = "claim-renewal-failed";
           report.error = {
@@ -1498,6 +1578,45 @@ async function runLane(
           ? {}
           : { data: error.outcome.data }),
       };
+    }
+    if (
+      error instanceof OutcomeError &&
+      error.outcome.code === "BLOCKED" &&
+      [
+        "repair-budget-spent",
+        "machinery-budget-spent",
+        "retry-budget-unreadable",
+      ].includes(error.outcome.message)
+    ) {
+      report.reason = error.outcome.message;
+      report.phase = "needs-operator";
+      activeStage = undefined;
+    }
+    if (activeStage !== undefined && !settlingStage) {
+      try {
+        const failure = failureFromUnknown(error);
+        await settleStage(
+          deadline.signal.aborted ||
+            (!options.signal?.aborted && machineryOutcome(failure))
+            ? "machinery-failed"
+            : "stopped",
+          failure.code,
+        );
+      } catch (recordError) {
+        report.reason = "retry-budget-unreadable";
+        report.phase = "needs-operator";
+        report.error = {
+          code: failureFromUnknown(recordError).code,
+          message: "Stage outcome could not be persisted",
+          data: {
+            stageError: failureFromUnknown(error),
+            recordingError: failureFromUnknown(recordError),
+          },
+        };
+      }
+    } else if (settlingStage) {
+      report.reason = "retry-budget-unreadable";
+      report.phase = "needs-operator";
     }
   } finally {
     cancelDeadline();

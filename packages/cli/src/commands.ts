@@ -24,6 +24,7 @@ import {
   RangeVerdictSchema,
   ReleaseAuthorizationSchema,
   ReviewVerdictSchema,
+  RetryResetSchema,
   VerificationEvidenceSchema,
   decodeArtifact,
   digest,
@@ -115,10 +116,21 @@ import {
   resolvePullRequestBasePolicy,
   type TrustedPolicy,
 } from "./policy.js";
-import { OutcomeError, success, type Outcome } from "./outcome.js";
+import {
+  failureFromUnknown,
+  OutcomeError,
+  success,
+  type Outcome,
+} from "./outcome.js";
 import type { ProcessRunner } from "./process.js";
 import { authorizeManagedDirtyResume } from "./managed-dirty-resume.js";
 import { retireMergedLane, type LaneRetirement } from "./lane-retirement.js";
+import {
+  readRetryBudget,
+  retryBudgetStop,
+  retryLaneIssue,
+  type RetryBudget,
+} from "./retry-budget.js";
 
 export interface CommandEnvironment {
   cwd: string;
@@ -763,6 +775,19 @@ async function postCommentRecover(
     }
     if (existing[0] !== undefined) {
       if (existing[0].body === body) return existing[0];
+      const previous = decodeArtifact(existing[0].body, kind);
+      if (
+        (kind === "review-verdict" || kind === "range-verdict") &&
+        previous !== undefined &&
+        "verdict" in previous &&
+        "verdict" in artifact &&
+        previous.verdict !== artifact.verdict
+      ) {
+        throw new OutcomeError(
+          "CONFLICT",
+          "A review decision cannot be overwritten; use a fresh review stage",
+        );
+      }
       return await githubAdapter.updateComment(existing[0].id, body, actor);
     }
   }
@@ -5932,6 +5957,7 @@ async function commandStatus(
   const resource = await githubAdapter.getIssueResource(Number(numberValue));
   if (resource.isPullRequest) {
     const pr = await githubAdapter.getPullRequest(resource.number);
+    const build = decodeArtifact(pr.body, "build-record");
     return success("Pull request status inspected", {
       kind: "pull-request",
       number: pr.number,
@@ -5939,6 +5965,15 @@ async function commandStatus(
       headSha: pr.headSha,
       baseSha: pr.baseSha,
       next: pr.state.toLowerCase() === "open" ? "review" : "stop",
+      ...(build === undefined
+        ? {}
+        : {
+            retryBudget: await readRetryBudget(
+              githubAdapter,
+              build.issue,
+              policy.config,
+            ),
+          }),
     });
   }
   const state = stateFromLabels(resource.labels);
@@ -5947,6 +5982,62 @@ async function commandStatus(
     number: resource.number,
     state,
     allowed: allowedTransitions(state),
+    retryBudget: await readRetryBudget(
+      githubAdapter,
+      resource.number,
+      policy.config,
+    ),
+  });
+}
+
+async function commandRetryReset(
+  commandContext: CommandContext,
+  parsed: ParsedArguments,
+): Promise<Outcome> {
+  rejectUnknownOptions(parsed, ["issue", "reason", "dry-run"]);
+  const issue = integerOption(parsed, "issue");
+  const adapter = await github(commandContext);
+  const policy = await resolveDefaultPolicy(adapter);
+  const actor = await adapter.currentActor();
+  requireRole(actor, policy.config.github.humanApprovers, "human operator");
+  const comments = await adapter.listIssueComments(issue);
+  if (retryLaneIssue(comments, issue, policy.config) !== issue) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "Reset the epic lane, not its child",
+    );
+  }
+  await adapter.getIssue(issue);
+  const parsedReset = RetryResetSchema.safeParse({
+    version: 1,
+    kind: "retry-reset",
+    issue,
+    actor,
+    reason: requiredOption(parsed, "reason"),
+    createdAt: commandContext.clock.now().toISOString(),
+  });
+  if (!parsedReset.success) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "Retry reset requires a nonempty reason",
+      {
+        issues: parsedReset.error.issues,
+      },
+    );
+  }
+  if (booleanOption(parsed, "dry-run"))
+    return planned("Retry budget reset", { artifact: parsedReset.data });
+  await assertPolicyCurrent(adapter, policy);
+  const comment = await postCommentRecover(
+    adapter,
+    issue,
+    encodeArtifact("retry-reset", parsedReset.data),
+    actor,
+  );
+  return success("Lane retry budgets reset", {
+    issue,
+    commentId: comment.id,
+    artifact: parsedReset.data,
   });
 }
 
@@ -6140,6 +6231,7 @@ async function commandOperate(
         number: resource.number,
         issue: resource.number,
       };
+      let retryBudget: Reading<RetryBudget> | undefined;
       const answer = (
         next: NextOperation["next"],
         stop: string | null,
@@ -6153,10 +6245,18 @@ async function commandOperate(
           policySha: policy.commitSha,
           baseSha: policy.commitSha,
           configDigest: policy.configDigest,
+          ...(retryBudget === undefined ? {} : { retryBudget }),
         });
       if (resource.state.toLowerCase() !== "open")
         return answer(null, "issue is closed");
-      const comments = await githubAdapter.listIssueComments(resource.number);
+      let comments: GitHubComment[];
+      try {
+        comments = await githubAdapter.listIssueComments(resource.number);
+      } catch (error) {
+        const failure = failureFromUnknown(error);
+        retryBudget = unreadable(`${failure.code}: ${failure.message}`);
+        return answer(null, "retry-budget-unreadable");
+      }
       const link = linkedEpicChild(comments, policy.config);
       if (link !== undefined) {
         return answer(
@@ -6164,6 +6264,25 @@ async function commandOperate(
           `child of epic #${link.epic}; it lands inside the epic lane`,
         );
       }
+      let prs: GitHubPullRequest[];
+      try {
+        prs = await githubAdapter.listPullRequests("all");
+      } catch (error) {
+        const failure = failureFromUnknown(error);
+        retryBudget = unreadable(`${failure.code}: ${failure.message}`);
+        return answer(null, "retry-budget-unreadable");
+      }
+      retryBudget = await readRetryBudget(
+        githubAdapter,
+        resource.number,
+        policy.config,
+        {
+          comments,
+          pullRequests: prs,
+        },
+      );
+      const budgetStop = retryBudgetStop(retryBudget);
+      if (budgetStop !== undefined) return answer(null, budgetStop);
       const epic = resource.labels.includes("type:epic");
       const linkageOf = async (): Promise<
         EpicLinkage | { kind: "invalid"; reason: string }
@@ -6200,7 +6319,6 @@ async function commandOperate(
             : "not dispatchable",
         );
       }
-      const prs = await githubAdapter.listPullRequests("all");
       const linked = prs.filter((candidate) => {
         if (!policy.config.roles.builders.includes(candidate.author))
           return false;
@@ -6296,6 +6414,14 @@ async function commandOperate(
       await githubAdapter.getIssue(linkedIssue),
     );
     if (reason !== undefined) return answer(null, reason);
+    const policy = await resolvePullRequestBasePolicy(githubAdapter, live);
+    const retryBudget = await readRetryBudget(
+      githubAdapter,
+      linkedIssue,
+      policy.config,
+    );
+    const stop = retryBudgetStop(retryBudget);
+    if (stop !== undefined) return answer(null, stop, { retryBudget });
   }
   if (live.isDraft)
     return answer("builder", null, { reason: "pull request is draft" });
@@ -6439,6 +6565,8 @@ export async function executeCommand(
     return await commandConfigValidate(commandContext, parsed);
   if (group === "repository" && second === "doctor")
     return await commandDoctor(commandContext, parsed);
+  if (group === "retry" && second === "reset" && third === undefined)
+    return await commandRetryReset(commandContext, parsed);
   if (group === "report" && second === undefined)
     return await commandReport(commandContext, parsed);
   if (group === "triage") {

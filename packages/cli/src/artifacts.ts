@@ -377,6 +377,41 @@ export const HandoffPackSchema = z
 
 export type HandoffPack = z.infer<typeof HandoffPackSchema>;
 
+export const RetryStageSchema = z
+  .object({
+    version: z.literal(1),
+    kind: z.literal("retry-stage"),
+    issue: z.number().int().positive(),
+    stageId: uuidSchema,
+    actor: actorSchema,
+    role: z.enum([
+      "triager",
+      "planner",
+      "plan-checker",
+      "builder",
+      "reviewer",
+      "ci-healer",
+      "shipper",
+    ]),
+    status: z.enum(["running", "completed", "machinery-failed", "stopped"]),
+    code: z.string().min(1).max(100).optional(),
+    createdAt: timestampSchema,
+  })
+  .strict();
+
+export type RetryStage = z.infer<typeof RetryStageSchema>;
+
+export const RetryResetSchema = z
+  .object({
+    version: z.literal(1),
+    kind: z.literal("retry-reset"),
+    issue: z.number().int().positive(),
+    actor: actorSchema,
+    reason: z.string().trim().min(1).max(2_000),
+    createdAt: timestampSchema,
+  })
+  .strict();
+
 export const artifactSchemas = {
   verification: VerificationEvidenceSchema,
   handoff: HandoffPackSchema,
@@ -394,6 +429,8 @@ export const artifactSchemas = {
   "range-record": RangeRecordSchema,
   "range-evidence": RangeEvidenceSchema,
   "range-verdict": RangeVerdictSchema,
+  "retry-stage": RetryStageSchema,
+  "retry-reset": RetryResetSchema,
 } as const;
 
 export type ArtifactKind = keyof typeof artifactSchemas;

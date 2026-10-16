@@ -8,6 +8,21 @@ describe("managed-role CLI policy", () => {
     ["planner", ["plan-epic", "approve", "--issue", "1"]],
     ["orchestrator", ["ship", "enqueue", "--pr", "1"]],
     ["builder", ["decide", "record"]],
+    ...[
+      "triager",
+      "planner",
+      "plan-checker",
+      "builder",
+      "reviewer",
+      "ci-healer",
+      "shipper",
+    ].map(
+      (role) =>
+        [
+          role,
+          ["retry", "reset", "--issue", "1", "--reason", "retry"],
+        ] as const,
+    ),
     // A worker that swept would mark strandings announced before the
     // operator's scheduled sweep could report them.
     ["builder", ["sweep"]],

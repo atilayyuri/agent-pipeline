@@ -15,6 +15,33 @@ describe("configuration", () => {
     expect(testConfig().pipelineVersion).toBe(CLI_VERSION);
   });
 
+  it("defaults durable retry budgets independently and accepts positive overrides", () => {
+    expect(testConfig().retryBudgets).toEqual({
+      repairRounds: 3,
+      machineryLaps: 3,
+    });
+    expect(
+      PipelineConfigSchema.parse({
+        ...testConfig(),
+        retryBudgets: { repairRounds: 5 },
+      }).retryBudgets,
+    ).toEqual({ repairRounds: 5, machineryLaps: 3 });
+  });
+
+  it.each([0, -1, 1.5, "3", null, Number.MAX_SAFE_INTEGER + 1])(
+    "rejects invalid retry limits: %j",
+    (limit) => {
+      for (const key of ["repairRounds", "machineryLaps"]) {
+        expect(() =>
+          PipelineConfigSchema.parse({
+            ...testConfig(),
+            retryBudgets: { [key]: limit },
+          }),
+        ).toThrow();
+      }
+    },
+  );
+
   it("rejects unknown keys and duplicate YAML keys", () => {
     expect(() =>
       parseConfigText(`schemaVersion: 1\nschemaVersion: 1\n`, "duplicate.yml"),

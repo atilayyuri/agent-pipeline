@@ -104,6 +104,23 @@ export const PipelineConfigSchema = z
         claimTtlSeconds: 900,
         maxClockSkewSeconds: 30,
       }),
+    retryBudgets: z
+      .object({
+        repairRounds: z
+          .number()
+          .int()
+          .min(1)
+          .max(Number.MAX_SAFE_INTEGER)
+          .default(3),
+        machineryLaps: z
+          .number()
+          .int()
+          .min(1)
+          .max(Number.MAX_SAFE_INTEGER)
+          .default(3),
+      })
+      .strict()
+      .default({ repairRounds: 3, machineryLaps: 3 }),
     pullRequestPolicy: z
       .object({
         requireIndependentReview: z.literal(true).default(true),

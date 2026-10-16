@@ -36,6 +36,7 @@ import {
   type SchedulerDependencies,
 } from "./scheduler.js";
 import { loadUserConfig, pipelineRoles } from "./user-config.js";
+import { recordRetryStage } from "./retry-budget.js";
 import {
   COPILOT_MIN_AI_CREDITS,
   parseWorkerModelOverride,
@@ -144,6 +145,8 @@ function roleFor(parsed: ParsedArguments): CommandRole {
   if (group === "check-epic-plan")
     return { role: "plan-checker", protected: true };
   if (group === "epic" && action === "materialize")
+    return { role: "operator", protected: true, human: true };
+  if (group === "retry" && action === "reset")
     return { role: "operator", protected: true, human: true };
   if (group === "review")
     return {
@@ -478,6 +481,31 @@ export async function dispatchCommand(
             "Local lane inspection cannot make GitHub requests",
           );
         return await execute(args, scope.cwd, scope.role, true, scope.signal);
+      },
+      retryStage: async (update) => {
+        if (localOnly)
+          throw new OutcomeError(
+            "UNAUTHORIZED",
+            "Local lane inspection cannot record stages",
+          );
+        const resolved = await credential(update.role, true, repo);
+        if (resolved === undefined)
+          throw new OutcomeError(
+            "UNAUTHORIZED",
+            "Retry recording requires role credentials",
+          );
+        await validate(resolved);
+        // A lane deadline must not cancel persistence of the failed stage.
+        const adapter = new GitHubAdapter(
+          withRoleCredentials(
+            bindRunner(options.runner, environment),
+            resolved,
+          ),
+          repo,
+          options.cwd,
+        );
+        const policy = await resolveDefaultPolicy(adapter);
+        await recordRetryStage(adapter, policy.config, update, new Date());
       },
       workerEnvironment: async (role) => {
         if (localOnly)

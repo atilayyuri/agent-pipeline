@@ -191,6 +191,41 @@ The launcher delegates to the CLI supervisor.
 It derives the next role from GitHub state, starts the appropriate credential-scoped worker, renews active claims, and reports each lane as completed or parked.
 Independent lanes can run concurrently within an explicit bound; a stalled lane does not cancel the others.
 
+Each lane also has two GitHub-backed retry budgets: **3 repair rounds** (one
+per trusted reviewer `request-changes` verdict, including epic child ranges)
+and **3 machinery laps** (one per infrastructure/transient stage failure).
+These are separate: a network failure, missing runtime/model, or timeout never
+spends a repair round. New sessions, other machines, and deleting
+the local ledger do not reset recorded history.
+
+Override the positive integer limits in `.agent-pipeline.yml`:
+
+```yaml
+retryBudgets:
+  repairRounds: 3
+  machineryLaps: 3
+```
+
+`status <n>` reports both used counts and limits. `operate next-state` stops at
+`repair-budget-spent` or `machinery-budget-spent`; the supervisor parks the lane
+as `needs-operator` without launching another worker. Unreadable history or an
+interrupted stage with no durable terminal outcome stops at
+`retry-budget-unreadable`, never at an assumed zero. A stage reservation is
+written before launching the runtime, then completed on GitHub.
+
+Only a configured human approver can reset both counters, with an audit reason:
+
+```bash
+agent-pipeline retry reset --issue 412 --reason "Infrastructure repaired; allow another attempt"
+```
+
+Use the epic issue for an epic lane. Stop any still-running supervisor before
+resetting an interrupted stage. Resetting does not approve work, change lifecycle
+labels, or satisfy any human gate. No worker role can run this verb.
+The per-run **12-stage step limit** and builder's **3 verification attempts per
+stage** remain additional, independent caps. These are retry limits, not spend
+limits.
+
 **8. Walk away.** Ask "where do things stand" whenever you feel like it.
 
 ### Starting the orchestrator in a later session

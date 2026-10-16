@@ -1,0 +1,299 @@
+import {
+  decodeArtifact,
+  encodeArtifact,
+  RetryStageSchema,
+  type RetryStage,
+} from "./artifacts.js";
+import type { PipelineConfig } from "./config.js";
+import type {
+  GitHubAdapter,
+  GitHubComment,
+  GitHubPullRequest,
+} from "./github.js";
+import { failureFromUnknown, OutcomeError } from "./outcome.js";
+import { present, unreadable, type Reading } from "./reading.js";
+
+export interface RetryBudget {
+  issue: number;
+  repairRounds: { used: number; limit: number };
+  machineryLaps: { used: number; limit: number };
+}
+
+export type RetryStageUpdate = Pick<
+  RetryStage,
+  "issue" | "stageId" | "role" | "status" | "code"
+>;
+
+const roleKeys = {
+  triager: "triagers",
+  planner: "planners",
+  "plan-checker": "planCheckers",
+  builder: "builders",
+  reviewer: "reviewers",
+  "ci-healer": "ciHealers",
+  shipper: "shippers",
+} as const;
+
+function compareComments(left: GitHubComment, right: GitHubComment): number {
+  if (
+    !Number.isFinite(Date.parse(left.createdAt)) ||
+    !Number.isFinite(Date.parse(right.createdAt))
+  ) {
+    throw new OutcomeError(
+      "MALFORMED",
+      "Retry history has an invalid timestamp",
+    );
+  }
+  return (
+    Date.parse(left.createdAt) - Date.parse(right.createdAt) ||
+    left.id - right.id
+  );
+}
+
+export function retryLaneIssue(
+  comments: readonly GitHubComment[],
+  issue: number,
+  config: PipelineConfig,
+): number {
+  const parents = new Set<number>();
+  for (const comment of comments) {
+    if (!config.github.humanApprovers.includes(comment.author)) continue;
+    const child = decodeArtifact(comment.body, "epic-child");
+    if (child === undefined) continue;
+    if (child.actor !== comment.author || child.epic === issue) {
+      throw new OutcomeError(
+        "MALFORMED",
+        "Retry lane child identity is invalid",
+      );
+    }
+    parents.add(child.epic);
+  }
+  if (parents.size > 1) {
+    throw new OutcomeError("CONFLICT", "Retry lane has multiple parent epics");
+  }
+  return [...parents][0] ?? issue;
+}
+
+export async function readRetryBudget(
+  adapter: Pick<GitHubAdapter, "listIssueComments" | "listPullRequests">,
+  issue: number,
+  config: PipelineConfig,
+  cached: {
+    comments?: readonly GitHubComment[];
+    pullRequests?: readonly GitHubPullRequest[];
+  } = {},
+): Promise<Reading<RetryBudget>> {
+  try {
+    let comments = cached.comments ?? (await adapter.listIssueComments(issue));
+    const root = retryLaneIssue(comments, issue, config);
+    if (root !== issue) comments = await adapter.listIssueComments(root);
+    const issues = new Set([root]);
+    let reset: GitHubComment | undefined;
+    for (const comment of comments) {
+      if (!config.github.humanApprovers.includes(comment.author)) continue;
+      const artifact = decodeArtifact(comment.body, "retry-reset");
+      if (artifact !== undefined) {
+        if (artifact.actor !== comment.author || artifact.issue !== root) {
+          throw new OutcomeError(
+            "MALFORMED",
+            "Retry reset identity is invalid",
+          );
+        }
+        if (reset === undefined || compareComments(comment, reset) > 0)
+          reset = comment;
+      }
+      const children = decodeArtifact(comment.body, "epic-children");
+      if (children === undefined) continue;
+      if (children.actor !== comment.author || children.epic !== root) {
+        throw new OutcomeError(
+          "MALFORMED",
+          "Retry lane epic identity is invalid",
+        );
+      }
+      for (const child of children.children) issues.add(child.issue);
+    }
+    const afterReset = (comment: GitHubComment) =>
+      reset === undefined || compareComments(comment, reset) > 0;
+    const stages = new Map<string, RetryStage>();
+    for (const comment of comments) {
+      if (
+        !Object.values(config.roles).some((actors) =>
+          actors.includes(comment.author),
+        )
+      )
+        continue;
+      if (!afterReset(comment)) continue;
+      const stage = decodeArtifact(comment.body, "retry-stage");
+      if (stage === undefined) continue;
+      if (
+        stage.actor !== comment.author ||
+        stage.issue !== root ||
+        !config.roles[roleKeys[stage.role]].includes(stage.actor)
+      ) {
+        throw new OutcomeError("MALFORMED", "Retry stage identity is invalid");
+      }
+      if (stages.has(stage.stageId)) {
+        throw new OutcomeError("CONFLICT", "Duplicate retry stage records");
+      }
+      if (stage.status === "running") {
+        throw new OutcomeError(
+          "UNKNOWN",
+          "A stage has no durable terminal outcome",
+          {
+            stageId: stage.stageId,
+          },
+        );
+      }
+      stages.set(stage.stageId, stage);
+    }
+    const histories: Array<{
+      number: number;
+      comments: readonly GitHubComment[];
+    }> = [{ number: root, comments }];
+    for (const child of issues) {
+      if (child !== root)
+        histories.push({
+          number: child,
+          comments: await adapter.listIssueComments(child),
+        });
+    }
+    const prs = cached.pullRequests ?? (await adapter.listPullRequests("all"));
+    for (const pr of prs) {
+      if (!config.roles.builders.includes(pr.author)) continue;
+      const build = decodeArtifact(pr.body, "build-record");
+      if (build === undefined || !issues.has(build.issue)) continue;
+      if (build.builder !== pr.author) {
+        throw new OutcomeError(
+          "MALFORMED",
+          "Retry history build identity is invalid",
+        );
+      }
+      histories.push({
+        number: pr.number,
+        comments: await adapter.listIssueComments(pr.number),
+      });
+    }
+    const rejections = new Set<number>();
+    for (const history of histories) {
+      for (const comment of history.comments) {
+        if (!config.roles.reviewers.includes(comment.author)) continue;
+        if (!afterReset(comment)) continue;
+        const verdict = decodeArtifact(
+          comment.body,
+          issues.has(history.number) ? "range-verdict" : "review-verdict",
+        );
+        if (verdict === undefined) continue;
+        if (
+          verdict.actor !== comment.author ||
+          ("issue" in verdict && verdict.issue !== history.number)
+        ) {
+          throw new OutcomeError(
+            "MALFORMED",
+            "Retry history verdict identity is invalid",
+          );
+        }
+        if (verdict.verdict === "request-changes") rejections.add(comment.id);
+      }
+    }
+    return present({
+      issue: root,
+      repairRounds: {
+        used: rejections.size,
+        limit: config.retryBudgets.repairRounds,
+      },
+      machineryLaps: {
+        used: [...stages.values()].filter(
+          (stage) => stage.status === "machinery-failed",
+        ).length,
+        limit: config.retryBudgets.machineryLaps,
+      },
+    });
+  } catch (error) {
+    const failure = failureFromUnknown(error);
+    return unreadable(`${failure.code}: ${failure.message}`);
+  }
+}
+
+export function retryBudgetStop(
+  budget: Reading<RetryBudget>,
+): string | undefined {
+  if (budget.state !== "present") return "retry-budget-unreadable";
+  if (budget.value.repairRounds.used >= budget.value.repairRounds.limit)
+    return "repair-budget-spent";
+  if (budget.value.machineryLaps.used >= budget.value.machineryLaps.limit)
+    return "machinery-budget-spent";
+  return undefined;
+}
+
+export async function recordRetryStage(
+  adapter: Pick<
+    GitHubAdapter,
+    | "currentActor"
+    | "listIssueComments"
+    | "listPullRequests"
+    | "postComment"
+    | "updateComment"
+  >,
+  config: PipelineConfig,
+  update: RetryStageUpdate,
+  now: Date,
+): Promise<void> {
+  const actor = await adapter.currentActor();
+  if (!config.roles[roleKeys[update.role]].includes(actor)) {
+    throw new OutcomeError(
+      "UNAUTHORIZED",
+      "Actor cannot record this retry stage",
+    );
+  }
+  const comments = await adapter.listIssueComments(update.issue);
+  if (retryLaneIssue(comments, update.issue, config) !== update.issue) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "Retry stages belong to the epic lane, not its child",
+    );
+  }
+  const existing = comments.filter((comment) => {
+    if (comment.author !== actor) return false;
+    return (
+      decodeArtifact(comment.body, "retry-stage")?.stageId === update.stageId
+    );
+  });
+  if (existing.length > 1)
+    throw new OutcomeError("CONFLICT", "Duplicate retry stage records");
+  const previous = existing[0];
+  const prior =
+    previous === undefined
+      ? undefined
+      : decodeArtifact(previous.body, "retry-stage");
+  const stage = RetryStageSchema.parse({
+    version: 1,
+    kind: "retry-stage",
+    ...update,
+    actor,
+    createdAt: prior?.createdAt ?? now.toISOString(),
+  });
+  if (
+    prior !== undefined &&
+    (prior.issue !== stage.issue || prior.role !== stage.role)
+  ) {
+    throw new OutcomeError("CONFLICT", "Retry stage identity changed");
+  }
+  const body = encodeArtifact("retry-stage", stage);
+  if (previous?.body === body) return;
+  if (prior !== undefined && prior.status !== "running") {
+    throw new OutcomeError("CONFLICT", "A terminal retry stage is immutable");
+  }
+  if (update.status === "running") {
+    const budget = await readRetryBudget(adapter, update.issue, config, {
+      comments,
+    });
+    const stop = retryBudgetStop(budget);
+    if (stop !== undefined)
+      throw new OutcomeError("BLOCKED", stop, { retryBudget: budget });
+  }
+  if (previous === undefined) {
+    await adapter.postComment(update.issue, body);
+  } else {
+    await adapter.updateComment(previous.id, body, actor, previous.body);
+  }
+}

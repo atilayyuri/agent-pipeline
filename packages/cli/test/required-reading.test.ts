@@ -303,12 +303,15 @@ describe("required reading snapshots", () => {
     },
   );
 
-  it.each(["source", "file"] as const)(
+  it.each([
+    ["source", "NOT_FOUND"],
+    ["file", "GITHUB_FAILURE"],
+  ] as const)(
     "fails closed on an unreadable external %s",
-    async (failure) => {
+    async (failure, code) => {
       const f = await fixture(undefined, failure);
       await expect(prepareRequiredReading(f.input)).rejects.toMatchObject({
-        outcome: { code: "GITHUB_FAILURE" },
+        outcome: { code },
       });
     },
   );

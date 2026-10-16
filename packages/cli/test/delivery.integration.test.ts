@@ -1043,25 +1043,24 @@ process.stdout.write(JSON.stringify({result:${JSON.stringify(explanation)}})+'\\
     expect(stopped, JSON.stringify(stopped)).toMatchObject({
       ok: false,
       code: "COMMAND_FAILED",
-      message: expect.stringContaining("Builder produced no change"),
       data: {
         execution: "completed",
         delivery: "not-asserted",
         workerCount: 1,
         observation: {
           observed: { next: "builder" },
-          workers: [
-            { outputFile: expect.stringMatching(/runtime-output\.json$/) },
-          ],
         },
       },
     });
+    expect(stopped.message).toContain("Builder produced no change");
     const observation = stopped.data.observation as {
       commit?: { before: string; after: string };
       workers: Array<{ outputFile: string }>;
     };
     expect(observation.commit).toBeUndefined();
+    expect(observation.workers).toHaveLength(1);
     const outputFile = observation.workers[0]!.outputFile;
+    expect(outputFile).toMatch(/runtime-output\.json$/);
     const metadata = JSON.parse(
       await readFile(
         path.join(f.repo, ".git/agent-pipeline/lanes/9.json"),
@@ -1158,9 +1157,9 @@ process.stdout.write('{"result":"published"}\\n');
     expect(firstStage, JSON.stringify(firstStage)).toMatchObject({
       ok: false,
       code: "COMMAND_FAILED",
-      message: expect.stringContaining("Builder produced no change"),
       data: { workerCount: 1, delivery: "not-asserted" },
     });
+    expect(firstStage.message).toContain("Builder produced no change");
 
     const metadata = JSON.parse(
       await readFile(

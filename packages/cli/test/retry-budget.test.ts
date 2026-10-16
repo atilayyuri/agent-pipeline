@@ -339,6 +339,9 @@ describe("GitHub-backed lane retry budgets", () => {
     expect(retryBudgetStop(await readRetryBudget(f.adapter, 9, f.config))).toBe(
       "retry-budget-unreadable",
     );
+    await expect(
+      recordRetryStage(f.adapter, f.config, f.stage(1, "running"), new Date()),
+    ).rejects.toMatchObject({ outcome: { code: "MALFORMED" } });
     f.reset();
     await recordRetryStage(
       f.adapter,
@@ -389,6 +392,7 @@ describe("retry routing, status and human-only reset", () => {
           JSON.stringify([
             f.prs.map((pr) => ({
               ...pr,
+              author: { login: pr.author },
               user: { login: pr.author },
               head: { sha: pr.headSha, ref: pr.headRef },
               base: { sha: pr.baseSha, ref: pr.baseRef },
@@ -400,6 +404,7 @@ describe("retry routing, status and human-only reset", () => {
         return result(
           JSON.stringify({
             ...pr,
+            author: { login: pr.author },
             user: { login: pr.author },
             head: { sha: pr.headSha, ref: pr.headRef },
             base: { sha: pr.baseSha, ref: pr.baseRef },

@@ -74,6 +74,25 @@ export function retryLaneIssue(
   return [...parents][0] ?? issue;
 }
 
+function latestRetryReset(
+  comments: readonly GitHubComment[],
+  issue: number,
+  config: PipelineConfig,
+): GitHubComment | undefined {
+  let reset: GitHubComment | undefined;
+  for (const comment of comments) {
+    if (!config.github.humanApprovers.includes(comment.author)) continue;
+    const artifact = decodeArtifact(comment.body, "retry-reset");
+    if (artifact === undefined) continue;
+    if (artifact.actor !== comment.author || artifact.issue !== issue) {
+      throw new OutcomeError("MALFORMED", "Retry reset identity is invalid");
+    }
+    if (reset === undefined || compareComments(comment, reset) > 0)
+      reset = comment;
+  }
+  return reset;
+}
+
 export async function readRetryBudget(
   adapter: Pick<GitHubAdapter, "listIssueComments" | "listPullRequests">,
   issue: number,
@@ -88,20 +107,9 @@ export async function readRetryBudget(
     const root = retryLaneIssue(comments, issue, config);
     if (root !== issue) comments = await adapter.listIssueComments(root);
     const issues = new Set([root]);
-    let reset: GitHubComment | undefined;
+    const reset = latestRetryReset(comments, root, config);
     for (const comment of comments) {
       if (!config.github.humanApprovers.includes(comment.author)) continue;
-      const artifact = decodeArtifact(comment.body, "retry-reset");
-      if (artifact !== undefined) {
-        if (artifact.actor !== comment.author || artifact.issue !== root) {
-          throw new OutcomeError(
-            "MALFORMED",
-            "Retry reset identity is invalid",
-          );
-        }
-        if (reset === undefined || compareComments(comment, reset) > 0)
-          reset = comment;
-      }
       const children = decodeArtifact(comment.body, "epic-children");
       if (children === undefined) continue;
       if (children.actor !== comment.author || children.epic !== root) {
@@ -252,8 +260,13 @@ export async function recordRetryStage(
       "Retry stages belong to the epic lane, not its child",
     );
   }
+  const reset = latestRetryReset(comments, update.issue, config);
   const existing = comments.filter((comment) => {
-    if (comment.author !== actor) return false;
+    if (
+      comment.author !== actor ||
+      (reset !== undefined && compareComments(comment, reset) <= 0)
+    )
+      return false;
     return (
       decodeArtifact(comment.body, "retry-stage")?.stageId === update.stageId
     );

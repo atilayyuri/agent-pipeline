@@ -587,7 +587,7 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
           success("claim", {
             claim: {
               laneNonce: argv[argv.indexOf("--lane-nonce") + 1],
-              expiresAt: new Date(Date.now() + 1_000).toISOString(),
+              expiresAt: new Date(Date.now() + 10_000).toISOString(),
             },
           }),
         );
@@ -754,14 +754,17 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
   );
 
   it.each(["lane", "child"] as const)(
-    "cancels the active worker when transient renewals reach the %s claim expiry",
+    "cancels before the %s claim's safety deadline when another retry cannot fit",
     async (target) => {
       const { dependencies, calls, baseSha } = await fixture({
         delay: 5_000,
         cancelDelay: 100,
       });
+      dependencies.claimRenewalMs = 1_000;
       const execute = dependencies.execute;
       let renewalAttempts = 0;
+      let expiresAt = 0;
+      let abortedAt = 0;
       const lastRenewalError = new OutcomeError(
         "TRANSIENT",
         "GitHub remains unreachable",
@@ -789,11 +792,12 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
           argv[1] === "acquire" &&
           issue === expiringClaim
         ) {
+          expiresAt = Date.now() + 6_500;
           return Promise.resolve(
             success("claim", {
               claim: {
                 laneNonce: argv[argv.indexOf("--lane-nonce") + 1],
-                expiresAt: new Date(Date.now() + 400).toISOString(),
+                expiresAt: new Date(expiresAt).toISOString(),
               },
             }),
           );
@@ -804,6 +808,13 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
           issue === expiringClaim
         ) {
           renewalAttempts += 1;
+          scope.signal?.addEventListener(
+            "abort",
+            () => {
+              abortedAt = Date.now();
+            },
+            { once: true },
+          );
           return Promise.resolve(lastRenewalError);
         }
         return execute(argv, scope);
@@ -816,14 +827,15 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
       expect(result.lanes[0]?.workers[0]?.cancelled).toBe(true);
       expect(result.lanes[0]?.error).toMatchObject({
         code: "STALE",
-        message: "Claim renewal could not complete before the lease expired",
+        message: "Claim renewal could not complete safely before lease expiry",
         data: { lastRenewalError },
       });
-      expect(renewalAttempts).toBeGreaterThan(0);
+      expect(renewalAttempts).toBe(1);
+      expect(abortedAt).toBeGreaterThan(0);
+      expect(abortedAt).toBeLessThan(expiresAt - 5_000);
+      expect(Date.now()).toBeLessThan(expiresAt);
       if (target === "child") {
-        expect(
-          calls.filter((call) => call.argv[1] === "renew").length,
-        ).toBeGreaterThan(1);
+        expect(calls.filter((call) => call.argv[1] === "renew").length).toBe(1);
       }
       expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(
         target === "child" ? 2 : 1,
@@ -831,18 +843,21 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     },
   );
 
-  it("cancels at claim expiry even while a renewal is still in flight", async () => {
+  it("cancels before claim expiry even while a renewal is still in flight", async () => {
     const { dependencies, calls } = await fixture({ delay: 5_000 });
     const execute = dependencies.execute;
     let renewalAttempts = 0;
     let interrupted = false;
+    let expiresAt = 0;
+    let abortedAt = 0;
     dependencies.execute = (argv, scope) => {
       if (argv[0] === "claim" && argv[1] === "acquire") {
+        expiresAt = Date.now() + 6_000;
         return Promise.resolve(
           success("claim", {
             claim: {
               laneNonce: argv[argv.indexOf("--lane-nonce") + 1],
-              expiresAt: new Date(Date.now() + 400).toISOString(),
+              expiresAt: new Date(expiresAt).toISOString(),
             },
           }),
         );
@@ -857,6 +872,7 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
             "abort",
             () => {
               interrupted = true;
+              abortedAt = Date.now();
               resolve(
                 new OutcomeError("TRANSIENT", "Renewal interrupted").outcome,
               );
@@ -875,10 +891,13 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     expect(result.lanes[0]?.workers[0]?.cancelled).toBe(true);
     expect(result.lanes[0]?.error).toMatchObject({
       code: "STALE",
-      message: "Claim renewal could not complete before the lease expired",
+      message: "Claim renewal could not complete safely before lease expiry",
     });
     expect(renewalAttempts).toBe(1);
     expect(interrupted).toBe(true);
+    expect(abortedAt).toBeGreaterThanOrEqual(expiresAt - 5_000);
+    expect(abortedAt).toBeLessThan(expiresAt - 4_000);
+    expect(Date.now()).toBeLessThan(expiresAt);
     expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(1);
   });
 

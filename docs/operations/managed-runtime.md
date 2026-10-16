@@ -48,14 +48,16 @@ GitHub comment replacement is not an atomic compare-and-swap; identical simultan
 If simultaneous first renewals post duplicate heartbeat comments, the lowest comment ID is the token's only heartbeat and later duplicates never extend the claim.
 Renew well before expiry.
 A transient GitHub failure during renewal does not stop a running builder while
-its current lease remains live: the supervisor keeps the worker running and
-retries at the normal renewal cadence. A non-transient renewal failure, or a
-lease that expires before a retry succeeds, cancels the worker and reports the
-last renewal error in the lane result. An expiry reports `STALE` and retains the
-last failed renewal's code, message, and diagnostics. The expiry deadline stays
-armed even while a renewal request is in flight and covers every held claim,
-including epic children; renewing the epic does not extend a child's lease.
-The expiry deadline stops when the worker step ends, before awaiting any
+there is time to retry safely: the supervisor keeps the worker running and
+retries at the normal renewal cadence. It reserves at least five seconds, or one
+renewal interval if longer, before the earliest held claim's expiry for cancellation.
+A non-transient renewal failure, or insufficient time for another retry before
+that safety deadline, cancels the worker and reports the last renewal error in
+the lane result. Reaching the safety deadline reports `STALE` and retains the
+last failed renewal's code, message, and diagnostics. The deadline stays armed
+even while a renewal request is in flight and covers every held claim, including
+epic children; renewing the epic does not extend a child's lease.
+The deadline stops when the worker step ends, before awaiting any
 in-flight renewal or reading its next route.
 If GitHub read-back also fails after cancellation, the lane still reports
 `claim-renewal-failed` and includes both errors.

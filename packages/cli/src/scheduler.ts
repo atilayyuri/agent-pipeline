@@ -41,6 +41,8 @@ import { GitAdapter } from "./git.js";
 
 export const maximumConcurrency = 8;
 const GIT_DIAGNOSTIC_TAIL_CHARACTERS = 2_048;
+// Leave room for the process runner's two-second cancellation escalation.
+const CLAIM_RENEWAL_SAFETY_MS = 5_000;
 
 export interface SchedulerOptions {
   issues: readonly number[];
@@ -1097,99 +1099,104 @@ async function runLane(
       let renewalStopped = false;
       const renewalExpiresAt = () =>
         Math.min(leaseExpiresAt ?? Infinity, ...childLeases.values());
+      const renewalIntervalMs = Math.max(
+        1,
+        Math.min(
+          dependencies.claimRenewalMs ?? 30_000,
+          Math.floor((renewalExpiresAt() - Date.now()) / 3),
+        ),
+      );
+      const renewalSafetyMs = Math.max(
+        CLAIM_RENEWAL_SAFETY_MS,
+        renewalIntervalMs,
+      );
       const abortForRenewalFailure = (failure: FailureOutcome) => {
         if (renewalFailure !== undefined) return;
         renewalFailure = failure;
         controller.abort();
       };
+      const abortForRenewalDeadline = () =>
+        abortForRenewalFailure(
+          new OutcomeError(
+            "STALE",
+            "Claim renewal could not complete safely before lease expiry",
+            lastRenewalError === undefined ? undefined : { lastRenewalError },
+          ).outcome,
+        );
       const armRenewalExpiry = () => {
         if (renewalStopped) return;
         if (renewalExpiryTimer !== undefined) clearTimeout(renewalExpiryTimer);
         if (leaseExpiresAt === undefined) return;
-        const expiresAt = renewalExpiresAt();
+        const deadline = renewalExpiresAt() - renewalSafetyMs;
         renewalExpiryTimer = setTimeout(
           () => {
-            if (Date.now() < expiresAt) {
+            if (Date.now() < deadline) {
               armRenewalExpiry();
               return;
             }
-            abortForRenewalFailure(
-              new OutcomeError(
-                "STALE",
-                "Claim renewal could not complete before the lease expired",
-                lastRenewalError === undefined
-                  ? undefined
-                  : { lastRenewalError },
-              ).outcome,
-            );
+            abortForRenewalDeadline();
           },
-          Math.max(1, expiresAt - Date.now()),
+          Math.max(1, deadline - Date.now()),
         );
       };
       armRenewalExpiry();
       const timer =
         lease === undefined
           ? undefined
-          : setInterval(
-              () => {
-                if (renewal !== undefined || renewalFailure !== undefined)
-                  return;
-                renewal = dependencies
-                  .execute(claimArgs("renew", lease!, metadata!.nonce), {
-                    cwd: metadata!.worktree,
-                    role: "builder",
-                    signal,
-                  })
-                  .then(async (outcome) => {
-                    leaseExpiresAt = claimExpiry(
-                      checked(outcome),
-                      metadata!.nonce,
+          : setInterval(() => {
+              if (renewal !== undefined || renewalFailure !== undefined) return;
+              renewal = dependencies
+                .execute(claimArgs("renew", lease!, metadata!.nonce), {
+                  cwd: metadata!.worktree,
+                  role: "builder",
+                  signal,
+                })
+                .then(async (outcome) => {
+                  leaseExpiresAt = claimExpiry(
+                    checked(outcome),
+                    metadata!.nonce,
+                  );
+                  armRenewalExpiry();
+                  for (const child of childLeases.keys()) {
+                    childLeases.set(
+                      child,
+                      claimExpiry(
+                        checked(
+                          await dependencies.execute(
+                            childClaimArgs("renew", child, metadata!.nonce),
+                            {
+                              cwd: metadata!.worktree,
+                              role: "builder",
+                              signal,
+                            },
+                          ),
+                        ),
+                        metadata!.nonce,
+                      ),
                     );
                     armRenewalExpiry();
-                    for (const child of childLeases.keys()) {
-                      childLeases.set(
-                        child,
-                        claimExpiry(
-                          checked(
-                            await dependencies.execute(
-                              childClaimArgs("renew", child, metadata!.nonce),
-                              {
-                                cwd: metadata!.worktree,
-                                role: "builder",
-                                signal,
-                              },
-                            ),
-                          ),
-                          metadata!.nonce,
-                        ),
-                      );
-                      armRenewalExpiry();
-                    }
-                    lastRenewalError = undefined;
-                  })
-                  .catch((error: unknown) => {
-                    const failure = failureFromUnknown(error);
-                    lastRenewalError = failure;
-                    if (
-                      failure.code !== "TRANSIENT" ||
-                      leaseExpiresAt === undefined ||
-                      Date.now() >= renewalExpiresAt()
-                    ) {
-                      abortForRenewalFailure(failure);
-                    }
-                  })
-                  .finally(() => {
-                    renewal = undefined;
-                  });
-              },
-              Math.max(
-                1,
-                Math.min(
-                  dependencies.claimRenewalMs ?? 30_000,
-                  Math.floor((renewalExpiresAt() - Date.now()) / 3),
-                ),
-              ),
-            );
+                  }
+                  lastRenewalError = undefined;
+                })
+                .catch((error: unknown) => {
+                  const failure = failureFromUnknown(error);
+                  lastRenewalError = failure;
+                  if (
+                    failure.code !== "TRANSIENT" ||
+                    leaseExpiresAt === undefined
+                  ) {
+                    abortForRenewalFailure(failure);
+                  } else if (
+                    Date.now() + renewalIntervalMs + renewalSafetyMs >=
+                    renewalExpiresAt()
+                  ) {
+                    abortForRenewalDeadline();
+                  }
+                })
+                .finally(() => {
+                  renewal = undefined;
+                });
+            }, renewalIntervalMs);
       const workerRecord = path.join(owned.directory, "worker.json");
       const workerRunId = randomUUID();
       const laneNonce = metadata.nonce;

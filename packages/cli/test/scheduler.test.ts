@@ -992,6 +992,36 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     );
   });
 
+  it("leaves a completed builder stage without a commit or PR delivery unasserted", async () => {
+    const { dependencies } = await fixture();
+    const result = await runAgentStage(
+      { role: "builder", issue: 1, runtime: "claude" },
+      dependencies,
+    );
+    expect(result).toMatchObject({
+      execution: "completed",
+      delivery: "not-asserted",
+      workerCount: 1,
+    });
+    expect(result.observation.workers[0]?.outputFile).toMatch(
+      /runtime-output\.json$/,
+    );
+  });
+
+  it("marks an observed pull request as builder delivery", async () => {
+    const { dependencies } = await fixture({ review: true });
+    const result = await runAgentStage(
+      { role: "builder", issue: 1, runtime: "claude" },
+      dependencies,
+    );
+    expect(result).toMatchObject({
+      execution: "completed",
+      delivery: "pull-request",
+      pr: 101,
+      workerCount: 1,
+    });
+  });
+
   it("supports explicitly local inspection without assuming or querying GitHub claims", async () => {
     const { root, dependencies } = await fixture();
     const lock = path.join(root, ".git/agent-pipeline/locks/1");

@@ -332,7 +332,10 @@ describe("real CLI local delivery", () => {
 
     expect(
       f.cli("verify", "commands", "--issue", "9", "--lane-nonce", nonce),
-    ).toMatchObject({ code: "BLOCKED" });
+    ).toMatchObject({
+      code: "BLOCKED",
+      message: `Worktree setup must complete before verification; run agent-pipeline build prepare --issue 9 --lane-nonce ${nonce} for the current head`,
+    });
     expect(
       f.cli("build", "prepare", "--issue", "9", "--lane-nonce", nonce),
     ).toMatchObject({
@@ -345,7 +348,110 @@ describe("real CLI local delivery", () => {
     expect(
       f.cli("build", "prepare", "--issue", "9", "--lane-nonce", nonce),
     ).toMatchObject({ ok: true, data: { setup: { state: "reused" } } });
+    await writeFile(
+      path.join(f.repo, ".gitignore"),
+      "node_modules/\n# changed\n",
+    );
+    expect(
+      f.cli(
+        "build",
+        "commit",
+        "--issue",
+        "9",
+        "--lane-nonce",
+        nonce,
+        "--paths",
+        ".gitignore",
+        "--message",
+        "Change setup input",
+      ),
+    ).toMatchObject({ ok: true });
+    expect(
+      f.cli("verify", "commands", "--issue", "9", "--lane-nonce", nonce),
+    ).toMatchObject({
+      code: "BLOCKED",
+      message: `Worktree setup must complete before verification; run agent-pipeline build prepare --issue 9 --lane-nonce ${nonce} for the current head`,
+    });
   }, 30_000);
+
+  it.each(["package.json", "packages/new/package.json"])(
+    "refreshes setup after a guarded commit changes %s before verifying the exact new head",
+    async (file) => {
+      const preparedHead =
+        "require('node:path').join(require('node:os').homedir(),'prepared-head')";
+      const head =
+        "require('node:child_process').execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim()";
+      const setupArgv = [
+        process.execPath,
+        "-e",
+        `require('node:fs').writeFileSync(${preparedHead},${head})`,
+      ];
+      const f = await fixture({
+        worktreeSetup: {
+          run: setupArgv,
+          paths: ["package.json", "packages/*/package.json"],
+          timeoutSeconds: 30,
+        },
+        commands: {
+          test: {
+            run: [
+              process.execPath,
+              "-e",
+              `if(require('node:fs').readFileSync(${preparedHead},'utf8')!==${head})process.exit(1)`,
+            ],
+            required: true,
+            timeoutSeconds: 30,
+            when: "always",
+            paths: ["**"],
+          },
+        },
+      });
+      await writeFile(
+        path.join(f.repo, "package.json"),
+        '{"version":"1.0.0"}\n',
+      );
+      f.git("add", "package.json");
+      f.git("commit", "--quiet", "-m", "Add setup input");
+      const scope = ["--issue", "9", "--lane-nonce", nonce];
+      expect(f.cli("build", "sync", ...scope)).toMatchObject({ ok: true });
+      expect(f.cli("build", "prepare", ...scope)).toMatchObject({
+        ok: true,
+        data: { setup: { state: "completed" } },
+      });
+      const previousHead = f.git("rev-parse", "HEAD");
+      await mkdir(path.dirname(path.join(f.repo, file)), { recursive: true });
+      await writeFile(path.join(f.repo, file), '{"version":"1.0.1"}\n');
+      const committed = f.cli(
+        "build",
+        "commit",
+        ...scope,
+        "--paths",
+        file,
+        "--message",
+        "Update setup input",
+      );
+      expect(committed).toMatchObject({ ok: true });
+      expect(committed.data.sha).not.toBe(previousHead);
+      expect(await readFile(path.join(f.home, "prepared-head"), "utf8")).toBe(
+        previousHead,
+      );
+      expect(f.cli("build", "prepare", ...scope)).toMatchObject({
+        ok: true,
+        data: {
+          sha: committed.data.sha,
+          setup: { state: "completed", argv: setupArgv },
+        },
+      });
+      expect(await readFile(path.join(f.home, "prepared-head"), "utf8")).toBe(
+        committed.data.sha,
+      );
+      expect(f.cli("verify", "commands", ...scope)).toMatchObject({
+        ok: true,
+        data: { evidence: { sha: committed.data.sha } },
+      });
+    },
+    30_000,
+  );
 
   it("surfaces bounded setup diagnostics and keeps verification blocked", async () => {
     const f = await fixture({

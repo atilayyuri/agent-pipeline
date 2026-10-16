@@ -3620,9 +3620,21 @@ async function commandVerifyCommands(
     ready.policy.config.worktreeSetup !== undefined &&
     !(await worktreeSetupState(commandContext, ready)).prepared
   ) {
+    const prepare = [
+      "agent-pipeline",
+      "build",
+      "prepare",
+      "--issue",
+      String(issueNumber),
+      "--lane-nonce",
+      ready.claim.laneNonce,
+    ];
+    if (option(parsed, "pr") !== undefined) {
+      prepare.push("--pr", String(integerOption(parsed, "pr")));
+    }
     throw new OutcomeError(
       "BLOCKED",
-      "Worktree setup must complete before verification",
+      `Worktree setup must complete before verification; run ${prepare.join(" ")} for the current head`,
     );
   }
   let range: CommitRange | undefined;

@@ -296,7 +296,12 @@ writeFileSync('arguments.json', JSON.stringify({
       const args = observed.args;
       expect(observed).toEqual({ args });
       const prompt = args[args.indexOf("-p") + 1]!;
-      expect(prompt).toContain("Do not rerun build sync or build prepare");
+      expect(prompt).toContain(
+        "Do not rerun build sync or build prepare before committing the resumed changes.",
+      );
+      expect(prompt).toContain(
+        "After every successful build commit, run build prepare for the new head before verification.",
+      );
       expect(prompt).toContain('"title":"Prepared issue"');
       expect(prompt).toContain('"verdict":"request-changes"');
       expect(prompt).toContain('"untrustedSummary":"Add a regression test"');

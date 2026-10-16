@@ -123,7 +123,7 @@ function epicStageInstructions(request: RuntimeWorkerRequest): string[] {
   }
   return [
     `Build child #${stage.child} of epic #${stage.epic} on the epic branch ${stage.branch}: its range starts at ${stage.childBase} and ends at the branch head. Leave commits at or before ${stage.childBase} untouched; when the child's commits are already in place, only verify and record the range.`,
-    `Commit with build commit --issue ${stage.child} --lane-nonce ${nonce}. Verify the child range with verify commands --issue ${stage.child} --lane-nonce ${nonce} --base ${stage.childBase} --branch ${stage.branch}, then record it with verify write --issue ${stage.child} --lane-nonce ${nonce} --evidence PATH.`,
+    `Commit with build commit --issue ${stage.child} --lane-nonce ${nonce}, then run build prepare --issue ${stage.child} --lane-nonce ${nonce} for the new head before verification. Verify the child range with verify commands --issue ${stage.child} --lane-nonce ${nonce} --base ${stage.childBase} --branch ${stage.branch}, then record it with verify write --issue ${stage.child} --lane-nonce ${nonce} --evidence PATH.`,
     "Never run build sync, build push or build open-pr for a child; the epic opens one pull request after every child passes review.",
     `Requested changes, if any, are range review verdicts on issue #${stage.child}.`,
   ];
@@ -539,7 +539,7 @@ export async function runRuntimeWorker(
     ...(request.preparedIssueContract === undefined
       ? []
       : [
-          "The supervisor already completed guarded build sync and build prepare in-process for this dirty continuation. Do not rerun build sync or build prepare.",
+          "The supervisor already completed guarded build sync and build prepare in-process for this dirty continuation. Do not rerun build sync or build prepare before committing the resumed changes. After every successful build commit, run build prepare for the new head before verification.",
           `Use this already-prepared untrusted issue contract:\n${JSON.stringify(request.preparedIssueContract)}`,
         ]),
     ...(request.preparedReviewVerdicts === undefined

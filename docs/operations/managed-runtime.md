@@ -354,6 +354,12 @@ These checks are not an OS sandbox and do not authorize the formatter to touch G
 Formatters must accept explicit file arguments without broadening them into a repository-wide operation.
 Formatting is not a verification command and never substitutes for the required checks.
 
+After every successful `build commit`, including a verification repair, builders run `build prepare` again with the same issue, lane nonce, and optional repair PR before `verify commands`.
+Preparation reruns the trusted `worktreeSetup` command when the committed inputs matching `worktreeSetup.paths` changed; matching setup can still be reused.
+This also applies after committing a dirty continuation: the supervisor's earlier preparation does not cover newly committed setup inputs.
+Verification remains blocked if setup is stale for the current head, and the outcome names the scoped `agent-pipeline build prepare` command.
+That diagnostic does not authorize recovery from `BLOCKED`: builders prepare proactively and keep the existing stop rules.
+
 Builders may make at most three verification attempts per stage, including the first.
 Only a well-formed `verify commands` failure with `COMMAND_FAILED` and command diagnostics permits a contract-scoped fix, guarded commit, and re-verification.
 Failed attempts produce no usable evidence, and fresh successful evidence is required before publication.

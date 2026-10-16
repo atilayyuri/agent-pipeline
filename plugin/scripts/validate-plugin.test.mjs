@@ -117,6 +117,18 @@ test("builder permits only bounded, diagnosed commit-scope and verification repa
   assert.match(brief, /do not run a formatter directly or widen `--paths`/);
 });
 
+test("builder refreshes setup after commits without retrying stale-setup blocks", async () => {
+  const brief = await readFile(path.join(plugin, "agents/builder.md"), "utf8");
+  assert.match(
+    brief,
+    /After every successful `build commit`, including verification repairs, run `agent-pipeline build prepare --issue <number> --lane-nonce <nonce> \[--pr <repair-pr>\]` again before verification\./,
+  );
+  assert.match(
+    brief,
+    /a stale-setup `BLOCKED` outcome names `build prepare`, but remains a stop under the existing nonzero-outcome rule, not permission to retry\./,
+  );
+});
+
 for (const skill of [
   "triage",
   "plan-epic",

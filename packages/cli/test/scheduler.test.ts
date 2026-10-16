@@ -31,6 +31,8 @@ async function fixture(
     noProgress?: number;
     progressAfter?: number;
     review?: boolean;
+    repair?: boolean;
+    push?: boolean;
     barrier?: number;
     cancelDelay?: number;
   } = {},
@@ -60,7 +62,7 @@ async function fixture(
   await writeFile(
     script,
     `
-import {appendFileSync,readFileSync,writeFileSync} from 'node:fs';
+import {appendFileSync,existsSync,readFileSync,writeFileSync} from 'node:fs';
 import {execFileSync} from 'node:child_process';
 const issue = Number(process.env.AGENT_PIPELINE_ISSUE);
 const role = process.env.AGENT_PIPELINE_ROLE;
@@ -70,6 +72,9 @@ const record = (event) => appendFileSync(${JSON.stringify(log)}, JSON.stringify(
   preparedFindings: process.argv.some(value => value.includes('"untrustedSummary":"Add a regression test"'))
 })+'\\n');
 record('start');
+if (${options.repair ?? false} && existsSync(${JSON.stringify(path.join(root, ".git"))}+'/'+issue+'-builder')) {
+  writeFileSync(${JSON.stringify(path.join(root, ".git"))}+'/'+issue+'-repaired', 'done');
+}
 if (${options.cancelDelay ?? 0} > 0) process.on('SIGTERM', () => setTimeout(() => process.exit(1), ${options.cancelDelay ?? 0}));
 const begin = () => setTimeout(() => {
   const attempts = readFileSync(${JSON.stringify(log)}, 'utf8')
@@ -92,7 +97,7 @@ if (${options.barrier ?? 0} > 1) {
   }, 10);
 } else begin();
 if (role === 'builder' && issue === ${options.commit ?? -1}) {
-  writeFileSync('committed.txt', 'committed\\n');
+  writeFileSync('committed.txt', 'committed\\n', {flag:'a'});
   execFileSync('git', ['add', 'committed.txt']);
   execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--quiet', '-m', 'fixture commit']);
 }`,
@@ -125,14 +130,23 @@ if (role === 'builder' && issue === ${options.commit ?? -1}) {
         ? Number(argv[argv.indexOf("--issue") + 1])
         : Number(argv[argv.indexOf("--pr") + 1]) - 100;
       if (argv[0] === "operate") {
-        if (options.review && (await exists(`${issue}-builder`))) {
+        if (
+          (options.review || options.repair) &&
+          (await exists(`${issue}-builder`))
+        ) {
+          const pushed = options.push && (await exists(`${issue}-repaired`));
           return success("route", {
             issue,
             kind: "pull-request",
             number: issue + 100,
-            next: (await exists(`${issue}-reviewer`)) ? null : "reviewer",
+            next:
+              options.repair && !pushed
+                ? "builder"
+                : (await exists(`${issue}-reviewer`))
+                  ? null
+                  : "reviewer",
             stop: (await exists(`${issue}-reviewer`)) ? "merged" : null,
-            headSha: baseSha,
+            headSha: pushed ? "f".repeat(40) : baseSha,
             baseSha,
             policySha: baseSha,
           });
@@ -1005,6 +1019,114 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
       observation: { observed: { pr: 101, next: "reviewer" } },
     });
     expect(result.observation.commit).toBeUndefined();
+  });
+
+  it.each(["claude", "copilot"] as const)(
+    "does not assert delivery for a %s repair that leaves the PR head and lane commit unchanged",
+    async (runtime) => {
+      const { dependencies } = await fixture({ repair: true });
+      await runAgentStage({ role: "builder", issue: 1, runtime }, dependencies);
+      const result = await runAgentStage(
+        { role: "builder", pr: 101, runtime },
+        dependencies,
+      );
+      expect(result).toMatchObject({
+        execution: "completed",
+        delivery: "not-asserted",
+        workerCount: 1,
+        observation: { observed: { pr: 101, next: "builder" } },
+      });
+      expect(result.observation.commit).toBeUndefined();
+      expect(result.observation.pullRequest).toBeUndefined();
+    },
+  );
+
+  it("records a changed repair PR head as delivery without requiring a new local commit", async () => {
+    const { dependencies } = await fixture({ repair: true, push: true });
+    const initial = await runAgentStage(
+      { role: "builder", issue: 1, runtime: "copilot" },
+      dependencies,
+    );
+    const result = await runAgentStage(
+      { role: "builder", pr: 101, runtime: "copilot" },
+      dependencies,
+    );
+    expect(result).toMatchObject({
+      execution: "completed",
+      delivery: "pull-request",
+      observation: {
+        pullRequest: {
+          number: 101,
+          before: initial.observation.observed?.headSha,
+          after: "f".repeat(40),
+        },
+        observed: { pr: 101, headSha: "f".repeat(40), next: "reviewer" },
+      },
+    });
+    expect(result.observation.commit).toBeUndefined();
+  });
+
+  it("preserves commit-only repair delivery when the PR head is unchanged", async () => {
+    const { dependencies } = await fixture({ repair: true, commit: 1 });
+    const initial = await runAgentStage(
+      { role: "builder", issue: 1, runtime: "claude" },
+      dependencies,
+    );
+    const result = await runAgentStage(
+      { role: "builder", pr: 101, runtime: "claude" },
+      dependencies,
+    );
+    expect(result).toMatchObject({
+      execution: "completed",
+      delivery: "committed",
+      observation: {
+        commit: { before: initial.observation.commit?.after },
+        observed: { headSha: initial.observation.observed?.headSha },
+      },
+    });
+    expect(result.observation.commit?.after).not.toBe(
+      result.observation.commit?.before,
+    );
+    expect(result.observation.pullRequest).toBeUndefined();
+  });
+
+  it("does not credit a PR head change observed before the repair worker starts", async () => {
+    const { dependencies } = await fixture({ repair: true });
+    const initial = await runAgentStage(
+      { role: "builder", issue: 1, runtime: "claude" },
+      dependencies,
+    );
+    const execute = dependencies.execute;
+    let reads = 0;
+    dependencies.execute = (argv, scope) =>
+      argv[0] === "operate"
+        ? Promise.resolve(
+            success("route", {
+              issue: 1,
+              kind: "pull-request",
+              number: 101,
+              next: "builder",
+              stop: null,
+              headSha:
+                ++reads === 1
+                  ? initial.observation.observed?.headSha
+                  : "e".repeat(40),
+              baseSha: initial.observation.observed?.headSha,
+              policySha: initial.observation.observed?.headSha,
+            }),
+          )
+        : execute(argv, scope);
+    const result = await runAgentStage(
+      { role: "builder", issue: 1, runtime: "claude" },
+      dependencies,
+    );
+    expect(result).toMatchObject({
+      execution: "completed",
+      delivery: "not-asserted",
+      workerCount: 1,
+      observation: { observed: { pr: 101, headSha: "e".repeat(40) } },
+    });
+    expect(result.observation.pullRequest).toBeUndefined();
   });
 
   it("supports explicitly local inspection without assuming or querying GitHub claims", async () => {

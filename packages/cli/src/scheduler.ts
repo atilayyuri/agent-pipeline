@@ -102,6 +102,7 @@ export interface LaneReport {
   workers: RuntimeWorkerResult[];
   worktrees: string[];
   commit?: { before: string; after: string };
+  pullRequest?: { number: number; before?: string; after: string };
   claimRelease?: string;
   error?: { code: string; message: string; data?: unknown };
   observed?: {
@@ -1334,6 +1335,20 @@ async function runLane(
           );
           if (afterCommit !== beforeCommit)
             report.commit = { before: beforeCommit, after: afterCommit };
+          if (
+            after.pr !== undefined &&
+            after.headSha !== undefined &&
+            (route.pr === undefined ||
+              (route.pr === after.pr &&
+                route.headSha !== undefined &&
+                after.headSha !== route.headSha))
+          ) {
+            report.pullRequest = {
+              number: after.pr,
+              ...(route.pr === undefined ? {} : { before: route.headSha }),
+              after: after.headSha,
+            };
+          }
         }
         if (options.singleStage) {
           report.reason = "stage-executed";
@@ -1554,7 +1569,7 @@ export async function runAgentStage(
     delivery:
       options.role !== "builder" || execution !== "completed"
         ? "not-asserted"
-        : lane.observed?.pr !== undefined
+        : lane.pullRequest !== undefined
           ? "pull-request"
           : lane.commit !== undefined
             ? "committed"

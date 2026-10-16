@@ -629,7 +629,7 @@ export async function dispatchCommand(
         ) {
           return new OutcomeError(
             "COMMAND_FAILED",
-            "Builder produced no change: no new commit on the lane branch and no pull request was observed",
+            "Builder produced no change: no new commit on the lane branch and no new or updated pull request head was observed",
             report,
           ).outcome;
         }

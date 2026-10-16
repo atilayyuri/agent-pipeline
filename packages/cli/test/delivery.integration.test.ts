@@ -1257,6 +1257,155 @@ process.stdout.write('{"result":"published"}\\n');
     ]);
   }, 120_000);
 
+  it("rejects a no-op repair but accepts a repair that pushes a new PR head", async () => {
+    const f = await fixture(
+      {},
+      path.resolve("test/fixtures/dispatch-main.mjs"),
+      false,
+    );
+    const modeFile = path.join(f.home, "repair-mode");
+    await writeFile(modeFile, "noop");
+    const explanation =
+      "No repair was made; the pull request head is unchanged";
+    const worker = path.join(f.root, "bin", "copilot");
+    await writeFile(
+      worker,
+      `#!/usr/bin/env node
+import {readFileSync,writeFileSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
+const issue = process.env.AGENT_PIPELINE_ISSUE;
+const lane = process.env.AGENT_PIPELINE_LANE_NONCE;
+const pr = process.env.AGENT_PIPELINE_PR;
+if (pr && readFileSync(${JSON.stringify(modeFile)}, 'utf8') === 'noop') {
+  process.stdout.write(JSON.stringify({result:${JSON.stringify(explanation)}})+'\\n');
+  process.exit(0);
+}
+const invoke = (...args) => {
+  const result = spawnSync('agent-pipeline', args, {
+    cwd:process.cwd(), env:process.env, encoding:'utf8'
+  });
+  const outcome = JSON.parse(result.stdout);
+  if (result.status !== 0 || !outcome.ok) throw new Error(JSON.stringify(outcome));
+  return outcome;
+};
+const scope = ['--issue',issue,'--lane-nonce',lane,...(pr ? ['--pr',pr] : [])];
+writeFileSync('src/main.txt', pr ? 'repaired implementation\\n' : 'implementation\\n');
+const committed = invoke('build','commit',...scope,
+  '--paths','src/main.txt','--message',pr ? 'Repair implementation' : 'Implement issue');
+const evidence = invoke('verify','commands',...scope);
+invoke('build','push',...scope);
+if (pr) {
+  const stateFile = ${JSON.stringify(f.statePath)};
+  const state = JSON.parse(readFileSync(stateFile,'utf8'));
+  state.prs[pr].headSha = committed.data.sha;
+  writeFileSync(stateFile,JSON.stringify(state));
+  invoke('verify','write','--pr',pr,'--evidence',evidence.data.output,'--lane-nonce',lane);
+} else {
+  invoke('build','open-pr',...scope,'--evidence',evidence.data.output,
+    '--title','fix: implement issue','--body','Implements the issue.','--deviations','None.');
+}
+process.stdout.write('{"result":"published"}\\n');
+`,
+    );
+    await chmod(worker, 0o755);
+    const runStage = (target: "--issue" | "--pr", number: string) =>
+      f.runCli(
+        f.repo,
+        [
+          "agent",
+          "run",
+          "--role",
+          "builder",
+          target,
+          number,
+          "--runtime",
+          "copilot",
+        ],
+        {},
+        90_000,
+      );
+    const initial = runStage("--issue", "9");
+    expect(initial, JSON.stringify(initial)).toMatchObject({
+      ok: true,
+      code: "OK",
+      data: { delivery: "pull-request" },
+    });
+    const readState = async () =>
+      JSON.parse(await readFile(f.statePath, "utf8")) as {
+        prs: Record<string, { headSha: string; headRef: string }>;
+        comments: Record<string, Array<{ body: string }>>;
+      };
+    const before = (await readState()).prs["7"]!.headSha;
+    await f.update({ actor: "reviewer" });
+    expect(
+      f.cli(
+        "review",
+        "post",
+        "--pr",
+        "7",
+        "--sha",
+        before,
+        "--namespace",
+        "source",
+        "--verdict",
+        "request-changes",
+        "--summary",
+        "Repair the implementation",
+      ),
+    ).toMatchObject({ ok: true });
+    await f.update({ actor: "builder" });
+    const stopped = runStage("--pr", "7");
+    expect(stopped, JSON.stringify(stopped)).toMatchObject({
+      ok: false,
+      code: "COMMAND_FAILED",
+      message: expect.stringContaining("Builder produced no change"),
+      data: {
+        execution: "completed",
+        delivery: "not-asserted",
+        workerCount: 1,
+        observation: { observed: { pr: 7, headSha: before, next: "builder" } },
+      },
+    });
+    const observation = stopped.data.observation as {
+      commit?: unknown;
+      pullRequest?: unknown;
+      workers: Array<{ outputFile: string }>;
+    };
+    expect(observation.commit).toBeUndefined();
+    expect(observation.pullRequest).toBeUndefined();
+    expect(
+      await readFile(observation.workers[0]!.outputFile, "utf8"),
+    ).toContain(explanation);
+    const unchanged = await readState();
+    expect(unchanged.prs["7"]!.headSha).toBe(before);
+    expect(JSON.stringify(unchanged.comments)).not.toContain(explanation);
+
+    await writeFile(modeFile, "push");
+    const repaired = runStage("--pr", "7");
+    const published = await readState();
+    const after = published.prs["7"]!.headSha;
+    expect(after).not.toBe(before);
+    expect(
+      f
+        .git("ls-remote", f.remote, `refs/heads/${published.prs["7"]!.headRef}`)
+        .split(/\s+/)[0],
+    ).toBe(after);
+    expect(repaired, JSON.stringify(repaired)).toMatchObject({
+      ok: true,
+      code: "OK",
+      data: {
+        execution: "completed",
+        delivery: "pull-request",
+        workerCount: 1,
+        observation: {
+          commit: { before, after },
+          pullRequest: { number: 7, before, after },
+          observed: { pr: 7, headSha: after, next: "reviewer" },
+        },
+      },
+    });
+  }, 180_000);
+
   it("honors a rejecting merge hook and restores only its own uncommitted merge", async () => {
     const f = await fixture(
       {},

@@ -65,7 +65,8 @@ const role = process.env.AGENT_PIPELINE_ROLE;
 const record = (event) => appendFileSync(${JSON.stringify(log)}, JSON.stringify({
   event, issue, role, cwd:process.cwd(), at:Date.now(), token: process.env.TEST_ROLE_TOKEN,
   scopedNamespace: process.argv.some(value => value.includes('Review only namespace "source"')),
-  preparedFindings: process.argv.some(value => value.includes('"untrustedSummary":"Add a regression test"'))
+  preparedFindings: process.argv.some(value => value.includes('"untrustedSummary":"Add a regression test"')),
+  dirtyContinuation: process.argv.some(value => value.includes('"paths":["tracked.txt"]') && value.includes('"subject":"Resume interrupted work"'))
 })+'\\n');
 record('start');
 if (${options.cancelDelay ?? 0} > 0) process.on('SIGTERM', () => setTimeout(() => process.exit(1), ${options.cancelDelay ?? 0}));
@@ -407,6 +408,22 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     const worktree = first.lanes[0]!.worktrees[0]!;
     await writeFile(
       path.join(worktree, "tracked.txt"),
+      "committed interrupted work\n",
+    );
+    const add = await runner.run({
+      command: "git",
+      args: ["add", "tracked.txt"],
+      cwd: worktree,
+    });
+    expect(add.exitCode).toBe(0);
+    const commit = await runner.run({
+      command: "git",
+      args: ["commit", "--quiet", "-m", "Resume interrupted work"],
+      cwd: worktree,
+    });
+    expect(commit.exitCode).toBe(0);
+    await writeFile(
+      path.join(worktree, "tracked.txt"),
       "preserve interrupted edits\n",
     );
     const third = await operateRun(
@@ -422,8 +439,15 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     const events = (await readFile(log, "utf8"))
       .trim()
       .split("\n")
-      .map((line) => JSON.parse(line) as { preparedFindings: boolean });
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            preparedFindings: boolean;
+            dirtyContinuation: boolean;
+          },
+      );
     expect(events.at(-1)?.preparedFindings).toBe(true);
+    expect(events.at(-1)?.dirtyContinuation).toBe(true);
     expect(await readFile(path.join(worktree, "tracked.txt"), "utf8")).toBe(
       "preserve interrupted edits\n",
     );

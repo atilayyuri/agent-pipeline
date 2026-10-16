@@ -31,6 +31,27 @@ describe("Git authentication purpose", () => {
     ]);
   });
 
+  it("lists local commits after a known head for dirty continuation briefs", async () => {
+    const base = "a".repeat(40);
+    const commit = "b".repeat(40);
+    const runner = new FakeProcessRunner([
+      result(`${commit}\x1fResume interrupted work\0`),
+    ]);
+    expect(await new GitAdapter(runner, ".").commitsAfter(base)).toEqual([
+      { sha: commit, subject: "Resume interrupted work" },
+    ]);
+    expect(runner.requests[0]).toMatchObject({
+      command: "git",
+      args: [
+        "log",
+        "-z",
+        "--no-show-signature",
+        "--format=%H%x1f%s",
+        `${base}..HEAD`,
+      ],
+    });
+  });
+
   it("fetches only an exact trusted base with an explicit transport marker", async () => {
     const sha = "c".repeat(40);
     const runner = new FakeProcessRunner([result(), result(sha)]);

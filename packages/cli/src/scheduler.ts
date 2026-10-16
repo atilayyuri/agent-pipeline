@@ -1474,6 +1474,7 @@ async function runLane(
     if (route.next === null && terminal(route.stop))
       report.status = "completed";
   } catch (error) {
+    const workerStopReason = report.workers.at(-1)?.stopReason;
     report.reason =
       renewalFailure !== undefined
         ? "claim-renewal-failed"
@@ -1488,6 +1489,14 @@ async function runLane(
         message: renewalFailure.message,
         data: {
           renewalError: renewalFailure,
+          followUpError: failureFromUnknown(error),
+        },
+      };
+    } else if (workerStopReason !== undefined) {
+      report.error = {
+        ...workerStopReason,
+        data: {
+          workerStopReason,
           followUpError: failureFromUnknown(error),
         },
       };

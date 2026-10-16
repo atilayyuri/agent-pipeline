@@ -926,6 +926,20 @@ describe("registered supervisor and installation commands", () => {
           },
         });
       }
+      if (code === "CANCELLED") {
+        expect(outcome).toMatchObject({
+          data: {
+            observation: {
+              error: {
+                data: {
+                  workerStopReason: { code: "CANCELLED" },
+                  followUpError: { code: "COMMAND_FAILED" },
+                },
+              },
+            },
+          },
+        });
+      }
       expect(JSON.parse(JSON.stringify(outcome))).toEqual(outcome);
     },
   );

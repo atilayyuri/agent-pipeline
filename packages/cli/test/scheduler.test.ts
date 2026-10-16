@@ -583,25 +583,30 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
       const execute = dependencies.execute;
       const workerEnvironment = dependencies.workerEnvironment;
       const clearIntervalNormally = clearInterval;
-      const setTimer = vi.spyOn(globalThis, "setTimeout");
+      const setTimerNormally = setTimeout;
+      const expiryTimers = new Set<ReturnType<typeof setTimeout>>();
+      const setTimer = vi
+        .spyOn(globalThis, "setTimeout")
+        .mockImplementation((callback, ms, ...args: unknown[]) => {
+          const timer = setTimerNormally(callback, ms, ...args);
+          if (ms !== undefined && ms > 30_000 && ms <= 60_000) {
+            expiryTimers.add(timer);
+          }
+          return timer;
+        });
       const clearTimer = vi.spyOn(globalThis, "clearTimeout");
       let finishRenewal: (() => void) | undefined;
       let markRenewalStarted: (() => void) | undefined;
       const renewalStarted = new Promise<void>((resolve) => {
         markRenewalStarted = resolve;
       });
+      // Complete renewal only after teardown stops its interval.
       const stopInterval = vi
         .spyOn(globalThis, "clearInterval")
         .mockImplementation((timer) => {
           clearIntervalNormally(timer);
           finishRenewal?.();
         });
-      const expiryTimers = () =>
-        setTimer.mock.calls.flatMap(([, ms], index) =>
-          ms !== undefined && ms > 30_000 && ms <= 60_000
-            ? [setTimer.mock.results[index]?.value]
-            : [],
-        );
       let renewals = 0;
       let expiryTimersDuringReadBack: number | undefined;
       dependencies.workerEnvironment = async (role) => {
@@ -633,7 +638,7 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
           });
         }
         if (argv[0] === "operate" && renewals > 0) {
-          expiryTimersDuringReadBack = expiryTimers().filter(
+          expiryTimersDuringReadBack = [...expiryTimers].filter(
             (timer) =>
               !clearTimer.mock.calls.some(([cleared]) => cleared === timer),
           ).length;
@@ -649,8 +654,8 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
           ending === "completion" ? "done" : "CONFIG_INVALID",
         );
         expect(renewals).toBe(1);
-        expect(expiryTimers()).toHaveLength(1);
-        for (const timer of expiryTimers()) {
+        expect(expiryTimers.size).toBe(1);
+        for (const timer of expiryTimers) {
           expect(clearTimer).toHaveBeenCalledWith(timer);
         }
         if (ending === "completion") {
@@ -661,7 +666,7 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
           1,
         );
       } finally {
-        for (const timer of expiryTimers()) clearTimeout(timer);
+        for (const timer of expiryTimers) clearTimeout(timer);
         setTimer.mockRestore();
         clearTimer.mockRestore();
         stopInterval.mockRestore();

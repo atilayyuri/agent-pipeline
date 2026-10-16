@@ -1301,16 +1301,6 @@ async function runLane(
         );
         if (timer !== undefined) clearInterval(timer);
         if (renewal !== undefined) await renewal;
-        if (beforeCommit !== undefined) {
-          const afterCommit = await git(
-            dependencies,
-            cwd,
-            ["rev-parse", "HEAD"],
-            workerRole,
-          );
-          if (afterCommit !== beforeCommit)
-            report.commit = { before: beforeCommit, after: afterCommit };
-        }
         report.workers.push(worker);
         report.steps += 1;
         const after = await readRoute(
@@ -1334,6 +1324,16 @@ async function runLane(
                 ? "cancelled"
                 : "worker-failed";
           return report;
+        }
+        if (beforeCommit !== undefined) {
+          const afterCommit = await git(
+            dependencies,
+            cwd,
+            ["rev-parse", "HEAD"],
+            workerRole,
+          );
+          if (afterCommit !== beforeCommit)
+            report.commit = { before: beforeCommit, after: afterCommit };
         }
         if (options.singleStage) {
           report.reason = "stage-executed";
@@ -1533,6 +1533,15 @@ export async function runAgentStage(
     initialRoute,
   );
   const { status, ...observation } = lane;
+  const execution: AgentStageReport["execution"] =
+    status === "dry-run"
+      ? "dry-run"
+      : lane.reason === "stage-executed" &&
+          (lane.claimRelease === undefined || lane.claimRelease === "OK")
+        ? "completed"
+        : lane.workers.length > 0
+          ? "failed"
+          : "parked";
   return {
     role: options.role,
     runtime: options.runtime,
@@ -1541,21 +1550,15 @@ export async function runAgentStage(
     ...(options.namespace === undefined
       ? {}
       : { namespace: options.namespace }),
-    execution:
-      status === "dry-run"
-        ? "dry-run"
-        : lane.reason === "stage-executed" &&
-            (lane.claimRelease === undefined || lane.claimRelease === "OK")
-          ? "completed"
-          : lane.workers.length > 0
-            ? "failed"
-            : "parked",
+    execution,
     delivery:
-      lane.observed?.pr !== undefined
-        ? "pull-request"
-        : lane.commit !== undefined
-          ? "committed"
-          : "not-asserted",
+      options.role !== "builder" || execution !== "completed"
+        ? "not-asserted"
+        : lane.observed?.pr !== undefined
+          ? "pull-request"
+          : lane.commit !== undefined
+            ? "committed"
+            : "not-asserted",
     elapsedMs: Math.round(performance.now() - started),
     workerCount: lane.workers.filter((worker) => worker.started).length,
     observation,

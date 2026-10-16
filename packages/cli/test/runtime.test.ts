@@ -664,6 +664,11 @@ writeFileSync('prompt.json', JSON.stringify(process.argv.slice(2)));`,
     async (runtime) => {
       const root = await workspace("runtime-output");
       directories.push(root);
+      const script = path.join(root, "worker.mjs");
+      await writeFile(
+        script,
+        "process.stdout.write('final worker message');process.stderr.write('worker diagnostic');",
+      );
       const result = await runRuntimeWorker(
         {
           runtime,
@@ -679,12 +684,10 @@ writeFileSync('prompt.json', JSON.stringify(process.argv.slice(2)));`,
           bundleRoot,
           workerEnvironment: () => ({ PATH: process.env.PATH }),
           executable: process.execPath,
-          executableArgs: [
-            "-e",
-            "process.stdout.write('final worker message');process.stderr.write('worker diagnostic')",
-          ],
+          executableArgs: [script],
         },
       );
+      expect(result.exitCode).toBe(0);
       const outputFile = path.join(root, "stage", "runtime-output.json");
       expect(result.outputFile).toBe(outputFile);
       expect(JSON.parse(await readFile(outputFile, "utf8"))).toEqual({

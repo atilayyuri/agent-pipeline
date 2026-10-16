@@ -745,7 +745,7 @@ export async function runRuntimeWorker(
       JSON.stringify({ stdout: result.stdout, stderr: result.stderr }),
       { mode: 0o600, flag: "wx" },
     );
-  } catch (error) {
+  } catch {
     throw new OutcomeError(
       "COMMAND_FAILED",
       "Managed runtime output could not be retained",

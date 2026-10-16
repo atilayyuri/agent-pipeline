@@ -645,8 +645,10 @@ export async function dispatchCommand(
         );
         if (report.execution === "failed" || laneFailed(report.observation)) {
           return new OutcomeError(
-            "COMMAND_FAILED",
-            "Role stage failed; delivery is not asserted",
+            report.observation.error?.code === "OUTPUT_LIMIT"
+              ? "OUTPUT_LIMIT"
+              : "COMMAND_FAILED",
+            `Role stage failed; delivery is not asserted${report.observation.error === undefined ? "" : `: ${report.observation.error.message}`}`,
             report,
           ).outcome;
         }

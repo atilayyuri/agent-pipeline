@@ -499,6 +499,13 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
       "worker-timeout",
       "worker-timeout",
     ]);
+    for (const lane of result.lanes) {
+      expect(lane.error).toMatchObject({
+        code: "TIMEOUT",
+        data: { timeoutMs: 100 },
+      });
+      expect(lane.workers[0]?.stopReason).toEqual(lane.error);
+    }
     expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(2);
     expect(result.elapsedMs).toBeLessThan(5_000);
   });
@@ -1358,6 +1365,15 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
         dependencies,
       ).finally(stopPolling);
       expect(report.observation.reason).toBe(reason);
+      if (stop !== undefined) {
+        expect(report.observation.workers[0]?.stopReason).toMatchObject({
+          code: "CANCELLED",
+          message: "Process was cancelled",
+        });
+        expect(report.observation.error).toEqual(
+          report.observation.workers[0]?.stopReason,
+        );
+      }
       const tree = report.observation.worktrees[0]!;
       expect(tree).toContain("reviewer-1-");
       expect(existsSync(tree)).toBe(false);

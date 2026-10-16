@@ -311,9 +311,13 @@ For a completed builder stage, `agent run` fails with `COMMAND_FAILED` when it f
 This includes edit-only stages: retained worktree edits are not a successful delivery, but remain available for a subsequent managed continuation.
 A newly observed pull request, a changed head on an existing pull request, or a new lane commit preserves the successful result, provided execution and read-back otherwise succeed.
 An existing pull request whose head is unchanged does not establish delivery; the supervisor compares the read-back with the route immediately before the worker ran.
-Its result includes the worker record under `data.observation.workers`; each completed worker records `outputFile`, the local stage-directory `runtime-output.json` containing its stdout and stderr, so an operator can inspect why it stopped.
-When a builder reports no change, open that file and inspect `stdout` and `stderr` for the worker's final message and diagnostics; `execution: "completed"` only means the runtime process finished.
-The file is readable only by its owner, and its contents are never posted to GitHub automatically because they can contain local paths.
+Its result includes the worker record under `data.observation.workers`. Worker stdout and stderr stream to private stage-directory files (`runtime-stdout.jsonl` and `runtime-stderr.log`), without an in-memory event-stream size limit. Known credential strings are redacted while streaming, including across chunk boundaries.
+Each launched worker records `outputFile`, a local `runtime-output.json` manifest with `stdoutFile` and `stderrFile` paths and at most the last 64 KiB of each stream in `stdout` and `stderr`. If process supervision fails, the manifest still links the raw files; its tails may be empty.
+When a builder reports no change, inspect those tails and then the raw files for the worker's final message and diagnostics; `execution: "completed"` only means the runtime process finished.
+Stopped workers report `failure` and a structured `stopReason` containing `code`, `message`, and available diagnostics under `data`; the lane observation also exposes that reason as `error`.
+Timeouts (`TIMEOUT`, with `timeoutMs`), cancellation (`CANCELLED`), and terminating signals (`SIGNAL`) remain distinct. The worker timeout and Copilot AI credit limit are unchanged.
+Size-limited, buffered commands still stop on overflow with `OUTPUT_LIMIT` (exit code 33), including `maxOutputBytes` and the observed `outputBytes`. `agent run` preserves this code and diagnostics rather than returning an unexplained `COMMAND_FAILED`.
+The output files are readable only by their owner, and their contents are never posted to GitHub automatically because they can contain local paths.
 Only builders edit source files; CI healers request policy-approved transient retries and return code failures to builders.
 Builders use `build sync` to merge an advanced trusted base into their clean, claimed non-default branch without rewriting history.
 Conflicting merges stop after a guarded rollback of that merge attempt; successful synchronization requires fresh evidence.

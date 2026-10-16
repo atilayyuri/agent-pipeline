@@ -3,7 +3,12 @@ import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { evaluateBashHook, evaluatePipelineArguments } from "./bash-policy.mjs";
+import {
+  commonCommands,
+  evaluateBashHook,
+  evaluatePipelineArguments,
+  roleCommands,
+} from "./bash-policy.mjs";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const hook = join(root, "scripts", "enforce-bash.mjs");
@@ -16,6 +21,29 @@ function event(agentType, command) {
     tool_input: { command },
   };
 }
+
+test("only the operator can reset durable lane retry budgets", () => {
+  assert.equal(commonCommands.has("retry reset"), false);
+  for (const [role, commands] of Object.entries(roleCommands)) {
+    assert.equal(commands.includes("retry reset"), false);
+    assert.equal(
+      evaluatePipelineArguments(
+        ["retry", "reset", "--issue", "7", "--reason", "Fixed"],
+        role,
+      ).allowed,
+      false,
+    );
+    assert.equal(
+      evaluateBashHook(
+        event(
+          `agent-pipeline:${role}`,
+          "agent-pipeline retry reset --issue 7 --reason Fixed",
+        ),
+      ).allowed,
+      false,
+    );
+  }
+});
 
 const policyCases = [
   [

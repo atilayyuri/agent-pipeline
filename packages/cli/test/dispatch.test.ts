@@ -116,6 +116,16 @@ async function fixture(bindings: CredentialRole[] = roles) {
     claimTokenNonce: randomUUID(),
     createdAt: new Date().toISOString(),
   });
+  const stageComments = new Map<
+    number,
+    Array<{
+      id: number;
+      body: string;
+      created_at: string;
+      user: { login: string };
+    }>
+  >();
+  let commentSequence = 0;
   const github = (request: ProcessRequest) => {
     const args = request.args ?? [];
     if (args.join(" ") === "api user") return identity(request);
@@ -134,8 +144,34 @@ async function fixture(bindings: CredentialRole[] = roles) {
           sha: "e".repeat(40),
         }),
       );
-    if (endpoint.includes("/pulls?") || endpoint.includes("/comments?"))
-      return result("[[]]");
+    const byId = /\/issues\/comments\/(\d+)$/.exec(endpoint);
+    if (byId !== null) {
+      const comment = [...stageComments.values()]
+        .flat()
+        .find((entry) => entry.id === Number(byId[1]));
+      if (comment === undefined) throw new Error("Missing fixture comment");
+      if (args.includes("PATCH"))
+        comment.body = (JSON.parse(request.input!) as { body: string }).body;
+      return result(JSON.stringify(comment));
+    }
+    const onIssue = /\/issues\/(\d+)\/comments/.exec(endpoint);
+    if (onIssue !== null) {
+      const number = Number(onIssue[1]);
+      const comments = stageComments.get(number) ?? [];
+      if (args.includes("POST")) {
+        const comment = {
+          id: ++commentSequence,
+          body: (JSON.parse(request.input!) as { body: string }).body,
+          created_at: new Date().toISOString(),
+          user: JSON.parse(identity(request).stdout) as { login: string },
+        };
+        comments.push(comment);
+        stageComments.set(number, comments);
+        return result(JSON.stringify(comment));
+      }
+      return result(JSON.stringify([comments]));
+    }
+    if (endpoint.includes("/pulls?")) return result("[[]]");
     if (endpoint === "repos/owner/repo/pulls/7")
       return result(
         JSON.stringify({

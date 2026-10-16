@@ -2384,6 +2384,44 @@ describe("trusted evidence policy", () => {
     expect(comments[2]!.body).toContain("44444444-4444-4444-8444-444444444444");
   });
 
+  it("keeps a worker's review decision immutable so it cannot erase a repair round", async () => {
+    const cwd = await workspace("immutable-review-decision");
+    directories.push(cwd);
+    const config = policyConfig({ authentication: { mode: "shared-login" } });
+    config.roles.reviewers = ["builder"];
+    const { runner, comments } = shipRunner(config, "builder");
+    const environment = {
+      AGENT_PIPELINE_ROLE: "reviewer",
+      AGENT_PIPELINE_WORKER_RUN_ID: "55555555-5555-4555-8555-555555555555",
+    };
+    const args = [
+      "review",
+      "post",
+      "--pr",
+      "7",
+      "--sha",
+      headSha,
+      "--namespace",
+      "source",
+      "--summary",
+      "Finding",
+    ];
+    await executeCommand([...args, "--verdict", "request-changes"], {
+      cwd,
+      runner,
+      environment,
+    });
+    const before = comments.map((comment) => comment.body);
+    await expect(
+      executeCommand([...args, "--verdict", "approve"], {
+        cwd,
+        runner,
+        environment,
+      }),
+    ).rejects.toMatchObject({ outcome: { code: "CONFLICT" } });
+    expect(comments.map((comment) => comment.body)).toEqual(before);
+  });
+
   it.each([
     { label: "status:ready-for-human" },
     { label: "status:parked" },

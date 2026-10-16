@@ -326,6 +326,28 @@
       },
       "additionalProperties": false
     },
+    "retryBudgets": {
+      "default": {
+        "repairRounds": 3,
+        "machineryLaps": 3
+      },
+      "type": "object",
+      "properties": {
+        "repairRounds": {
+          "default": 3,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "machineryLaps": {
+          "default": 3,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    },
     "pullRequestPolicy": {
       "default": {
         "requireIndependentReview": true,

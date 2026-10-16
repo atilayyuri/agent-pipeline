@@ -60,6 +60,10 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 
 ## Next
 
+| # | What | Boundary |
+| --- | --- | --- |
+| #125 | Durable, separate retry budgets: 3 rejected repair rounds and 3 infrastructure failure laps by default | GitHub-backed across runs and machines; positive adapter overrides, fail-closed routing, human-only reset. The 12-stage and 3-attempt verification caps remain; spend limits are separate. |
+
 ---
 
 ## Not on the plan, and why

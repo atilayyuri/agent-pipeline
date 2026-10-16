@@ -1358,7 +1358,6 @@ process.stdout.write('{"result":"published"}\\n');
     expect(stopped, JSON.stringify(stopped)).toMatchObject({
       ok: false,
       code: "COMMAND_FAILED",
-      message: expect.stringContaining("Builder produced no change"),
       data: {
         execution: "completed",
         delivery: "not-asserted",
@@ -1366,6 +1365,7 @@ process.stdout.write('{"result":"published"}\\n');
         observation: { observed: { pr: 7, headSha: before, next: "builder" } },
       },
     });
+    expect(stopped.message).toContain("Builder produced no change");
     const observation = stopped.data.observation as {
       commit?: unknown;
       pullRequest?: unknown;

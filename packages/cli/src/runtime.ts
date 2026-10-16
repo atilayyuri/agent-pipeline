@@ -16,6 +16,7 @@ import {
   type BuildReviewVerdict,
 } from "./artifacts.js";
 import type { ProcessResult, ProcessRunner } from "./process.js";
+import type { PreparedReading } from "./required-reading.js";
 import {
   COPILOT_MIN_AI_CREDITS,
   selectWorkerModel,
@@ -131,6 +132,9 @@ function epicStageInstructions(request: RuntimeWorkerRequest): string[] {
 
 export interface RuntimeDependencies {
   runner: ProcessRunner;
+  prepareReading?: (
+    request: RuntimeWorkerRequest,
+  ) => Promise<PreparedReading | undefined>;
   bundleRoot?: string;
   cliPath?: string;
   workerEnvironment: (
@@ -526,9 +530,12 @@ export async function runRuntimeWorker(
   if (request.runtime === "copilot") {
     await assertCopilotProjectHooksAbsent(request.cwd, bundleRoot, environment);
   }
+  await mkdir(request.stageDirectory, { recursive: true, mode: 0o700 });
+  const reading = await dependencies.prepareReading?.(request);
   const prompt = [
     workerEfficiencyInstructions,
     stripFrontmatter(brief),
+    ...(reading === undefined ? [] : [reading.instructions]),
     `You are the ${request.role} worker for issue #${request.issue}.`,
     request.pr === undefined
       ? "This is an issue stage."
@@ -700,6 +707,8 @@ export async function runRuntimeWorker(
   if (hasReferences) args.push("--add-dir", referenceDirectory);
   if (request.review !== undefined)
     args.push("--add-dir", request.review.directory);
+  if (reading !== undefined)
+    args.push("--add-dir", path.join(request.stageDirectory, "reading"));
   const started = performance.now();
   let spawned = false;
   let result: ProcessResult | undefined;
@@ -721,6 +730,10 @@ export async function runRuntimeWorker(
       AGENT_PIPELINE_LANE_NONCE: request.laneNonce,
       AGENT_PIPELINE_WORKTREE: request.cwd,
       AGENT_PIPELINE_STAGE_DIRECTORY: request.stageDirectory,
+      AGENT_PIPELINE_READING_DIRECTORY:
+        reading === undefined
+          ? undefined
+          : path.join(request.stageDirectory, "reading"),
       AGENT_PIPELINE_MANAGED_DIRTY_RESUME: undefined,
       AGENT_PIPELINE_DIRTY_RESUME_ENDPOINT: undefined,
       AGENT_PIPELINE_DIRTY_RESUME_TOKEN: undefined,

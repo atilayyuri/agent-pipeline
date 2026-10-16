@@ -225,7 +225,7 @@ async function trustedNode(
         (await realpath(path.join(directory, "node"))) ===
         (await realpath(process.execPath))
       );
-    } catch {
+    } catch (error) {
       if (!isMissing(error)) return false;
     }
   }
@@ -304,7 +304,7 @@ async function assertCopilotProjectHooksAbsent(
         );
       }
       files = await readdir(directory);
-    } catch {
+    } catch (error) {
       if (isMissing(error)) continue;
       throw error;
     }

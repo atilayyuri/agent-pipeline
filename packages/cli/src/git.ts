@@ -284,6 +284,32 @@ export class GitAdapter {
     ].sort();
   }
 
+  async commitsAfter(
+    baseSha: string,
+  ): Promise<Array<{ sha: string; subject: string }>> {
+    assertRangeSha(baseSha, "base");
+    const output = await this.execute([
+      "log",
+      "-z",
+      "--no-show-signature",
+      "--format=%H%x1f%s",
+      `${baseSha}..HEAD`,
+    ]);
+    return output
+      .split("\0")
+      .filter(Boolean)
+      .map((entry) => {
+        const [sha = "", subject = ""] = entry.split("\x1f");
+        if (!/^[0-9a-f]{40}$/.test(sha)) {
+          throw new OutcomeError(
+            "MALFORMED",
+            "Git returned an invalid local commit inventory",
+          );
+        }
+        return { sha, subject };
+      });
+  }
+
   async worktreePaths(): Promise<string[]> {
     // `git ls-files --others` without --exclude-standard, -x or -X also lists
     // ignored files. That is deliberate: formatter writes to ignored files must

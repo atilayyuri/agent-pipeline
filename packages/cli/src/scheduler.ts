@@ -32,6 +32,7 @@ import {
   BuildReviewVerdictSchema,
   type BuildReviewVerdict,
 } from "./artifacts.js";
+import { GitAdapter } from "./git.js";
 
 export const maximumConcurrency = 8;
 const GIT_DIAGNOSTIC_TAIL_CHARACTERS = 2_048;
@@ -1141,6 +1142,12 @@ async function runLane(
       const laneNonce = metadata.nonce;
       let preparedIssueContract: { title: string; body: string } | undefined;
       let preparedReviewVerdicts: BuildReviewVerdict[] | undefined;
+      let dirtyContinuation:
+        | {
+            paths: string[];
+            commits: Array<{ sha: string; subject: string }>;
+          }
+        | undefined;
       const scopeIssue = route.child ?? issue;
       try {
         if (managedDirtyResume) {
@@ -1208,6 +1215,16 @@ async function runLane(
             }
             return parsed.data;
           });
+          const resumedGit = new GitAdapter(
+            dependencies.gitRunner?.("builder") ?? dependencies.runner,
+            cwd,
+          );
+          dirtyContinuation = {
+            paths: await resumedGit.dirtyPaths(),
+            commits: await resumedGit.commitsAfter(
+              route.headSha ?? metadata.baseSha,
+            ),
+          };
         }
         await writeFile(
           path.join(owned.directory, "owner.json"),
@@ -1296,6 +1313,7 @@ async function runLane(
             ...(preparedReviewVerdicts === undefined
               ? {}
               : { preparedReviewVerdicts }),
+            ...(dirtyContinuation === undefined ? {} : { dirtyContinuation }),
           },
           dependencies,
         );

@@ -27,6 +27,7 @@ async function fixture(
   options: {
     delay?: number;
     fail?: number;
+    commit?: number;
     noProgress?: number;
     progressAfter?: number;
     review?: boolean;
@@ -60,6 +61,7 @@ async function fixture(
     script,
     `
 import {appendFileSync,readFileSync,writeFileSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
 const issue = Number(process.env.AGENT_PIPELINE_ISSUE);
 const role = process.env.AGENT_PIPELINE_ROLE;
 const record = (event) => appendFileSync(${JSON.stringify(log)}, JSON.stringify({
@@ -89,7 +91,12 @@ if (${options.barrier ?? 0} > 1) {
       begin();
     }
   }, 10);
-} else begin();`,
+} else begin();
+if (role === 'builder' && issue === ${options.commit ?? -1}) {
+  writeFileSync('committed.txt', 'committed\\n');
+  execFileSync('git', ['add', 'committed.txt']);
+  execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--quiet', '-m', 'fixture commit']);
+}`,
   );
   const calls: Array<{ argv: readonly string[]; cwd: string; role: string }> =
     [];
@@ -988,6 +995,40 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     expect(calls.find((call) => call.argv[1] === "release")?.argv).toContain(
       "--pr",
     );
+  });
+
+  it("records a new builder commit as isolated-stage delivery", async () => {
+    const { dependencies } = await fixture({ commit: 1 });
+    const result = await runAgentStage(
+      { role: "builder", issue: 1, runtime: "claude" },
+      dependencies,
+    );
+    expect(result).toMatchObject({
+      execution: "completed",
+      delivery: "committed",
+    });
+    expect(result.observation.commit?.before).toMatch(/^[0-9a-f]{40}$/);
+    expect(result.observation.commit?.after).toMatch(/^[0-9a-f]{40}$/);
+    expect(result.observation.commit?.after).not.toBe(
+      result.observation.commit?.before,
+    );
+    expect(result.observation.workers[0]?.outputFile).toMatch(
+      /runtime-output\.json$/,
+    );
+  });
+
+  it("records an observed pull request as isolated-stage delivery without a local commit", async () => {
+    const { dependencies } = await fixture({ review: true });
+    const result = await runAgentStage(
+      { role: "builder", issue: 1, runtime: "copilot" },
+      dependencies,
+    );
+    expect(result).toMatchObject({
+      execution: "completed",
+      delivery: "pull-request",
+      observation: { observed: { pr: 101, next: "reviewer" } },
+    });
+    expect(result.observation.commit).toBeUndefined();
   });
 
   it("supports explicitly local inspection without assuming or querying GitHub claims", async () => {

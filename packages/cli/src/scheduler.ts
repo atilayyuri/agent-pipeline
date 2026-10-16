@@ -102,6 +102,7 @@ export interface LaneReport {
   elapsedMs: number;
   workers: RuntimeWorkerResult[];
   worktrees: string[];
+  commit?: { before: string; after: string };
   claimRelease?: string;
   error?: { code: string; message: string; data?: unknown };
   observed?: {
@@ -119,7 +120,7 @@ export interface AgentStageReport {
   pr?: number;
   namespace?: string;
   execution: "completed" | "failed" | "parked" | "dry-run";
-  delivery: "not-asserted";
+  delivery: "not-asserted" | "committed" | "pull-request";
   elapsedMs: number;
   workerCount: number;
   observation: Omit<LaneReport, "status">;
@@ -1240,6 +1241,10 @@ async function runLane(
             mode: 0o600,
           },
         );
+        const beforeCommit =
+          workerRole === "builder"
+            ? await git(dependencies, cwd, ["rev-parse", "HEAD"], workerRole)
+            : undefined;
         const worker = await runRuntimeWorker(
           {
             ...(options.modelSelection === undefined
@@ -1337,6 +1342,16 @@ async function runLane(
                 ? "cancelled"
                 : "worker-failed";
           return report;
+        }
+        if (beforeCommit !== undefined) {
+          const afterCommit = await git(
+            dependencies,
+            cwd,
+            ["rev-parse", "HEAD"],
+            workerRole,
+          );
+          if (afterCommit !== beforeCommit)
+            report.commit = { before: beforeCommit, after: afterCommit };
         }
         if (options.singleStage) {
           report.reason = "stage-executed";
@@ -1536,6 +1551,15 @@ export async function runAgentStage(
     initialRoute,
   );
   const { status, ...observation } = lane;
+  const execution: AgentStageReport["execution"] =
+    status === "dry-run"
+      ? "dry-run"
+      : lane.reason === "stage-executed" &&
+          (lane.claimRelease === undefined || lane.claimRelease === "OK")
+        ? "completed"
+        : lane.workers.length > 0
+          ? "failed"
+          : "parked";
   return {
     role: options.role,
     runtime: options.runtime,
@@ -1544,16 +1568,15 @@ export async function runAgentStage(
     ...(options.namespace === undefined
       ? {}
       : { namespace: options.namespace }),
-    execution:
-      status === "dry-run"
-        ? "dry-run"
-        : lane.reason === "stage-executed" &&
-            (lane.claimRelease === undefined || lane.claimRelease === "OK")
-          ? "completed"
-          : lane.workers.length > 0
-            ? "failed"
-            : "parked",
-    delivery: "not-asserted",
+    execution,
+    delivery:
+      options.role !== "builder" || execution !== "completed"
+        ? "not-asserted"
+        : lane.observed?.pr !== undefined
+          ? "pull-request"
+          : lane.commit !== undefined
+            ? "committed"
+            : "not-asserted",
     elapsedMs: Math.round(performance.now() - started),
     workerCount: lane.workers.filter((worker) => worker.started).length,
     observation,

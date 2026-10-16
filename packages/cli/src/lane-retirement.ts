@@ -185,8 +185,6 @@ export async function retireMergedLane(input: {
       reason: "Managed lane HEAD does not match the merged pull request head",
     };
   }
-  await git(input.runner, input.cwd, ["worktree", "remove", "--", worktree]);
-  await git(input.runner, input.cwd, ["branch", "-D", "--", metadata.branch]);
   const current = await metadataAt(
     record,
     input.repository,
@@ -203,7 +201,28 @@ export async function retireMergedLane(input: {
       "Managed lane metadata changed during retirement",
     );
   }
-  await unlink(record);
+  await git(input.runner, input.cwd, ["worktree", "remove", "--", worktree]);
+  try {
+    await git(input.runner, input.cwd, ["branch", "-D", "--", metadata.branch]);
+  } catch (error) {
+    if (error instanceof OutcomeError && error.outcome.code === "GIT_FAILURE") {
+      throw new OutcomeError(
+        "GIT_FAILURE",
+        "Managed lane was partially retired: its worktree was removed but its local branch and record remain; retire it by hand",
+        error.outcome.data,
+      );
+    }
+    throw error;
+  }
+  try {
+    await unlink(record);
+  } catch (error) {
+    throw new OutcomeError(
+      "GIT_FAILURE",
+      "Managed lane was partially retired: its worktree and local branch were removed but its record remains; retire it by hand",
+      { error: error instanceof Error ? error.message : String(error) },
+    );
+  }
   return {
     state: "retired",
     issue: input.issue,

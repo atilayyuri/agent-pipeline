@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { retireMergedLane } from "../src/lane-retirement.js";
-import { NodeProcessRunner } from "../src/process.js";
+import { NodeProcessRunner, type ProcessRunner } from "../src/process.js";
 
 const directories: string[] = [];
 const repository = "owner/repo";
@@ -72,9 +72,12 @@ async function lane(issue = 9, value = nonce) {
   return { root, directory, worktree, branch, headSha };
 }
 
-async function retire(fixture: Awaited<ReturnType<typeof lane>>) {
+async function retire(
+  fixture: Awaited<ReturnType<typeof lane>>,
+  runner: ProcessRunner = new NodeProcessRunner(),
+) {
   return await retireMergedLane({
-    runner: new NodeProcessRunner(),
+    runner,
     cwd: fixture.root,
     repository,
     issue: 9,
@@ -168,5 +171,46 @@ describe("managed lane retirement", () => {
     await expect(
       access(path.join(fixture.directory, "lanes", "9.json")),
     ).resolves.toBeUndefined();
+  });
+
+  it("does not remove a lane when its record changes before retirement", async () => {
+    const fixture = await lane();
+    const record = path.join(fixture.directory, "lanes", "9.json");
+    const runner: ProcessRunner = {
+      run: async (request) => {
+        const response = await new NodeProcessRunner().run(request);
+        if (
+          request.command === "git" &&
+          request.args?.join(" ") === "rev-parse HEAD"
+        ) {
+          const changedNonce = "33333333-3333-4333-8333-333333333333";
+          await writeFile(
+            record,
+            JSON.stringify({
+              version: 1,
+              repository,
+              issue: 9,
+              nonce: changedNonce,
+              branch: `agent-pipeline/issue-9-${changedNonce.slice(0, 8)}`,
+              worktree: fixture.worktree,
+              baseSha: fixture.headSha,
+              mode: "build",
+            }),
+          );
+        }
+        return response;
+      },
+    };
+
+    await expect(retire(fixture, runner)).rejects.toMatchObject({
+      outcome: {
+        code: "CONFLICT",
+        message: "Managed lane metadata changed during retirement",
+      },
+    });
+    await expect(access(fixture.worktree)).resolves.toBeUndefined();
+    expect(git(fixture.root, "rev-parse", "--verify", fixture.branch)).toMatch(
+      /^[0-9a-f]{40}$/,
+    );
   });
 });

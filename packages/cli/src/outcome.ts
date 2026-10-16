@@ -15,6 +15,7 @@ export const exitCodes = {
   GIT_FAILURE: 30,
   GITHUB_FAILURE: 31,
   COMMAND_FAILED: 32,
+  OUTPUT_LIMIT: 33,
   INTERNAL: 70,
 } as const;
 

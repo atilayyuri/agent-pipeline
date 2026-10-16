@@ -1,4 +1,4 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { NodeProcessRunner } from "../src/process.js";
@@ -115,6 +115,112 @@ describe("process runner", () => {
       stdout: "a; echo injected",
       timedOut: false,
     });
+  });
+
+  it.each(["stdout", "stderr", "combined"] as const)(
+    "reports the output limit and observed bytes for %s overflow",
+    async (stream) => {
+      await expect(
+        new NodeProcessRunner().run({
+          command: process.execPath,
+          args: [
+            "-e",
+            `const {writeSync} = require('node:fs');
+${
+  stream === "combined"
+    ? "writeSync(1, Buffer.alloc(1024)); writeSync(2, Buffer.alloc(1024));"
+    : `writeSync(${stream === "stdout" ? 1 : 2}, Buffer.alloc(2048));`
+}`,
+          ],
+          maxOutputBytes: 1024,
+        }),
+      ).rejects.toMatchObject({
+        outcome: {
+          code: "OUTPUT_LIMIT",
+          message: "Process output exceeded limit",
+          data: { maxOutputBytes: 1024, outputBytes: 2048 },
+        },
+      });
+    },
+  );
+
+  it("accepts output exactly at the configured limit", async () => {
+    const response = await new NodeProcessRunner().run({
+      command: process.execPath,
+      args: ["-e", "process.stdout.write('x'.repeat(1024))"],
+      maxOutputBytes: 1024,
+    });
+    expect(response.exitCode).toBe(0);
+    expect(response.stdout).toHaveLength(1024);
+  });
+
+  it("rejects ambiguous file-backed output limits before spawning", async () => {
+    const onSpawn = vi.fn();
+    await expect(
+      new NodeProcessRunner().run({
+        command: process.execPath,
+        maxOutputBytes: 1024,
+        outputFiles: { stdout: "unused-stdout", stderr: "unused-stderr" },
+        onSpawn,
+      }),
+    ).rejects.toMatchObject({ outcome: { code: "INVALID_INPUT" } });
+    expect(onSpawn).not.toHaveBeenCalled();
+  });
+
+  it("redacts secrets across streamed chunk boundaries without corrupting UTF-8", async () => {
+    const directory = await workspace("process-file-output");
+    const stdout = path.join(directory, "stdout");
+    const stderr = path.join(directory, "stderr");
+    try {
+      const response = await new NodeProcessRunner().run({
+        command: process.execPath,
+        args: [
+          "-e",
+          `const {writeSync} = require('node:fs');
+writeSync(1, 'prefix private-');
+writeSync(2, 'before private-');
+setTimeout(() => {
+  writeSync(1, 'secret ');
+  writeSync(1, Buffer.from([0xe2]));
+  setTimeout(() => writeSync(1, Buffer.from([0x82, 0xac])), 20);
+  writeSync(2, 'secret after');
+}, 20);`,
+        ],
+        outputFiles: { stdout, stderr, redactions: ["private-secret"] },
+      });
+      expect(response).toMatchObject({
+        exitCode: 0,
+        stdout: "prefix [REDACTED] €",
+        stderr: "before [REDACTED] after",
+      });
+      expect(await readFile(stdout, "utf8")).toBe(response.stdout);
+      expect(await readFile(stderr, "utf8")).toBe(response.stderr);
+      for (const file of [stdout, stderr]) {
+        expect((await stat(file)).mode & 0o777).toBe(0o600);
+      }
+    } finally {
+      await cleanup(directory);
+    }
+  });
+
+  it("refuses to overwrite an existing output file before spawning", async () => {
+    const directory = await workspace("process-existing-output");
+    const stdout = path.join(directory, "stdout");
+    const onSpawn = vi.fn();
+    try {
+      await writeFile(stdout, "keep this");
+      await expect(
+        new NodeProcessRunner().run({
+          command: process.execPath,
+          outputFiles: { stdout, stderr: path.join(directory, "stderr") },
+          onSpawn,
+        }),
+      ).rejects.toMatchObject({ code: "EEXIST" });
+      expect(onSpawn).not.toHaveBeenCalled();
+      expect(await readFile(stdout, "utf8")).toBe("keep this");
+    } finally {
+      await cleanup(directory);
+    }
   });
 
   it("terminates commands that exceed their timeout", async () => {

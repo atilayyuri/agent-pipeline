@@ -855,6 +855,81 @@ describe("registered supervisor and installation commands", () => {
     expect(observed).toBe("exact-supervisor-version");
   });
 
+  it.each(["OUTPUT_LIMIT", "TIMEOUT", "CANCELLED"] as const)(
+    "preserves the worker's %s reason in agent run JSON",
+    async (code) => {
+      const f = await fixture(["triager"]);
+      const controller = new AbortController();
+      const runner = new RoutingRunner(async (request) => {
+        if (request.command === "git") return await f.basicGit(request);
+        if (request.command === "gh") return f.github(request);
+        request.onSpawn?.(process.pid);
+        if (code === "OUTPUT_LIMIT") {
+          throw new OutcomeError(
+            "OUTPUT_LIMIT",
+            "Process output exceeded limit",
+            {
+              maxOutputBytes: 1024,
+              outputBytes: 2048,
+            },
+          );
+        }
+        if (code === "CANCELLED") controller.abort();
+        return {
+          ...result("", 1),
+          timedOut: code === "TIMEOUT",
+          signal: "SIGTERM" as const,
+        };
+      });
+      const outcome = await f.invoke(
+        [
+          "agent",
+          "run",
+          "--role",
+          "triager",
+          "--issue",
+          "9",
+          "--timeout-ms",
+          "10000",
+        ],
+        runner,
+        controller.signal,
+      );
+      expect(outcome).toMatchObject({
+        ok: false,
+        code: code === "OUTPUT_LIMIT" ? "OUTPUT_LIMIT" : "COMMAND_FAILED",
+        data: {
+          execution: "failed",
+          delivery: "not-asserted",
+          observation: {
+            error: { code },
+            workers: [{ failure: code, stopReason: { code } }],
+          },
+        },
+      });
+      expect(outcome.message).not.toBe(
+        "Role stage failed; delivery is not asserted",
+      );
+      if (code === "OUTPUT_LIMIT") {
+        expect(outcome).toMatchObject({
+          data: {
+            observation: {
+              error: { data: { maxOutputBytes: 1024, outputBytes: 2048 } },
+              workers: [
+                {
+                  stopReason: {
+                    data: { maxOutputBytes: 1024, outputBytes: 2048 },
+                  },
+                },
+              ],
+            },
+          },
+        });
+      }
+      expect(JSON.parse(JSON.stringify(outcome))).toEqual(outcome);
+    },
+  );
+
   it("forwards cancellation to lazy identity verification and blocks the subsequent API request", async () => {
     const f = await fixture(["reviewer"]);
     const controller = new AbortController();

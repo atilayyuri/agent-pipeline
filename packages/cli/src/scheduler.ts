@@ -1403,6 +1403,7 @@ async function runLane(
           return report;
         }
         if (worker.cancelled || worker.timedOut || worker.exitCode !== 0) {
+          if (worker.stopReason !== undefined) report.error = worker.stopReason;
           report.reason = deadline.signal.aborted
             ? "lane-timeout"
             : worker.timedOut

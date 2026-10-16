@@ -17,6 +17,7 @@ describe("stable outcome model", () => {
       BLOCKED: 16,
       UNKNOWN: 19,
       GITHUB_FAILURE: 31,
+      OUTPUT_LIMIT: 33,
       INTERNAL: 70,
     });
     const outcome = failureFromUnknown(new OutcomeError("STALE", "moved"));

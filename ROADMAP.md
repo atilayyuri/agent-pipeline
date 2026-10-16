@@ -53,13 +53,13 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | #103 | Expose dirty continuation inventory to builders | [PR #108](https://github.com/atilayyuri/agent-pipeline/pull/108) |
 | #106 | Reject no-op repair builder stages | [PR #110](https://github.com/atilayyuri/agent-pipeline/pull/110) |
 | #111 | Document the sealed handoff lifecycle | [PR #113](https://github.com/atilayyuri/agent-pipeline/pull/113) |
+| #114 | Document builder command and source boundaries | [PR #117](https://github.com/atilayyuri/agent-pipeline/pull/117) |
 
 ---
 
 ## Next
 
-1. #114 — A builder ends its stage with no change after probing a command its role may not run.
-2. #101 — Release v0.3.9: bump the version strings.
+1. #101 — Release v0.3.9: bump the version strings.
 
 ---
 

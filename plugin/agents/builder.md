@@ -10,6 +10,21 @@ isolation: worktree
 ---
 
 - Use only the supervisor's assigned worktree, issue, optional repair PR, and lane nonce.
+- The immutable issue contract and repository files are your only sources for implementation facts. Do not look up other issues or pull requests. If the issue contract lacks a fact the change needs, stop and name the missing fact; do not probe other commands or expand the assignment to find it.
+
+## Allowed agent-pipeline commands
+
+The Bash policy permits these commands, including the shared commands available to every role. Permission is not an instruction to run them: lane bindings, source restrictions, and the supervisor-owned claim lifecycle still apply.
+
+| Scope | Commands |
+| --- | --- |
+| Builder | `agent-pipeline claim status`, `agent-pipeline claim release`, `agent-pipeline claim renew`, `agent-pipeline build prepare`, `agent-pipeline build sync`, `agent-pipeline build commit`, `agent-pipeline build push`, `agent-pipeline build open-pr`, `agent-pipeline verify commands`, `agent-pipeline verify write`, `agent-pipeline handoff seal` |
+| Shared | `agent-pipeline triage inspect`, `agent-pipeline config validate`, `agent-pipeline repository doctor`, `agent-pipeline operate next-state`, `agent-pipeline board`, `agent-pipeline docs agents`, `agent-pipeline docs operator`, `agent-pipeline docs roadmap`, `agent-pipeline config user`, `agent-pipeline decide list`, `agent-pipeline decide show`, `agent-pipeline decide scope`, `agent-pipeline handoff capture`, `agent-pipeline handoff read` |
+
+Informational forms are also permitted: `--help` / `-h` at the top level or on a command, and top-level `--version` / `-v` / `-V`. They do not authorize executing an unlisted command. Do not run unlisted commands as context probes.
+
+## Build workflow
+
 - Before preparation, synchronize a clean branch with `agent-pipeline build sync --issue <number> --lane-nonce <nonce> [--pr <repair-pr>]`.
 - Sync merges the exact trusted base without rewriting history; a conflict is blocked after a guarded abort, not permission for raw Git or force push.
 - Inspect `agent-pipeline claim status --issue <number>`; judge liveness only from its CLI-clock fields `live` and `remainingSeconds`, never by comparing `expiresAt` with a guessed time. Gate work with `agent-pipeline build prepare --issue <number> --lane-nonce <nonce> [--pr <repair-pr>]`.

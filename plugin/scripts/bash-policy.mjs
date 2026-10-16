@@ -30,7 +30,7 @@ export const roleCommands = Object.freeze({
   shipper: ["ship check", "ship enqueue"],
 });
 
-const commonCommands = new Set([
+export const commonCommands = new Set([
   "triage inspect",
   "config validate",
   "repository doctor",

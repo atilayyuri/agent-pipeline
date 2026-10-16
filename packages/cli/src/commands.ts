@@ -118,6 +118,7 @@ import {
 import { OutcomeError, success, type Outcome } from "./outcome.js";
 import type { ProcessRunner } from "./process.js";
 import { authorizeManagedDirtyResume } from "./managed-dirty-resume.js";
+import { retireMergedLane, type LaneRetirement } from "./lane-retirement.js";
 
 export interface CommandEnvironment {
   cwd: string;
@@ -5447,6 +5448,34 @@ async function recordEpicChildrenState(
   return children.map((child) => child.issue);
 }
 
+async function retireConfirmedLane(
+  commandContext: CommandContext,
+  githubAdapter: GitHubAdapter,
+  issue: number,
+  headSha: string,
+): Promise<
+  LaneRetirement | { state: "failed"; issue: number; reason: string }
+> {
+  try {
+    return await retireMergedLane({
+      runner: commandContext.runner,
+      cwd: commandContext.cwd,
+      repository: githubAdapter.repository,
+      issue,
+      headSha,
+    });
+  } catch (error) {
+    return {
+      state: "failed",
+      issue,
+      reason:
+        error instanceof OutcomeError
+          ? error.outcome.message
+          : "Unexpected error while retiring the managed lane",
+    };
+  }
+}
+
 async function commandShipEnqueue(
   commandContext: CommandContext,
   parsed: ParsedArguments,
@@ -5495,6 +5524,12 @@ async function commandShipEnqueue(
       identity.issue,
       "merged",
     );
+    const retirement = await retireConfirmedLane(
+      commandContext,
+      githubAdapter,
+      identity.issue,
+      observed.headSha,
+    );
     return success("Merge is already confirmed", {
       ...(children.length === 0 ? {} : { children }),
       pr: prNumber,
@@ -5502,6 +5537,7 @@ async function commandShipEnqueue(
       merged: true,
       mergeCommitSha: observed.mergeCommitSha,
       idempotent: true,
+      retirement,
     });
   }
   const verified = await verifyShip(githubAdapter, prNumber);
@@ -5570,6 +5606,14 @@ async function commandShipEnqueue(
     verified.verified.build.issue,
     merged ? "merged" : "merge-queued",
   );
+  const retirement = merged
+    ? await retireConfirmedLane(
+        commandContext,
+        githubAdapter,
+        verified.verified.build.issue,
+        verified.scope.pr.headSha,
+      )
+    : undefined;
   return success("Protected merge state verified", {
     ...verified.data,
     ...(children.length === 0 ? {} : { children }),
@@ -5577,6 +5621,7 @@ async function commandShipEnqueue(
     queue,
     autoMergeEnabled: after.autoMergeEnabled,
     mergeCommitSha: after.mergeCommitSha,
+    ...(retirement === undefined ? {} : { retirement }),
   });
 }
 

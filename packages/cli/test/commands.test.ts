@@ -125,16 +125,19 @@ function policyRoute(
 function prJson(
   buildBody: string,
   autoMerge: unknown = null,
+  merged = false,
 ): Record<string, unknown> {
   return {
     number: 7,
     title: "PR",
     body: buildBody,
-    state: "open",
+    state: merged ? "closed" : "open",
     user: { login: "builder" },
     labels: [],
     draft: false,
     auto_merge: autoMerge,
+    merged_at: merged ? "2026-08-19T10:05:00.000Z" : null,
+    merge_commit_sha: merged ? baseSha : null,
     changed_files: 3001,
     additions: 4,
     deletions: 0,
@@ -505,6 +508,54 @@ function shipRunner(
       workflowAttempt = attempt;
     },
   };
+}
+
+async function managedLane(root: string) {
+  const directory = path.join(root, ".git", "agent-pipeline");
+  const worktree = path.join(directory, "worktrees", "issue-9");
+  const branch = "agent-pipeline/issue-9-11111111";
+  await mkdir(path.join(directory, "lanes"), { recursive: true });
+  await mkdir(worktree, { recursive: true });
+  await writeFile(
+    path.join(directory, "lanes", "9.json"),
+    JSON.stringify({
+      version: 1,
+      repository: "owner/repo",
+      issue: 9,
+      nonce: "11111111-1111-4111-8111-111111111111",
+      branch,
+      worktree,
+      baseSha,
+      mode: "build",
+    }),
+  );
+  return { branch, directory, worktree };
+}
+
+function shipRunnerWithLane(
+  root: string,
+  delegate: RoutingRunner,
+  lane: Awaited<ReturnType<typeof managedLane>>,
+  pullRequest: () => Record<string, unknown>,
+  dirty = false,
+) {
+  return new RoutingRunner(async (request) => {
+    const args = request.args ?? [];
+    const joined = args.join(" ");
+    if (joined === "api repos/owner/repo/pulls/7")
+      return result(JSON.stringify(pullRequest()));
+    if (request.command === "git") {
+      if (joined === "rev-parse --path-format=absolute --git-common-dir")
+        return result(path.join(root, ".git"));
+      if (joined === "status --porcelain=v1 --untracked-files=all")
+        return result(dirty ? "?? untracked.txt\n" : "");
+      if (joined === "branch --show-current") return result(lane.branch);
+      if (joined === "rev-parse HEAD") return result(headSha);
+      if (joined === `worktree remove -- ${lane.worktree}`) return result();
+      if (joined === `branch -D -- ${lane.branch}`) return result();
+    }
+    return await delegate.run(request);
+  });
 }
 
 describe("builder repair findings", () => {
@@ -2906,6 +2957,107 @@ describe("release-blocking command integrity", () => {
     expect(runner.requests[mergeIndex - 1]?.args?.join(" ")).toBe(
       "api repos/owner/repo/pulls/7",
     );
+    expect(outcome.data).not.toHaveProperty("retirement");
+    expect(
+      runner.requests.some(
+        (request) =>
+          request.args?.join(" ") ===
+          "rev-parse --path-format=absolute --git-common-dir",
+      ),
+    ).toBe(false);
+  });
+
+  it("retires a lane when shipping confirms a fresh merge", async () => {
+    const root = await workspace("ship-fresh-lane-retirement");
+    directories.push(root);
+    const config = policyConfig();
+    const fixture = shipRunner(config);
+    const lane = await managedLane(root);
+    let merged = false;
+    const runner = shipRunnerWithLane(root, fixture.runner, lane, () =>
+      prJson(encodeArtifact("build-record", fixture.build), null, merged),
+    );
+    const route = runner.run.bind(runner);
+    runner.run = async (request) => {
+      if (request.args?.[0] === "pr" && request.args[1] === "merge")
+        merged = true;
+      return await route(request);
+    };
+
+    const outcome = await executeCommand(["ship", "enqueue", "--pr", "7"], {
+      cwd: root,
+      runner,
+    });
+
+    expect(outcome).toMatchObject({
+      ok: true,
+      data: {
+        merged: true,
+        retirement: { state: "retired", issue: 9, branch: lane.branch },
+      },
+    });
+    expect(
+      runner.requests.some(
+        (request) =>
+          request.args?.join(" ") === `worktree remove -- ${lane.worktree}`,
+      ),
+    ).toBe(true);
+  });
+
+  it("retires a lane after finding its pull request already merged", async () => {
+    const root = await workspace("ship-existing-lane-retirement");
+    directories.push(root);
+    const config = policyConfig();
+    const fixture = shipRunner(config);
+    const lane = await managedLane(root);
+    const runner = shipRunnerWithLane(root, fixture.runner, lane, () =>
+      prJson(encodeArtifact("build-record", fixture.build), null, true),
+    );
+
+    const outcome = await executeCommand(["ship", "enqueue", "--pr", "7"], {
+      cwd: root,
+      runner,
+    });
+
+    expect(outcome).toMatchObject({
+      ok: true,
+      data: {
+        merged: true,
+        idempotent: true,
+        retirement: { state: "retired", issue: 9, branch: lane.branch },
+      },
+    });
+  });
+
+  it("reports a refused retirement without failing the confirmed merge", async () => {
+    const root = await workspace("ship-refused-lane-retirement");
+    directories.push(root);
+    const config = policyConfig();
+    const fixture = shipRunner(config);
+    const lane = await managedLane(root);
+    const runner = shipRunnerWithLane(
+      root,
+      fixture.runner,
+      lane,
+      () => prJson(encodeArtifact("build-record", fixture.build), null, true),
+      true,
+    );
+
+    const outcome = await executeCommand(["ship", "enqueue", "--pr", "7"], {
+      cwd: root,
+      runner,
+    });
+
+    expect(outcome).toMatchObject({
+      ok: true,
+      data: {
+        merged: true,
+        retirement: {
+          state: "refused",
+          reason: "Managed lane worktree has uncommitted or untracked changes",
+        },
+      },
+    });
   });
 
   it("prevents builders and commit participants from reviewing", async () => {

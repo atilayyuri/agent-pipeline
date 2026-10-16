@@ -5,11 +5,25 @@
 Managed execution supports Claude and Copilot.
 It is an explicit, bounded CLI invocation, not a daemon.
 The deterministic supervisor owns lane routing, worktrees, claims, heartbeats, cancellation, and GitHub read-back.
-A builder keeps its lane worktree across stages.
+A builder keeps its lane worktree across stages. After `ship enqueue` confirms
+that its pull request merged, the CLI automatically retires that lane's
+worktree, local branch, and lane record.
 Each reviewer, shipper, or CI-healer stage runs in a new detached checkout, and the supervisor removes that checkout when the lane run ends, including after a timeout or cancellation.
 Workers receive one role and no previous worker transcript.
 Plan proposals awaiting human approval and checked epics awaiting explicit child-issue materialization remain visibly operator-owned on the board.
 Materializing child issues and epic assembly are not implemented by this runtime.
+
+Retirement is skipped while a merge is only queued or auto-merge is enabled.
+It is also refused without removing anything when the managed builder worktree
+has uncommitted or untracked files, is no longer on its recorded branch, or its
+HEAD differs from the merged pull request head. The ship result still reports
+the confirmed merge and separately reports the refusal. An operator can retire
+such a lane after resolving the condition:
+
+1. Ensure the worktree contains only the merged pull request head, or preserve
+   any needed work elsewhere.
+2. Remove the old managed worktree with `git worktree remove`, delete its local
+   branch, and delete `.git/agent-pipeline/lanes/<n>.json`.
 
 The human is the operator, who converses with the `orchestrator` agent or `orchestrate` skill.
 The orchestrator launches the deterministic supervisor rather than becoming a builder or reviewer.

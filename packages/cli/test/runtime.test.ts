@@ -658,4 +658,33 @@ writeFileSync('prompt.json', JSON.stringify(process.argv.slice(2)));`,
     expect(result.exitCode).not.toBe(0);
     expect(result.elapsedMs).toBeLessThan(5_000);
   });
+
+  it("retains runtime output in the stage directory", async () => {
+    const root = await workspace("runtime-output");
+    directories.push(root);
+    const result = await runRuntimeWorker(
+      {
+        runtime: "claude",
+        role: "builder",
+        issue: 42,
+        cwd: root,
+        laneNonce: "test-lane",
+        stageDirectory: path.join(root, "stage"),
+        timeoutMs: 15_000,
+      },
+      {
+        runner: new NodeProcessRunner(),
+        bundleRoot,
+        workerEnvironment: () => ({ PATH: process.env.PATH }),
+        executable: process.execPath,
+        executableArgs: ["-e", "process.stdout.write('final worker message')"],
+      },
+    );
+    expect(result.outputFile).toBe(
+      path.join(root, "stage", "runtime-output.json"),
+    );
+    expect(await readFile(result.outputFile!, "utf8")).toContain(
+      "final worker message",
+    );
+  });
 });

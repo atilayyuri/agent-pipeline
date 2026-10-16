@@ -157,6 +157,7 @@ export interface RuntimeWorkerResult {
   elapsedMs: number;
   started: boolean;
   failure?: string;
+  outputFile?: string;
   usage?: WorkerUsage;
   modelSelection?: ModelSelection;
 }
@@ -224,7 +225,7 @@ async function trustedNode(
         (await realpath(path.join(directory, "node"))) ===
         (await realpath(process.execPath))
       );
-    } catch (error) {
+    } catch {
       if (!isMissing(error)) return false;
     }
   }
@@ -737,6 +738,20 @@ export async function runRuntimeWorker(
         error instanceof OutcomeError ? error.outcome.code : "COMMAND_FAILED",
     };
   }
+  const outputFile = path.join(request.stageDirectory, "runtime-output.json");
+  try {
+    await writeFile(
+      outputFile,
+      JSON.stringify({ stdout: result.stdout, stderr: result.stderr }),
+      { mode: 0o600, flag: "wx" },
+    );
+  } catch (error) {
+    throw new OutcomeError(
+      "COMMAND_FAILED",
+      "Managed runtime output could not be retained",
+      { stageDirectory: request.stageDirectory },
+    );
+  }
   let usage = usageFromOutput(result.stdout);
   if (request.runtime === "copilot") {
     try {
@@ -764,6 +779,7 @@ export async function runRuntimeWorker(
     elapsedMs: Math.round(performance.now() - started),
     started: true,
     modelSelection,
+    outputFile,
     ...(usage === undefined ? {} : { usage }),
   };
 }

@@ -101,6 +101,7 @@ export interface LaneReport {
   elapsedMs: number;
   workers: RuntimeWorkerResult[];
   worktrees: string[];
+  commit?: { before: string; after: string };
   claimRelease?: string;
   error?: { code: string; message: string; data?: unknown };
   observed?: {
@@ -118,7 +119,7 @@ export interface AgentStageReport {
   pr?: number;
   namespace?: string;
   execution: "completed" | "failed" | "parked" | "dry-run";
-  delivery: "not-asserted";
+  delivery: "not-asserted" | "committed" | "pull-request";
   elapsedMs: number;
   workerCount: number;
   observation: Omit<LaneReport, "status">;
@@ -1223,6 +1224,10 @@ async function runLane(
             mode: 0o600,
           },
         );
+        const beforeCommit =
+          workerRole === "builder"
+            ? await git(dependencies, cwd, ["rev-parse", "HEAD"], workerRole)
+            : undefined;
         const worker = await runRuntimeWorker(
           {
             ...(options.modelSelection === undefined
@@ -1296,6 +1301,16 @@ async function runLane(
         );
         if (timer !== undefined) clearInterval(timer);
         if (renewal !== undefined) await renewal;
+        if (beforeCommit !== undefined) {
+          const afterCommit = await git(
+            dependencies,
+            cwd,
+            ["rev-parse", "HEAD"],
+            workerRole,
+          );
+          if (afterCommit !== beforeCommit)
+            report.commit = { before: beforeCommit, after: afterCommit };
+        }
         report.workers.push(worker);
         report.steps += 1;
         const after = await readRoute(
@@ -1535,7 +1550,12 @@ export async function runAgentStage(
           : lane.workers.length > 0
             ? "failed"
             : "parked",
-    delivery: "not-asserted",
+    delivery:
+      lane.observed?.pr !== undefined
+        ? "pull-request"
+        : lane.commit !== undefined
+          ? "committed"
+          : "not-asserted",
     elapsedMs: Math.round(performance.now() - started),
     workerCount: lane.workers.filter((worker) => worker.started).length,
     observation,

@@ -622,6 +622,17 @@ export async function dispatchCommand(
             report,
           ).outcome;
         }
+        if (
+          role === "builder" &&
+          report.execution === "completed" &&
+          report.delivery === "not-asserted"
+        ) {
+          return new OutcomeError(
+            "COMMAND_FAILED",
+            "Builder produced no change: no new commit on the lane branch and no pull request was observed",
+            report,
+          ).outcome;
+        }
         return success(
           `Role stage ${report.execution}; delivery is not asserted`,
           report,

@@ -27,6 +27,7 @@ async function fixture(
   options: {
     delay?: number;
     fail?: number;
+    commit?: number;
     noProgress?: number;
     progressAfter?: number;
     review?: boolean;
@@ -59,7 +60,7 @@ async function fixture(
   await writeFile(
     script,
     `
-import {appendFileSync,readFileSync,writeFileSync} from 'node:fs';
+import {appendFileSync,execFileSync,readFileSync,writeFileSync} from 'node:fs';
 const issue = Number(process.env.AGENT_PIPELINE_ISSUE);
 const role = process.env.AGENT_PIPELINE_ROLE;
 const record = (event) => appendFileSync(${JSON.stringify(log)}, JSON.stringify({
@@ -88,7 +89,12 @@ if (${options.barrier ?? 0} > 1) {
       begin();
     }
   }, 10);
-} else begin();`,
+} else begin();
+if (role === 'builder' && issue === ${options.commit ?? -1}) {
+  writeFileSync('committed.txt', 'committed\\n');
+  execFileSync('git', ['add', 'committed.txt']);
+  execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--quiet', '-m', 'fixture commit']);
+}`,
   );
   const calls: Array<{ argv: readonly string[]; cwd: string; role: string }> =
     [];
@@ -963,6 +969,30 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     expect(result.observation.observed?.pr).toBe(101);
     expect(calls.find((call) => call.argv[1] === "release")?.argv).toContain(
       "--pr",
+    );
+  });
+
+  it("records a new builder commit as isolated-stage delivery", async () => {
+    const { dependencies } = await fixture({ commit: 1 });
+    const result = await runAgentStage(
+      { role: "builder", issue: 1, runtime: "claude" },
+      dependencies,
+    );
+    expect(result).toMatchObject({
+      execution: "completed",
+      delivery: "committed",
+      observation: {
+        commit: {
+          before: expect.stringMatching(/^[0-9a-f]{40}$/),
+          after: expect.stringMatching(/^[0-9a-f]{40}$/),
+        },
+      },
+    });
+    expect(result.observation.commit?.after).not.toBe(
+      result.observation.commit?.before,
+    );
+    expect(result.observation.workers[0]?.outputFile).toMatch(
+      /runtime-output\.json$/,
     );
   });
 

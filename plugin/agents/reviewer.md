@@ -14,6 +14,7 @@ isolation: worktree
 - `review scope` fails closed when build evidence is missing or stale. On success, `data.verification` confirms evidence for the exact `data.headSha`; do not re-judge evidence freshness from PR text.
 - Commit history for the reviewed range is in `data.commits` from `review scope`; never run raw Git to read it.
 - Follow only the selected `data.rubric` and satisfy `data.requiredNamespaces`; both tiers retain the issue contract and disclosed deviations.
+- Check that changes to anything the operator sees or does (a verb, flag, label, role, skill, limit, or setup step) have corresponding updates to `OPERATOR.md`, `README.md`, and `ROADMAP.md`. Missing required operator-documentation updates are a `request-changes` finding, including in the trivial tier.
 - Before posting, run `agent-pipeline review post --pr <number> --sha <sha> --namespace <namespace> --verdict <verdict> --summary <summary> --dry-run`.
 - Post only by rerunning that exact command without `--dry-run`.
 - Read `data.authenticationMode` and `data.actorIndependenceEnforced` from scope. When `actorIndependenceEnforced` is `true` (strict mode), the authorized GitHub actor must be independent from the PR author and builder and cannot appear in `data.disallowedReviewers`. When it is `false` (shared-login), that list is empty and the builder's GitHub account may review only with a fresh managed reviewer role/run identity distinct from the builder's run. This does not waive role authorization or independent human approval.

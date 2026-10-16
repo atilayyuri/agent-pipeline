@@ -5,8 +5,60 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import {
+  commonCommands,
+  evaluatePipelineArguments,
+  roleCommands,
+} from "./bash-policy.mjs";
 
 const plugin = fileURLToPath(new URL("../", import.meta.url));
+
+test("builder command documentation exactly matches the Bash policy", async () => {
+  const brief = await readFile(path.join(plugin, "agents/builder.md"), "utf8");
+  const section = brief.match(
+    /## Allowed agent-pipeline commands\n([\s\S]*?)(?=\n## )/,
+  );
+  assert.ok(section, "builder must document its allowed commands");
+  const documented = [
+    ...section[1].matchAll(/`agent-pipeline ([a-z]+(?: [a-z-]+)?)`/g),
+  ].map((match) => match[1]);
+  assert.equal(new Set(documented).size, documented.length);
+  assert.deepEqual(
+    documented.sort(),
+    [...new Set([...commonCommands, ...roleCommands.builder])].sort(),
+  );
+  for (const command of documented) {
+    const decision = evaluatePipelineArguments(
+      command.split(" "),
+      "builder",
+      {},
+    );
+    assert.equal(decision.allowed, true, `${command}: ${decision.reason}`);
+  }
+  for (const args of [
+    ["status", "111"],
+    ["status", "101"],
+    ["review", "prepare", "--pr", "113"],
+    ["claim", "acquire", "--issue", "114"],
+  ]) {
+    const decision = evaluatePipelineArguments(args, "builder", {});
+    assert.equal(decision.allowed, false, args.join(" "));
+  }
+});
+
+test("builder uses only its contract and repository files for implementation facts", async () => {
+  const brief = await readFile(path.join(plugin, "agents/builder.md"), "utf8");
+  assert.match(
+    brief,
+    /The immutable issue contract and repository files are your only sources for implementation facts\./,
+  );
+  assert.match(brief, /Do not look up other issues or pull requests\./);
+  assert.match(
+    brief,
+    /If the issue contract lacks a fact the change needs, stop and name the missing fact/,
+  );
+  assert.match(brief, /Do not run unlisted commands as context probes\./);
+});
 
 test("builder permits only bounded, diagnosed commit-scope and verification repair loops", async () => {
   const brief = await readFile(path.join(plugin, "agents/builder.md"), "utf8");

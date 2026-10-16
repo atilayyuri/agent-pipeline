@@ -161,6 +161,21 @@ export interface RuntimeWorkerResult {
   modelSelection?: ModelSelection;
 }
 
+function copilotAvailableTools(
+  readOnly: boolean,
+  model: string | undefined,
+): string {
+  const tools = ["bash", "view", "grep", "glob"];
+  if (!readOnly) {
+    tools.push(
+      ...(model?.toLowerCase().startsWith("claude")
+        ? ["edit", "create"]
+        : ["apply_patch"]),
+    );
+  }
+  return tools.join(",");
+}
+
 export async function resolveRuntimeBundleRoot(
   override?: string,
 ): Promise<string> {
@@ -593,9 +608,10 @@ export async function runRuntimeWorker(
       prompt,
       "--plugin-dir",
       plugin,
-      readOnly
-        ? "--available-tools=bash,view,grep,glob"
-        : "--available-tools=bash,view,grep,glob,apply_patch",
+      `--available-tools=${copilotAvailableTools(
+        readOnly,
+        modelSelection.model,
+      )}`,
       "--allow-tool=shell(agent-pipeline:*)",
       ...(readOnly ? [] : ["--allow-tool=write"]),
       "--deny-tool=task",

@@ -93,6 +93,7 @@ import {
   type NextOperation,
   type OperationTarget,
 } from "./lifecycle.js";
+import { CLI_VERSION } from "./cli-info.js";
 import { matchesAny } from "./pattern.js";
 import { bundledDocs, readBundledDoc, type BundledDoc } from "./bundled.js";
 import { mergeProjectAgents, renderProjectAgents } from "./project-agents.js";
@@ -1305,7 +1306,7 @@ async function commandReport(
   const policy = await resolveDefaultPolicy(githubAdapter);
   const request = {
     title,
-    body: `## Report\n\n${body}\n\n_Reported through agent-pipeline v0.1._`,
+    body: `## Report\n\n${body}\n\n_Reported through agent-pipeline v${CLI_VERSION}._`,
     labels: ["status:needs-triage"],
   };
   await assertPolicyCurrent(githubAdapter, policy);

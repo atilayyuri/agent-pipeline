@@ -981,13 +981,9 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     expect(result).toMatchObject({
       execution: "completed",
       delivery: "committed",
-      observation: {
-        commit: {
-          before: expect.stringMatching(/^[0-9a-f]{40}$/),
-          after: expect.stringMatching(/^[0-9a-f]{40}$/),
-        },
-      },
     });
+    expect(result.observation.commit?.before).toMatch(/^[0-9a-f]{40}$/);
+    expect(result.observation.commit?.after).toMatch(/^[0-9a-f]{40}$/);
     expect(result.observation.commit?.after).not.toBe(
       result.observation.commit?.before,
     );

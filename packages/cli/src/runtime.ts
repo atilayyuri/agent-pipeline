@@ -304,7 +304,7 @@ async function assertCopilotProjectHooksAbsent(
         );
       }
       files = await readdir(directory);
-    } catch (error) {
+    } catch {
       if (isMissing(error)) continue;
       throw error;
     }

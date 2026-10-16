@@ -42,12 +42,24 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | #10 | Range-scoped review verdicts bind commit ranges by content | [PR #70](https://github.com/atilayyuri/agent-pipeline/pull/70), [ADR 0012](.decisions/0012-range-scoped-review-binds-a-commit-range-by-content.md) |
 | #6 | Epic assembly uses one branch and one pull request per epic | [PR #75](https://github.com/atilayyuri/agent-pipeline/pull/75), [ADR 0013](.decisions/0013-epic-assembly-uses-one-branch-and-one-pull-request-per-epic.md) |
 | #8 | Scheduled sweep for abandoned work | [PR #62](https://github.com/atilayyuri/agent-pipeline/pull/62) |
+| #88 | Remove read-only stage checkouts when a lane run ends | [PR #90](https://github.com/atilayyuri/agent-pipeline/pull/90) |
+| #92 | Triage unlabelled issues | [PR #95](https://github.com/atilayyuri/agent-pipeline/pull/95) |
+| #93 | Move shipped roadmap work to Done | [PR #94](https://github.com/atilayyuri/agent-pipeline/pull/94) |
+| #96 | Expose Claude file tools | [PR #98](https://github.com/atilayyuri/agent-pipeline/pull/98) |
+| #89 | Retire merged builder lanes | [PR #99](https://github.com/atilayyuri/agent-pipeline/pull/99) |
+| #102 | Ignore interrupted test workspaces | [PR #104](https://github.com/atilayyuri/agent-pipeline/pull/104) |
+| #97 | Fail builder stages that produce no change | [PR #105](https://github.com/atilayyuri/agent-pipeline/pull/105) |
+| #100 | Retry transient claim renewals within live leases | [PR #107](https://github.com/atilayyuri/agent-pipeline/pull/107) |
+| #103 | Expose dirty continuation inventory to builders | [PR #108](https://github.com/atilayyuri/agent-pipeline/pull/108) |
+| #106 | Reject no-op repair builder stages | [PR #110](https://github.com/atilayyuri/agent-pipeline/pull/110) |
+| #111 | Document the sealed handoff lifecycle | [PR #113](https://github.com/atilayyuri/agent-pipeline/pull/113) |
 
 ---
 
 ## Next
 
-No open issues are currently scheduled.
+1. #114 — A builder ends its stage with no change after probing a command its role may not run.
+2. #101 — Release v0.3.9: bump the version strings.
 
 ---
 

@@ -494,6 +494,25 @@ describe("retry routing, status and human-only reset", () => {
     },
   );
 
+  it("gates PR routing by the same issue history and reports unreadable trusted history explicitly", async () => {
+    const f = fixture();
+    f.pr();
+    for (let index = 0; index < 3; index += 1) f.reject();
+    const invoke = commands(f);
+    expect(await invoke(["operate", "next-state", "--pr", "7"])).toMatchObject({
+      data: { next: null, stop: "repair-budget-spent" },
+    });
+    f.reset();
+    f.add(7, "<!-- agent-pipeline:review-verdict:v1\n{}\n-->", "reviewer");
+    expect(await invoke(["operate", "next-state", "--pr", "7"])).toMatchObject({
+      data: {
+        next: null,
+        stop: "retry-budget-unreadable",
+        retryBudget: { state: "unreadable" },
+      },
+    });
+  });
+
   it("rejects non-operator resets and records an operator reset with read-back", async () => {
     const f = fixture();
     await recordRetryStage(
@@ -509,28 +528,6 @@ describe("retry routing, status and human-only reset", () => {
       data: { next: null, stop: "retry-budget-unreadable" },
     });
 
-    it("gates PR routing by the same issue history and reports unreadable trusted history explicitly", async () => {
-      const f = fixture();
-      f.pr();
-      for (let index = 0; index < 3; index += 1) f.reject();
-      const invoke = commands(f);
-      expect(
-        await invoke(["operate", "next-state", "--pr", "7"]),
-      ).toMatchObject({
-        data: { next: null, stop: "repair-budget-spent" },
-      });
-      f.reset();
-      f.add(7, "<!-- agent-pipeline:review-verdict:v1\n{}\n-->", "reviewer");
-      expect(
-        await invoke(["operate", "next-state", "--pr", "7"]),
-      ).toMatchObject({
-        data: {
-          next: null,
-          stop: "retry-budget-unreadable",
-          retryBudget: { state: "unreadable" },
-        },
-      });
-    });
     await expect(
       invoke(["retry", "reset", "--issue", "9", "--reason", "Fixed"]),
     ).rejects.toMatchObject({ outcome: { code: "UNAUTHORIZED" } });

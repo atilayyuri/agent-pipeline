@@ -51,6 +51,30 @@ afterEach(async () => {
   await Promise.all(directories.splice(0).map(cleanup));
 });
 
+describe("repository ignore rules", () => {
+  it("keeps interrupted test workspaces out of Git status", async () => {
+    const directory = await workspace("interrupted-workspace");
+    try {
+      await writeFile(path.join(directory, "scratch.txt"), "left behind\n");
+      const status = await new NodeProcessRunner().run({
+        command: "git",
+        args: [
+          "status",
+          "--porcelain",
+          "--untracked-files=all",
+          "--",
+          "test/.work",
+        ],
+        cwd: path.resolve("."),
+      });
+      expect(status.exitCode).toBe(0);
+      expect(status.stdout).toBe("");
+    } finally {
+      await cleanup(directory);
+    }
+  });
+});
+
 function policyConfig(overrides: Partial<PipelineConfig> = {}): PipelineConfig {
   return testConfig({
     commands: {
@@ -978,7 +1002,18 @@ describe("managed dirty builder continuation", () => {
     const { root, base, branch, laneNonce, runner } = await dirtyLaneFixture(
       "managed-dirty-builder",
       config,
+      { ".gitignore": "packages/cli/test/.work/\n" },
     );
+    const scratch = path.join(
+      root,
+      "packages",
+      "cli",
+      "test",
+      ".work",
+      "interrupted",
+    );
+    await mkdir(scratch, { recursive: true });
+    await writeFile(path.join(scratch, "scratch.txt"), "left behind\n");
     const workerRunId = "33333333-3333-4333-8333-333333333333";
     const spoofedEnvironment: Record<string, string> = {
       AGENT_PIPELINE_MANAGED_DIRTY_RESUME: "1",

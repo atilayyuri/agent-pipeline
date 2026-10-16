@@ -3,4 +3,5 @@ node_modules/
 dist/
 coverage/
 .agent-pipeline/
+packages/cli/test/.work/
 *.log

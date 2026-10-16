@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NodeProcessRunner } from "../src/process.js";
@@ -659,32 +659,39 @@ writeFileSync('prompt.json', JSON.stringify(process.argv.slice(2)));`,
     expect(result.elapsedMs).toBeLessThan(5_000);
   });
 
-  it("retains runtime output in the stage directory", async () => {
-    const root = await workspace("runtime-output");
-    directories.push(root);
-    const result = await runRuntimeWorker(
-      {
-        runtime: "claude",
-        role: "builder",
-        issue: 42,
-        cwd: root,
-        laneNonce: "test-lane",
-        stageDirectory: path.join(root, "stage"),
-        timeoutMs: 15_000,
-      },
-      {
-        runner: new NodeProcessRunner(),
-        bundleRoot,
-        workerEnvironment: () => ({ PATH: process.env.PATH }),
-        executable: process.execPath,
-        executableArgs: ["-e", "process.stdout.write('final worker message')"],
-      },
-    );
-    expect(result.outputFile).toBe(
-      path.join(root, "stage", "runtime-output.json"),
-    );
-    expect(await readFile(result.outputFile!, "utf8")).toContain(
-      "final worker message",
-    );
-  });
+  it.each(["claude", "copilot"] as const)(
+    "retains private %s runtime output in the stage directory",
+    async (runtime) => {
+      const root = await workspace("runtime-output");
+      directories.push(root);
+      const result = await runRuntimeWorker(
+        {
+          runtime,
+          role: "builder",
+          issue: 42,
+          cwd: root,
+          laneNonce: "test-lane",
+          stageDirectory: path.join(root, "stage"),
+          timeoutMs: 15_000,
+        },
+        {
+          runner: new NodeProcessRunner(),
+          bundleRoot,
+          workerEnvironment: () => ({ PATH: process.env.PATH }),
+          executable: process.execPath,
+          executableArgs: [
+            "-e",
+            "process.stdout.write('final worker message');process.stderr.write('worker diagnostic')",
+          ],
+        },
+      );
+      const outputFile = path.join(root, "stage", "runtime-output.json");
+      expect(result.outputFile).toBe(outputFile);
+      expect(JSON.parse(await readFile(outputFile, "utf8"))).toEqual({
+        stdout: "final worker message",
+        stderr: "worker diagnostic",
+      });
+      expect((await stat(outputFile)).mode & 0o777).toBe(0o600);
+    },
+  );
 });

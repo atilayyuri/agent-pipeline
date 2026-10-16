@@ -60,7 +60,8 @@ async function fixture(
   await writeFile(
     script,
     `
-import {appendFileSync,execFileSync,readFileSync,writeFileSync} from 'node:fs';
+import {appendFileSync,readFileSync,writeFileSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
 const issue = Number(process.env.AGENT_PIPELINE_ISSUE);
 const role = process.env.AGENT_PIPELINE_ROLE;
 const record = (event) => appendFileSync(${JSON.stringify(log)}, JSON.stringify({
@@ -990,6 +991,20 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     expect(result.observation.workers[0]?.outputFile).toMatch(
       /runtime-output\.json$/,
     );
+  });
+
+  it("records an observed pull request as isolated-stage delivery without a local commit", async () => {
+    const { dependencies } = await fixture({ review: true });
+    const result = await runAgentStage(
+      { role: "builder", issue: 1, runtime: "copilot" },
+      dependencies,
+    );
+    expect(result).toMatchObject({
+      execution: "completed",
+      delivery: "pull-request",
+      observation: { observed: { pr: 101, next: "reviewer" } },
+    });
+    expect(result.observation.commit).toBeUndefined();
   });
 
   it("supports explicitly local inspection without assuming or querying GitHub claims", async () => {

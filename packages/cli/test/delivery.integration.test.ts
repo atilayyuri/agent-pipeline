@@ -1010,6 +1010,80 @@ describe("real CLI local delivery", () => {
     ).toMatchObject({ ok: false, code: "DIRTY" });
   }, 60_000);
 
+  it("rejects a no-op builder stage and retains its explanation only in local output", async () => {
+    const f = await fixture(
+      {},
+      path.resolve("test/fixtures/dispatch-main.mjs"),
+      false,
+    );
+    const explanation = `Cannot write files in ${f.repo}`;
+    const worker = path.join(f.root, "bin", "copilot");
+    await writeFile(
+      worker,
+      `#!/usr/bin/env node
+process.stdout.write(JSON.stringify({result:${JSON.stringify(explanation)}})+'\\n');
+`,
+    );
+    await chmod(worker, 0o755);
+    const stopped = f.runCli(
+      f.repo,
+      [
+        "agent",
+        "run",
+        "--role",
+        "builder",
+        "--issue",
+        "9",
+        "--runtime",
+        "copilot",
+      ],
+      {},
+      90_000,
+    );
+    expect(stopped, JSON.stringify(stopped)).toMatchObject({
+      ok: false,
+      code: "COMMAND_FAILED",
+      message: expect.stringContaining("Builder produced no change"),
+      data: {
+        execution: "completed",
+        delivery: "not-asserted",
+        workerCount: 1,
+        observation: {
+          observed: { next: "builder" },
+          workers: [
+            { outputFile: expect.stringMatching(/runtime-output\.json$/) },
+          ],
+        },
+      },
+    });
+    const observation = stopped.data.observation as {
+      commit?: { before: string; after: string };
+      workers: Array<{ outputFile: string }>;
+    };
+    expect(observation.commit).toBeUndefined();
+    const outputFile = observation.workers[0]!.outputFile;
+    const metadata = JSON.parse(
+      await readFile(
+        path.join(f.repo, ".git/agent-pipeline/lanes/9.json"),
+        "utf8",
+      ),
+    ) as { worktree: string };
+    expect(f.git("-C", metadata.worktree, "rev-parse", "HEAD")).toBe(f.baseSha);
+    expect(f.git("-C", metadata.worktree, "status", "--porcelain")).toBe("");
+    expect(outputFile).toContain(".git/agent-pipeline/");
+    expect(JSON.parse(await readFile(outputFile, "utf8"))).toEqual({
+      stdout: `${JSON.stringify({ result: explanation })}\n`,
+      stderr: "",
+    });
+    const state = JSON.parse(await readFile(f.statePath, "utf8")) as {
+      prs: Record<string, unknown>;
+      comments: Record<string, Array<{ body: string }>>;
+    };
+    expect(state.prs).toEqual({});
+    expect(JSON.stringify(state.comments)).not.toContain(explanation);
+    expect(JSON.stringify(state.comments)).not.toContain(outputFile);
+  }, 120_000);
+
   it("resumes an edit-only stage through real scheduler preflight and publishes verified delivery", async () => {
     const f = await fixture(
       {},
@@ -1082,8 +1156,10 @@ process.stdout.write('{"result":"published"}\\n');
       );
     const firstStage = runStage();
     expect(firstStage, JSON.stringify(firstStage)).toMatchObject({
-      ok: true,
-      data: { workerCount: 1 },
+      ok: false,
+      code: "COMMAND_FAILED",
+      message: expect.stringContaining("Builder produced no change"),
+      data: { workerCount: 1, delivery: "not-asserted" },
     });
 
     const metadata = JSON.parse(
@@ -1125,7 +1201,11 @@ process.stdout.write('{"result":"published"}\\n');
         resumedStage,
         workerLog: await readFile(workerLog, "utf8"),
       }),
-    ).toMatchObject({ ok: true, data: { workerCount: 1 } });
+    ).toMatchObject({
+      ok: true,
+      code: "OK",
+      data: { workerCount: 1, delivery: "pull-request" },
+    });
     const state = JSON.parse(await readFile(f.statePath, "utf8")) as {
       actor: string;
       prs: Record<

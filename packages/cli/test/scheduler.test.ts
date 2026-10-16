@@ -587,8 +587,9 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
       const expiryTimers = new Set<ReturnType<typeof setTimeout>>();
       const setTimer = vi
         .spyOn(globalThis, "setTimeout")
-        .mockImplementation((callback, ms, ...args: unknown[]) => {
-          const timer = setTimerNormally(callback, ms, ...args);
+        .mockImplementation((...args: Parameters<typeof setTimeout>) => {
+          const timer = setTimerNormally(...args);
+          const [, ms] = args;
           if (ms !== undefined && ms > 30_000 && ms <= 60_000) {
             expiryTimers.add(timer);
           }

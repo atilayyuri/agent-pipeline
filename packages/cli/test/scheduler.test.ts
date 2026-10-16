@@ -254,52 +254,82 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     expect(record).not.toHaveBeenCalled();
   });
 
-  it("persists one machinery lap per failed stage across supervisor restarts and stops exactly at three", async () => {
-    const { dependencies, baseSha } = await fixture({ fail: 1 });
-    const stages = new Map<string, RetryStageUpdate>();
-    dependencies.retryStage = (update) => {
-      stages.set(update.stageId, update);
-      return Promise.resolve();
-    };
-    const execute = dependencies.execute;
-    dependencies.execute = (argv, scope) => {
-      if (argv[0] !== "operate") return execute(argv, scope);
-      const spent =
-        [...stages.values()].filter(
-          (stage) => stage.status === "machinery-failed",
-        ).length >= 3;
-      return Promise.resolve(
-        success("route", {
-          kind: "issue",
-          number: 1,
-          next: spent ? null : "builder",
-          stop: spent ? "machinery-budget-spent" : null,
-          policySha: baseSha,
-        }),
+  it.each([
+    { mode: "failed", reason: "worker-failed" },
+    { mode: "timeout", reason: "worker-timeout" },
+    { mode: "missing", reason: "NOT_FOUND" },
+  ])(
+    "persists one machinery lap per $mode stage across supervisor restarts and stops exactly at three",
+    async ({ mode, reason }) => {
+      const { dependencies, baseSha } = await fixture(
+        mode === "timeout" ? { delay: 200 } : { fail: 1 },
       );
-    };
-    const reports = [];
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-      reports.push(
-        await operateRun(
-          { issues: [1], runtime: "claude" },
-          { ...dependencies },
-        ),
+      if (mode === "missing")
+        dependencies.workerEnvironment = () => {
+          throw new OutcomeError("NOT_FOUND", "Runtime unavailable");
+        };
+      const stages = new Map<string, RetryStageUpdate>();
+      dependencies.retryStage = (update) => {
+        stages.set(update.stageId, update);
+        return Promise.resolve();
+      };
+      const execute = dependencies.execute;
+      dependencies.execute = (argv, scope) => {
+        if (argv[0] !== "operate") return execute(argv, scope);
+        const spent =
+          [...stages.values()].filter(
+            (stage) => stage.status === "machinery-failed",
+          ).length >= 3;
+        return Promise.resolve(
+          success("route", {
+            kind: "issue",
+            number: 1,
+            next: spent ? null : "builder",
+            stop: spent ? "machinery-budget-spent" : null,
+            policySha: baseSha,
+          }),
+        );
+      };
+      const reports = [];
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        reports.push(
+          await operateRun(
+            {
+              issues: [1],
+              runtime: "claude",
+              ...(mode === "timeout" ? { workerTimeoutMs: 30 } : {}),
+            },
+            { ...dependencies },
+          ),
+        );
+      }
+      expect(reports.map((report) => report.workerCount)).toEqual(
+        mode === "missing" ? [0, 0, 0, 0] : [1, 1, 1, 0],
       );
-    }
-    expect(reports.map((report) => report.workerCount)).toEqual([1, 1, 1, 0]);
-    expect(reports.map((report) => report.lanes[0]?.reason)).toEqual([
-      "worker-failed",
-      "worker-failed",
-      "machinery-budget-spent",
-      "machinery-budget-spent",
-    ]);
-    expect([...stages.values()].map((stage) => stage.status)).toEqual([
-      "machinery-failed",
-      "machinery-failed",
-      "machinery-failed",
-    ]);
-  });
+      expect(reports.map((report) => report.lanes[0]?.reason)).toEqual([
+        reason,
+        reason,
+        mode === "missing" ? reason : "machinery-budget-spent",
+        "machinery-budget-spent",
+      ]);
+      expect([...stages.values()].map((stage) => stage.status)).toEqual([
+        "machinery-failed",
+        "machinery-failed",
+        "machinery-failed",
+      ]);
+      if (mode === "timeout")
+        for (const report of reports.slice(0, 3)) {
+          expect(report.lanes[0]?.workers[0]).toMatchObject({
+            failure: "TIMEOUT",
+            stopReason: {
+              code: "TIMEOUT",
+              data: { timeoutMs: 30 },
+            },
+          });
+          expect(report.lanes[0]?.workers[0]?.outputFile).toBeTypeOf("string");
+        }
+    },
+  );
 
   it("records successful stages without spending machinery and fails closed when terminal persistence fails", async () => {
     const first = await fixture();

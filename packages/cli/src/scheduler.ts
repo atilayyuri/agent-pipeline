@@ -283,6 +283,7 @@ function machineryCode(code: string): boolean {
     "GITHUB_FAILURE",
     "NOT_FOUND",
     "COMMAND_FAILED",
+    "TIMEOUT",
     "UNKNOWN",
     "INTERNAL",
   ].includes(code);

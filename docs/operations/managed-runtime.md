@@ -316,6 +316,7 @@ Each launched worker records `outputFile`, a local `runtime-output.json` manifes
 When a builder reports no change, inspect those tails and then the raw files for the worker's final message and diagnostics; `execution: "completed"` only means the runtime process finished.
 Stopped workers report `failure` and a structured `stopReason` containing `code`, `message`, and available diagnostics under `data`; the lane observation also exposes that reason as `error`.
 Timeouts (`TIMEOUT`, with `timeoutMs`), cancellation (`CANCELLED`), and terminating signals (`SIGNAL`) remain distinct. The worker timeout and Copilot AI credit limit are unchanged.
+Runtime timeouts and missing runtimes are recorded as `machinery-failed` stages and count against the machinery budget, not the repair budget; timeout stop reasons and retained output remain available.
 Size-limited, buffered commands still stop on overflow with `OUTPUT_LIMIT` (exit code 33), including `maxOutputBytes` and the observed `outputBytes`. `agent run` preserves this code and diagnostics rather than returning an unexplained `COMMAND_FAILED`.
 The output files are readable only by their owner, and their contents are never posted to GitHub automatically because they can contain local paths.
 Only builders edit source files; CI healers request policy-approved transient retries and return code failures to builders.

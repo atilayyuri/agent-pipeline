@@ -864,7 +864,8 @@ async function runLane(
   let metadata: LaneMetadata | undefined;
   let lease: Route | undefined;
   let leaseExpiresAt: number | undefined;
-  const childLeases = new Set<number>();
+  const childLeases = new Map<number, number>();
+  let renewalFailure: FailureOutcome | undefined;
   const readRole = options.requestedRole ?? "builder";
   const observe = (route: Route) => {
     report.next = route.next;
@@ -1043,16 +1044,18 @@ async function runLane(
         leaseExpiresAt = claimExpiry(acquired, metadata.nonce);
         if (route.child !== undefined && !childLeases.has(route.child)) {
           // A child's range binds to a claim carrying the epic lane's nonce.
-          claimExpiry(
-            checked(
-              await dependencies.execute(
-                childClaimArgs("acquire", route.child, metadata.nonce),
-                { cwd, role: "builder" },
+          childLeases.set(
+            route.child,
+            claimExpiry(
+              checked(
+                await dependencies.execute(
+                  childClaimArgs("acquire", route.child, metadata.nonce),
+                  { cwd, role: "builder" },
+                ),
               ),
+              metadata.nonce,
             ),
-            metadata.nonce,
           );
-          childLeases.add(route.child);
         }
       }
       const workerRole = route.next;
@@ -1086,9 +1089,11 @@ async function runLane(
       if (lease !== undefined) lease = beforeWorker;
       const controller = new AbortController();
       const signal = AbortSignal.any([controller.signal, laneSignal]);
-      let renewalFailure: FailureOutcome | undefined;
+      let lastRenewalError: FailureOutcome | undefined;
       let renewal: Promise<void> | undefined;
       let renewalExpiryTimer: ReturnType<typeof setTimeout> | undefined;
+      const renewalExpiresAt = () =>
+        Math.min(leaseExpiresAt ?? Infinity, ...childLeases.values());
       const abortForRenewalFailure = (failure: FailureOutcome) => {
         if (renewalFailure !== undefined) return;
         renewalFailure = failure;
@@ -1096,22 +1101,25 @@ async function runLane(
       };
       const armRenewalExpiry = () => {
         if (renewalExpiryTimer !== undefined) clearTimeout(renewalExpiryTimer);
-        const remaining = (leaseExpiresAt ?? Date.now()) - Date.now();
+        if (leaseExpiresAt === undefined) return;
+        const expiresAt = renewalExpiresAt();
         renewalExpiryTimer = setTimeout(
           () => {
-            if (leaseExpiresAt === undefined) return;
-            if (Date.now() < leaseExpiresAt) {
-              if (lease !== undefined) armRenewalExpiry();
+            if (Date.now() < expiresAt) {
+              armRenewalExpiry();
               return;
             }
             abortForRenewalFailure(
               new OutcomeError(
                 "STALE",
                 "Claim renewal could not complete before the lease expired",
+                lastRenewalError === undefined
+                  ? undefined
+                  : { lastRenewalError },
               ).outcome,
             );
           },
-          Math.max(1, remaining),
+          Math.max(1, expiresAt - Date.now()),
         );
       };
       armRenewalExpiry();
@@ -1134,28 +1142,34 @@ async function runLane(
                       metadata!.nonce,
                     );
                     armRenewalExpiry();
-                    for (const child of childLeases) {
-                      claimExpiry(
-                        checked(
-                          await dependencies.execute(
-                            childClaimArgs("renew", child, metadata!.nonce),
-                            {
-                              cwd: metadata!.worktree,
-                              role: "builder",
-                              signal,
-                            },
+                    for (const child of childLeases.keys()) {
+                      childLeases.set(
+                        child,
+                        claimExpiry(
+                          checked(
+                            await dependencies.execute(
+                              childClaimArgs("renew", child, metadata!.nonce),
+                              {
+                                cwd: metadata!.worktree,
+                                role: "builder",
+                                signal,
+                              },
+                            ),
                           ),
+                          metadata!.nonce,
                         ),
-                        metadata!.nonce,
                       );
+                      armRenewalExpiry();
                     }
+                    lastRenewalError = undefined;
                   })
                   .catch((error: unknown) => {
                     const failure = failureFromUnknown(error);
+                    lastRenewalError = failure;
                     if (
                       failure.code !== "TRANSIENT" ||
                       leaseExpiresAt === undefined ||
-                      Date.now() >= leaseExpiresAt
+                      Date.now() >= renewalExpiresAt()
                     ) {
                       abortForRenewalFailure(failure);
                     }
@@ -1168,9 +1182,7 @@ async function runLane(
                 1,
                 Math.min(
                   dependencies.claimRenewalMs ?? 30_000,
-                  Math.floor(
-                    ((leaseExpiresAt ?? Date.now() + 90_000) - Date.now()) / 3,
-                  ),
+                  Math.floor((renewalExpiresAt() - Date.now()) / 3),
                 ),
               ),
             );
@@ -1417,12 +1429,24 @@ async function runLane(
     if (route.next === null && terminal(route.stop))
       report.status = "completed";
   } catch (error) {
-    report.reason = deadline.signal.aborted
-      ? "lane-timeout"
-      : options.signal?.aborted
-        ? "cancelled"
-        : reason(error);
-    if (error instanceof OutcomeError) {
+    report.reason =
+      renewalFailure !== undefined
+        ? "claim-renewal-failed"
+        : deadline.signal.aborted
+          ? "lane-timeout"
+          : options.signal?.aborted
+            ? "cancelled"
+            : reason(error);
+    if (renewalFailure !== undefined) {
+      report.error = {
+        code: renewalFailure.code,
+        message: renewalFailure.message,
+        data: {
+          renewalError: renewalFailure,
+          followUpError: failureFromUnknown(error),
+        },
+      };
+    } else if (error instanceof OutcomeError) {
       report.error = {
         code: error.outcome.code,
         message: error.outcome.message,
@@ -1434,7 +1458,7 @@ async function runLane(
   } finally {
     cancelDeadline();
     if (metadata !== undefined) {
-      for (const child of childLeases) {
+      for (const child of childLeases.keys()) {
         try {
           await originalExecute(
             childClaimArgs("release", child, metadata.nonce),

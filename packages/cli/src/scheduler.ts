@@ -37,6 +37,7 @@ import {
   BuildReviewVerdictSchema,
   type BuildReviewVerdict,
 } from "./artifacts.js";
+import { GitAdapter } from "./git.js";
 
 export const maximumConcurrency = 8;
 const GIT_DIAGNOSTIC_TAIL_CHARACTERS = 2_048;
@@ -107,6 +108,7 @@ export interface LaneReport {
   workers: RuntimeWorkerResult[];
   worktrees: string[];
   commit?: { before: string; after: string };
+  pullRequest?: { number: number; before?: string; after: string };
   claimRelease?: string;
   error?: { code: string; message: string; data?: unknown };
   observed?: {
@@ -1193,6 +1195,12 @@ async function runLane(
       const laneNonce = metadata.nonce;
       let preparedIssueContract: { title: string; body: string } | undefined;
       let preparedReviewVerdicts: BuildReviewVerdict[] | undefined;
+      let dirtyContinuation:
+        | {
+            paths: string[];
+            commits: Array<{ sha: string; subject: string }>;
+          }
+        | undefined;
       const scopeIssue = route.child ?? issue;
       try {
         if (managedDirtyResume) {
@@ -1260,6 +1268,16 @@ async function runLane(
             }
             return parsed.data;
           });
+          const resumedGit = new GitAdapter(
+            dependencies.gitRunner?.("builder") ?? dependencies.runner,
+            cwd,
+          );
+          dirtyContinuation = {
+            paths: await resumedGit.dirtyPaths(),
+            commits: await resumedGit.commitsAfter(
+              route.headSha ?? metadata.baseSha,
+            ),
+          };
         }
         await writeFile(
           path.join(owned.directory, "owner.json"),
@@ -1348,6 +1366,7 @@ async function runLane(
             ...(preparedReviewVerdicts === undefined
               ? {}
               : { preparedReviewVerdicts }),
+            ...(dirtyContinuation === undefined ? {} : { dirtyContinuation }),
           },
           dependencies,
         );
@@ -1395,6 +1414,20 @@ async function runLane(
           );
           if (afterCommit !== beforeCommit)
             report.commit = { before: beforeCommit, after: afterCommit };
+          if (
+            after.pr !== undefined &&
+            after.headSha !== undefined &&
+            (route.pr === undefined ||
+              (route.pr === after.pr &&
+                route.headSha !== undefined &&
+                after.headSha !== route.headSha))
+          ) {
+            report.pullRequest = {
+              number: after.pr,
+              ...(route.pr === undefined ? {} : { before: route.headSha }),
+              after: after.headSha,
+            };
+          }
         }
         if (options.singleStage) {
           report.reason = "stage-executed";
@@ -1629,7 +1662,7 @@ export async function runAgentStage(
     delivery:
       options.role !== "builder" || execution !== "completed"
         ? "not-asserted"
-        : lane.observed?.pr !== undefined
+        : lane.pullRequest !== undefined
           ? "pull-request"
           : lane.commit !== undefined
             ? "committed"

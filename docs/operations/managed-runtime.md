@@ -305,9 +305,10 @@ The supervisor also bounds steps and execution time; command help documents the 
 `agent run` uses the same worktree and claim machinery but executes only the requested role stage when current routing permits it.
 A requested stage cannot satisfy a human gate or change another role's authority.
 Single-stage reports separate `execution` from `delivery` (`not-asserted`, `committed`, or `pull-request`) and retain the GitHub read-back under `observation`.
-For a completed builder stage, `agent run` fails with `COMMAND_FAILED` when it finds neither a new commit on the lane branch nor an observed pull request.
+For a completed builder stage, `agent run` fails with `COMMAND_FAILED` when it finds neither a new commit on the lane branch nor a new or updated pull request head.
 This includes edit-only stages: retained worktree edits are not a successful delivery, but remain available for a subsequent managed continuation.
-An observed pull request or a new lane commit preserves the successful result, provided execution and read-back otherwise succeed.
+A newly observed pull request, a changed head on an existing pull request, or a new lane commit preserves the successful result, provided execution and read-back otherwise succeed.
+An existing pull request whose head is unchanged does not establish delivery; the supervisor compares the read-back with the route immediately before the worker ran.
 Its result includes the worker record under `data.observation.workers`; each completed worker records `outputFile`, the local stage-directory `runtime-output.json` containing its stdout and stderr, so an operator can inspect why it stopped.
 When a builder reports no change, open that file and inspect `stdout` and `stderr` for the worker's final message and diagnostics; `execution: "completed"` only means the runtime process finished.
 The file is readable only by its owner, and its contents are never posted to GitHub automatically because they can contain local paths.

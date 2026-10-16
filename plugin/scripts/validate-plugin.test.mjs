@@ -8,7 +8,7 @@ import test from "node:test";
 
 const plugin = fileURLToPath(new URL("../", import.meta.url));
 
-test("builder permits only a bounded, diagnosed verification repair loop", async () => {
+test("builder permits only bounded, diagnosed commit-scope and verification repair loops", async () => {
   const brief = await readFile(path.join(plugin, "agents/builder.md"), "utf8");
   assert.match(
     brief,
@@ -37,7 +37,27 @@ test("builder permits only a bounded, diagnosed verification repair loop", async
     brief,
     /Stop on lost claims, moved heads, policy changes, missing evidence, malformed outcomes, or any other nonzero CLI outcome/,
   );
-  assert.match(brief, /formatter or commit failure still stops the stage/);
+  assert.match(
+    brief,
+    /The only exceptions are the one corrected `build commit` retry/,
+  );
+  assert.match(
+    brief,
+    /Only when `build commit` returns `BLOCKED` with message `Dirty paths must exactly match the explicit issue scope` and readable `data.dirty` and `data.requested` path lists, allow one corrected `build commit` retry with `--paths` exactly equal to `data.dirty`/,
+  );
+  assert.match(
+    brief,
+    /Every listed file must be known to have been changed by this lane for this issue/,
+  );
+  assert.match(brief, /If ownership is uncertain, stop\./);
+  assert.match(
+    brief,
+    /Stop on every other `BLOCKED` outcome from `build commit`, or if the corrected retry fails\./,
+  );
+  assert.match(
+    brief,
+    /formatter or any other commit failure still stops the stage/,
+  );
   assert.match(
     brief,
     /never omit checks, weaken policy, or reuse stale evidence/,

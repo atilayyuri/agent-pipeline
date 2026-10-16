@@ -92,6 +92,51 @@ The CLI has an independent managed-role command ACL, but executing untrusted rep
 
 ---
 
+## Skills and roles
+
+A **skill** is a named task for the assistant in your current session.
+A **role** is an agent's job; the CLI supervisor starts separate workers for these jobs, except for the orchestrator you select yourself.
+Launcher skills start a worker rather than doing its job in your conversation.
+
+### Skills
+
+| Skill | What it does and who runs it |
+| --- | --- |
+| `adr` | The operator uses this to have the assistant record a proposed decision or a ruling the operator has made. |
+| `build` | The operator uses this to launch a separate builder that implements a ready issue in its own worktree. |
+| `check-epic-plan` | The operator uses this to launch a separate plan-checker after a person has approved an epic plan. |
+| `front-door` | The operator uses this to ask the assistant what is happening across projects or on one issue, and what needs attention. |
+| `graduate` | The operator uses this to have the assistant turn a settled idea into one issue with clear acceptance criteria. |
+| `grilling` | The operator uses this to have the assistant ask focused questions until a proposal's open questions are answered. |
+| `handoff` | The operator or an agent uses this to save an issue's handover note or read one before continuing work. |
+| `heal-ci` | The operator uses this to launch a separate CI healer that can retry only failures the policy allows. |
+| `onboard` | The operator uses this to have the assistant propose repository setup files and write them only after approval. |
+| `operate` | The operator or an agent uses this to ask the CLI which role comes next for one issue or pull request, without starting it. |
+| `orchestrate` | The operator uses this to choose issue lanes with the orchestrator and launch the CLI supervisor to drive them. |
+| `plan-epic` | The operator uses this to launch a separate planner that breaks a large issue into smaller dependent parts for human approval. |
+| `report` | The operator or an agent uses this to file one structured issue that still needs triage. |
+| `review` | The operator uses this to launch a separate reviewer that checks a fixed pull request version without the builder's conversation. |
+| `ship` | The operator uses this to launch a separate shipper that checks the live merge gates before merging. |
+| `triage` | The operator uses this to launch a separate triager that classifies and scopes an issue before work starts. |
+
+### Roles
+
+| Role | What it does and who runs it |
+| --- | --- |
+| `builder` | The CLI supervisor starts this worker to implement one claimed issue and record verification evidence in its own worktree. |
+| `ci-healer` | The CLI supervisor starts this worker to classify CI failures and retry only approved temporary failures, not fix code. |
+| `orchestrator` | The operator selects this agent to discuss intent and progress and launch the CLI supervisor for explicitly chosen issues. |
+| `plan-checker` | The CLI supervisor starts this independent worker to check whether an approved epic plan is complete, consistent, and buildable. |
+| `planner` | The CLI supervisor starts this worker to split an epic into dependent, testable issue contracts without judging its own plan. |
+| `reviewer` | The CLI supervisor starts this independent worker to judge a fixed pull request version without reading the builder's conversation. |
+| `shipper` | The CLI supervisor starts this worker as the only role allowed to merge, after it checks the live gates. |
+| `triager` | The CLI supervisor starts this worker to inspect an issue and the repository, then classify, scope, and route the issue. |
+
+This inventory is checked by `pnpm test:plugin`, which is also part of `pnpm validate`.
+When adding or removing a skill or role, update its entry here in the same change.
+
+---
+
 ## A normal day
 
 Say you want to build something in Project A.

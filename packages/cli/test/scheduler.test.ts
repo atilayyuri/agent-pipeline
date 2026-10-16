@@ -532,7 +532,33 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     expect(terminal.lanes[0]?.status).toBe("completed");
   });
 
-  it("cancels the active worker on an uncertain renewal and never retries it", async () => {
+  it("retries a transient renewal while the claim remains live", async () => {
+    const { dependencies, calls } = await fixture({ delay: 200 });
+    const execute = dependencies.execute;
+    let renewals = 0;
+    dependencies.execute = (argv, scope) => {
+      if (argv[0] === "claim" && argv[1] === "renew") {
+        renewals += 1;
+        if (renewals === 1) {
+          return Promise.resolve(
+            new OutcomeError("TRANSIENT", "GitHub is briefly unreachable")
+              .outcome,
+          );
+        }
+      }
+      return execute(argv, scope);
+    };
+    const result = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    expect(result.lanes[0]?.reason).toBe("done");
+    expect(result.lanes[0]?.workers[0]?.cancelled).toBe(false);
+    expect(renewals).toBeGreaterThanOrEqual(2);
+    expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(1);
+  });
+
+  it("cancels the active worker on a non-transient renewal and reports its error", async () => {
     // The worker outlives several renewal intervals after cancellation.
     const { dependencies, calls } = await fixture({
       delay: 5_000,
@@ -555,8 +581,52 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     );
     expect(result.lanes[0]?.reason).toBe("claim-renewal-failed");
     expect(result.lanes[0]?.workers[0]?.cancelled).toBe(true);
+    expect(result.lanes[0]?.error).toMatchObject({
+      code: "UNKNOWN",
+      message: "Uncertain claim renewal",
+    });
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(renewals).toBe(1);
+    expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(1);
+  });
+
+  it("cancels the active worker when transient renewals reach claim expiry", async () => {
+    const { dependencies, calls } = await fixture({
+      delay: 5_000,
+      cancelDelay: 100,
+    });
+    const execute = dependencies.execute;
+    let renewalAttempts = 0;
+    dependencies.execute = (argv, scope) => {
+      if (argv[0] === "claim" && argv[1] === "acquire") {
+        return Promise.resolve(
+          success("claim", {
+            claim: {
+              laneNonce: argv[argv.indexOf("--lane-nonce") + 1],
+              expiresAt: new Date(Date.now() + 75).toISOString(),
+            },
+          }),
+        );
+      }
+      if (argv[0] === "claim" && argv[1] === "renew") {
+        renewalAttempts += 1;
+        return Promise.resolve(
+          new OutcomeError("TRANSIENT", "GitHub remains unreachable").outcome,
+        );
+      }
+      return execute(argv, scope);
+    };
+    const result = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    expect(result.lanes[0]?.reason).toBe("claim-renewal-failed");
+    expect(result.lanes[0]?.workers[0]?.cancelled).toBe(true);
+    expect(result.lanes[0]?.error).toMatchObject({
+      code: "STALE",
+      message: "Claim renewal could not complete before the lease expired",
+    });
+    expect(renewalAttempts).toBeGreaterThan(0);
     expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(1);
   });
 

@@ -47,6 +47,11 @@ Renewal re-reads the winner before writing, refuses lapsed or non-advancing wind
 GitHub comment replacement is not an atomic compare-and-swap; identical simultaneous replacements coalesce, and conflicting read-back reports `UNKNOWN`.
 If simultaneous first renewals post duplicate heartbeat comments, the lowest comment ID is the token's only heartbeat and later duplicates never extend the claim.
 Renew well before expiry.
+A transient GitHub failure during renewal does not stop a running builder while
+its current lease remains live: the supervisor keeps the worker running and
+retries at the normal renewal cadence. A non-transient renewal failure, or a
+lease that expires before a retry succeeds, cancels the worker and reports the
+last renewal error in the lane result.
 A heartbeat stored outside its window does not extend the claim.
 This covers a GitHub write arriving after the preceding window closes and a GitHub timestamp more than the allowed clock skew from the client timestamp.
 The claim keeps its acquisition window and lapses when that window closes, so status, release, and takeover keep working.

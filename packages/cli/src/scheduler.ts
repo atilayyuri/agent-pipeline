@@ -13,7 +13,12 @@ import { writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import path from "node:path";
-import { OutcomeError, type Outcome } from "./outcome.js";
+import {
+  failureFromUnknown,
+  OutcomeError,
+  type FailureOutcome,
+  type Outcome,
+} from "./outcome.js";
 import type { ProcessRunner } from "./process.js";
 import {
   COPILOT_MIN_AI_CREDITS,
@@ -1080,16 +1085,42 @@ async function runLane(
       if (lease !== undefined) lease = beforeWorker;
       const controller = new AbortController();
       const signal = AbortSignal.any([controller.signal, laneSignal]);
-      let renewalFailed = false;
+      let renewalFailure: FailureOutcome | undefined;
       let renewal: Promise<void> | undefined;
+      let renewalExpiryTimer: ReturnType<typeof setTimeout> | undefined;
+      const abortForRenewalFailure = (failure: FailureOutcome) => {
+        if (renewalFailure !== undefined) return;
+        renewalFailure = failure;
+        controller.abort();
+      };
+      const armRenewalExpiry = () => {
+        if (renewalExpiryTimer !== undefined) clearTimeout(renewalExpiryTimer);
+        const remaining = (leaseExpiresAt ?? Date.now()) - Date.now();
+        renewalExpiryTimer = setTimeout(
+          () => {
+            if (leaseExpiresAt === undefined) return;
+            if (Date.now() < leaseExpiresAt) {
+              if (lease !== undefined) armRenewalExpiry();
+              return;
+            }
+            abortForRenewalFailure(
+              new OutcomeError(
+                "STALE",
+                "Claim renewal could not complete before the lease expired",
+              ).outcome,
+            );
+          },
+          Math.max(1, remaining),
+        );
+      };
+      armRenewalExpiry();
       const timer =
         lease === undefined
           ? undefined
           : setInterval(
               () => {
-                // A failed renewal is never retried, even while the worker
-                // is still shutting down after the abort.
-                if (renewal !== undefined || renewalFailed) return;
+                if (renewal !== undefined || renewalFailure !== undefined)
+                  return;
                 renewal = dependencies
                   .execute(claimArgs("renew", lease!, metadata!.nonce), {
                     cwd: metadata!.worktree,
@@ -1101,6 +1132,7 @@ async function runLane(
                       checked(outcome),
                       metadata!.nonce,
                     );
+                    armRenewalExpiry();
                     for (const child of childLeases) {
                       claimExpiry(
                         checked(
@@ -1117,9 +1149,15 @@ async function runLane(
                       );
                     }
                   })
-                  .catch(() => {
-                    renewalFailed = true;
-                    controller.abort();
+                  .catch((error: unknown) => {
+                    const failure = failureFromUnknown(error);
+                    if (
+                      failure.code !== "TRANSIENT" ||
+                      leaseExpiresAt === undefined ||
+                      Date.now() >= leaseExpiresAt
+                    ) {
+                      abortForRenewalFailure(failure);
+                    }
                   })
                   .finally(() => {
                     renewal = undefined;
@@ -1295,6 +1333,7 @@ async function runLane(
           dependencies,
         );
         if (timer !== undefined) clearInterval(timer);
+        if (renewalExpiryTimer !== undefined) clearTimeout(renewalExpiryTimer);
         if (renewal !== undefined) await renewal;
         report.workers.push(worker);
         report.steps += 1;
@@ -1306,8 +1345,15 @@ async function runLane(
         );
         observe(after);
         if (lease !== undefined) lease = after;
-        if (renewalFailed) {
+        if (renewalFailure !== undefined) {
           report.reason = "claim-renewal-failed";
+          report.error = {
+            code: renewalFailure.code,
+            message: renewalFailure.message,
+            ...(renewalFailure.data === undefined
+              ? {}
+              : { data: renewalFailure.data }),
+          };
           return report;
         }
         if (worker.cancelled || worker.timedOut || worker.exitCode !== 0) {
@@ -1331,6 +1377,7 @@ async function runLane(
         route = after;
       } finally {
         if (timer !== undefined) clearInterval(timer);
+        if (renewalExpiryTimer !== undefined) clearTimeout(renewalExpiryTimer);
         if (renewal !== undefined) await renewal;
         try {
           await writeFile(

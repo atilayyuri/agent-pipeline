@@ -1092,6 +1092,7 @@ async function runLane(
       let lastRenewalError: FailureOutcome | undefined;
       let renewal: Promise<void> | undefined;
       let renewalExpiryTimer: ReturnType<typeof setTimeout> | undefined;
+      let renewalStopped = false;
       const renewalExpiresAt = () =>
         Math.min(leaseExpiresAt ?? Infinity, ...childLeases.values());
       const abortForRenewalFailure = (failure: FailureOutcome) => {
@@ -1100,6 +1101,7 @@ async function runLane(
         controller.abort();
       };
       const armRenewalExpiry = () => {
+        if (renewalStopped) return;
         if (renewalExpiryTimer !== undefined) clearTimeout(renewalExpiryTimer);
         if (leaseExpiresAt === undefined) return;
         const expiresAt = renewalExpiresAt();
@@ -1349,6 +1351,7 @@ async function runLane(
           },
           dependencies,
         );
+        renewalStopped = true;
         if (timer !== undefined) clearInterval(timer);
         if (renewalExpiryTimer !== undefined) clearTimeout(renewalExpiryTimer);
         if (renewal !== undefined) await renewal;
@@ -1403,6 +1406,7 @@ async function runLane(
         }
         route = after;
       } finally {
+        renewalStopped = true;
         if (timer !== undefined) clearInterval(timer);
         if (renewalExpiryTimer !== undefined) clearTimeout(renewalExpiryTimer);
         if (renewal !== undefined) await renewal;

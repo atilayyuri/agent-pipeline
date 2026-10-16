@@ -55,6 +55,8 @@ last renewal error in the lane result. An expiry reports `STALE` and retains the
 last failed renewal's code, message, and diagnostics. The expiry deadline stays
 armed even while a renewal request is in flight and covers every held claim,
 including epic children; renewing the epic does not extend a child's lease.
+The expiry deadline stops when the worker step ends, before awaiting any
+in-flight renewal or reading its next route.
 If GitHub read-back also fails after cancellation, the lane still reports
 `claim-renewal-failed` and includes both errors.
 A heartbeat stored outside its window does not extend the claim.

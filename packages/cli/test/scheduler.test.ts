@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { NodeProcessRunner } from "../src/process.js";
 import {
   operateRun,
@@ -575,6 +575,99 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     expect(renewals).toBeGreaterThanOrEqual(3);
     expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(1);
   });
+
+  it.each(["completion", "setup failure"] as const)(
+    "does not re-arm claim expiry after worker %s with an in-flight renewal",
+    async (ending) => {
+      const { dependencies, calls } = await fixture();
+      const execute = dependencies.execute;
+      const workerEnvironment = dependencies.workerEnvironment;
+      const clearIntervalNormally = clearInterval;
+      const setTimer = vi.spyOn(globalThis, "setTimeout");
+      const clearTimer = vi.spyOn(globalThis, "clearTimeout");
+      let finishRenewal: (() => void) | undefined;
+      let markRenewalStarted: (() => void) | undefined;
+      const renewalStarted = new Promise<void>((resolve) => {
+        markRenewalStarted = resolve;
+      });
+      const stopInterval = vi
+        .spyOn(globalThis, "clearInterval")
+        .mockImplementation((timer) => {
+          clearIntervalNormally(timer);
+          finishRenewal?.();
+        });
+      const expiryTimers = () =>
+        setTimer.mock.calls.flatMap(([, ms], index) =>
+          ms !== undefined && ms > 30_000 && ms <= 60_000
+            ? [setTimer.mock.results[index]?.value]
+            : [],
+        );
+      let renewals = 0;
+      let expiryTimersDuringReadBack: number | undefined;
+      dependencies.workerEnvironment = async (role) => {
+        await renewalStarted;
+        if (ending === "setup failure") {
+          throw new OutcomeError("CONFIG_INVALID", "Worker setup failed");
+        }
+        return workerEnvironment(role);
+      };
+      dependencies.execute = (argv, scope) => {
+        if (
+          argv[0] === "claim" &&
+          (argv[1] === "acquire" || argv[1] === "renew")
+        ) {
+          const renewedClaim = () =>
+            success("claim", {
+              claim: {
+                laneNonce: argv[argv.indexOf("--lane-nonce") + 1],
+                expiresAt: new Date(Date.now() + 60_000).toISOString(),
+              },
+            });
+          if (argv[1] === "acquire") {
+            return Promise.resolve(renewedClaim());
+          }
+          renewals += 1;
+          return new Promise((resolve) => {
+            finishRenewal = () => resolve(renewedClaim());
+            markRenewalStarted?.();
+          });
+        }
+        if (argv[0] === "operate" && renewals > 0) {
+          expiryTimersDuringReadBack = expiryTimers().filter(
+            (timer) =>
+              !clearTimer.mock.calls.some(([cleared]) => cleared === timer),
+          ).length;
+        }
+        return execute(argv, scope);
+      };
+      try {
+        const result = await operateRun(
+          { issues: [1], runtime: "claude" },
+          dependencies,
+        );
+        expect(result.lanes[0]?.reason).toBe(
+          ending === "completion" ? "done" : "CONFIG_INVALID",
+        );
+        expect(renewals).toBe(1);
+        expect(expiryTimers()).toHaveLength(1);
+        for (const timer of expiryTimers()) {
+          expect(clearTimer).toHaveBeenCalledWith(timer);
+        }
+        if (ending === "completion") {
+          expect(expiryTimersDuringReadBack).toBe(0);
+          expect(result.lanes[0]?.workers[0]?.cancelled).toBe(false);
+        }
+        expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(
+          1,
+        );
+      } finally {
+        for (const timer of expiryTimers()) clearTimeout(timer);
+        setTimer.mockRestore();
+        clearTimer.mockRestore();
+        stopInterval.mockRestore();
+      }
+    },
+  );
 
   it.each(["UNKNOWN", "STALE", "CONFLICT"] as const)(
     "cancels the active worker on a %s renewal and reports its error",

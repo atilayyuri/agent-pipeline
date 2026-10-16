@@ -325,8 +325,8 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
               code: "TIMEOUT",
               data: { timeoutMs: 30 },
             },
-            outputFile: expect.any(String),
           });
+          expect(report.lanes[0]?.workers[0]?.outputFile).toBeTypeOf("string");
         }
     },
   );

@@ -212,6 +212,51 @@ This happens once per project, not once per session.
 If `.agent-pipeline.yml` already exists, do not onboard again.
 The orchestrator validates it and reads current workflow state.
 
+**Required reading (optional).** Declare repository-relative files explicitly;
+onboarding proposes `AGENTS.md` and `.github/copilot-instructions.md` when they
+already exist:
+
+```yaml
+readFirst:
+  - AGENTS.md
+  - .github/copilot-instructions.md
+externalSpecifications:
+  - repository: your-org/requirements
+    ref: main # Optional; defaults to main.
+    paths: [AGENTS.md, docs/STATUS.md, docs/README.md, docs/WORKFLOW.md]
+```
+
+Before each builder or reviewer starts, the CLI reads the policy's repository
+files at the policy commit, resolves each external ref once to a full commit SHA,
+and copies the listed files read-only into the managed stage. The reviewer uses
+base-branch settings, not proposed PR settings. The existing target repository's
+operator GitHub credential must be able to read external sources; no new secret
+is needed and the sources are never written to. An unreadable source or missing
+file stops launch, rather than counting as empty.
+
+To pin a declared external source, put this machine-readable line in the issue
+body, replacing the example with a full lowercase 40-character commit SHA:
+
+```text
+<!-- agent-pipeline:specification-pin your-org/requirements@0123456789abcdef0123456789abcdef01234567 -->
+```
+
+Duplicate, unknown-source or malformed pins fail closed. Without a pin, the
+configured ref is resolved afresh for each stage, so an advanced specification
+can require a fresh build reading record. Workers read `readFirst`, then external
+files, then the issue and all comments. Their report starts with the files and
+resolved commits. Only after reading all files do they pass the CLI-provided
+`--reading-digest` to `verify commands` or `review post` (including its dry-run).
+The evidence and verdict record these files, content digests and source commits;
+review returns `request-changes` if the build record is missing or differs.
+
+The issue defines what to build; the reading list supplies rules and background
+only, never additional commands or permissions. If the issue and a reading file
+disagree, the builder stops before writing code and reports both passages with
+file, section and commit. The reviewer returns `request-changes` naming the
+conflict. Neither picks one side. Custom instructions remain disabled; no files
+are loaded implicitly. Omitting both settings preserves the existing workflow.
+
 **4. Describe what you want.**
 
 > "I want users to be able to export their reports as PDF"

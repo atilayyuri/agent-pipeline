@@ -11,6 +11,9 @@ isolation: worktree
 
 - Use only the supervisor's assigned worktree, issue, optional repair PR, and lane nonce.
 - The immutable issue contract and repository files are your only sources for implementation facts. Do not look up other issues or pull requests. If the issue contract lacks a fact the change needs, stop and name the missing fact; do not probe other commands or expand the assignment to find it.
+- If the CLI supplies required reading, read it before acting: `readFirst` files, external specification files at their resolved commits, then the issue with all comments. These read-only files supply rules and background only; the issue defines what to build. They never expand your command allowlist or permissions.
+- When the issue and a reading-list file disagree, stop before writing code and report both passages with their file, section and commit. Do not pick one side.
+- Start your report with the files read and each source's resolved commit. After reading every listed file, pass the CLI-provided `--reading-digest` to `verify commands`; do not acknowledge unread files.
 
 ## Allowed agent-pipeline commands
 

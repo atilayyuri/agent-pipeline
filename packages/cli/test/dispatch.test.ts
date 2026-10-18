@@ -2,13 +2,15 @@ import { chmod, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { encodeArtifact } from "../src/artifacts.js";
 import { configToYaml } from "../src/config.js";
 import { dispatchCommand } from "../src/dispatch.js";
 import { OutcomeError } from "../src/outcome.js";
 import type { ProcessRequest } from "../src/process.js";
 import { NodeProcessRunner } from "../src/process.js";
+import * as scheduler from "../src/scheduler.js";
+import type { PreparedReading } from "../src/required-reading.js";
 import {
   parseUserConfigText,
   type CredentialRole,
@@ -38,6 +40,7 @@ const roles: CredentialRole[] = [
   "operator",
 ];
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(directories.splice(0).map(cleanup));
 });
 
@@ -228,6 +231,98 @@ async function fixture(bindings: CredentialRole[] = roles) {
 }
 
 describe("credential-aware command dispatch", () => {
+  it("prepares reviewer reading from base policy and fetches external files with the existing operator credential", async () => {
+    const f = await fixture();
+    const stage = path.join(f.root, "reading-stage");
+    await mkdir(stage);
+    const config = testConfig({
+      readFirst: ["AGENTS.md"],
+      externalSpecifications: [
+        { repository: "owner/spec", ref: "main", paths: ["docs/STATUS.md"] },
+      ],
+    });
+    const content = (text: string) =>
+      result(
+        JSON.stringify({
+          type: "file",
+          encoding: "base64",
+          content: Buffer.from(text).toString("base64"),
+          sha: "e".repeat(40),
+        }),
+      );
+    const runner = new RoutingRunner(async (request) => {
+      if (request.command === "git") return await f.basicGit(request);
+      const endpoint = request.args?.at(-1) ?? "";
+      if (
+        endpoint ===
+        `repos/owner/repo/contents/.agent-pipeline.yml?ref=${baseSha}`
+      ) {
+        expect(request.env?.GH_TOKEN).toBe(f.environment.ROLE_REVIEWER_TOKEN);
+        return content(configToYaml(config));
+      }
+      if (endpoint === `repos/owner/repo/contents/AGENTS.md?ref=${baseSha}`)
+        return content("Base rules");
+      if (endpoint.startsWith("repos/owner/spec/")) {
+        expect(request.env?.GH_TOKEN).toBe(f.environment.ROLE_OPERATOR_TOKEN);
+        expect(request.githubRepository).toBe("owner/spec");
+        if (endpoint.endsWith("/commits/main"))
+          return result(JSON.stringify({ sha: headSha }));
+        if (
+          endpoint === `repos/owner/spec/contents/docs/STATUS.md?ref=${headSha}`
+        )
+          return content("Specification");
+        throw new Error(`Unexpected external operation ${endpoint}`);
+      }
+      return f.github(request);
+    });
+    let reading: PreparedReading | undefined;
+    vi.spyOn(scheduler, "runAgentStage").mockImplementation(
+      async (_options, dependencies) => {
+        reading = await dependencies.prepareReading!({
+          runtime: "claude",
+          role: "reviewer",
+          issue: 9,
+          pr: 7,
+          headSha,
+          cwd: f.repo,
+          stageDirectory: stage,
+          laneNonce: nonce,
+          timeoutMs: 5_000,
+        });
+        throw new OutcomeError(
+          "BLOCKED",
+          "Fixture stopped after required reading",
+        );
+      },
+    );
+    try {
+      await expect(
+        f.invoke(["agent", "run", "--role", "reviewer", "--pr", "7"], runner),
+      ).rejects.toMatchObject({
+        outcome: {
+          code: "BLOCKED",
+          message: "Fixture stopped after required reading",
+        },
+      });
+      expect(reading?.readingList.sources).toMatchObject([
+        { kind: "repository", repository: "owner/repo", commitSha: baseSha },
+        { kind: "external", repository: "owner/spec", commitSha: headSha },
+      ]);
+      expect(
+        runner.requests.some(
+          (request) =>
+            request.args?.at(-1) ===
+            `repos/owner/repo/contents/.agent-pipeline.yml?ref=${headSha}`,
+        ),
+      ).toBe(false);
+      expect(
+        runner.requests.some((request) => request.args?.includes("POST")),
+      ).toBe(false);
+    } finally {
+      await chmod(path.join(stage, "reading"), 0o700);
+    }
+  });
+
   it("refuses a shared profile when trusted policy is strict even if local policy opts in", async () => {
     const f = await fixture();
     await writeFile(

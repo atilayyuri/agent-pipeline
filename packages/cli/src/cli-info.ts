@@ -32,12 +32,14 @@ const commandHelp: Readonly<Record<string, string>> = {
   plan: "plan validate --file PATH",
   claim:
     "claim acquire|release|status|renew --issue NUMBER [--pr NUMBER] [--lane-nonce UUID]",
+  retry:
+    "retry reset --issue NUMBER --reason TEXT [--dry-run] (human-only; resets both durable lane counters)",
   build:
     "build prepare|push --issue NUMBER --lane-nonce UUID [--pr NUMBER]\n       agent-pipeline build sync --issue NUMBER --lane-nonce UUID [--pr NUMBER] [--keep-conflicts|--continue]\n       agent-pipeline build commit --issue NUMBER --lane-nonce UUID --paths FILE1,FILE2 --message TEXT [--pr NUMBER]\n       agent-pipeline build open-pr --issue NUMBER --lane-nonce UUID --evidence PATH --title TEXT --body TEXT --deviations TEXT [--draft] [--dry-run]",
   verify:
-    "verify commands --issue NUMBER --lane-nonce UUID [--pr NUMBER | --base SHA --branch NAME] [--name NAME] (returns Git-owned data.output)\n       agent-pipeline verify write --pr NUMBER --evidence PATH --lane-nonce UUID [--summary TEXT] [--dry-run]\n       agent-pipeline verify write --issue NUMBER --evidence PATH --lane-nonce UUID [--summary TEXT] [--dry-run] (range evidence, posted on the issue)",
+    "verify commands --issue NUMBER --lane-nonce UUID [--pr NUMBER | --base SHA --branch NAME] [--name NAME] [--reading-digest DIGEST] (returns Git-owned data.output)\n       agent-pipeline verify write --pr NUMBER --evidence PATH --lane-nonce UUID [--summary TEXT] [--dry-run]\n       agent-pipeline verify write --issue NUMBER --evidence PATH --lane-nonce UUID [--summary TEXT] [--dry-run] (range evidence, posted on the issue)",
   review:
-    "review scope --pr NUMBER [--namespace NAME] | review prepare --pr NUMBER --sha SHA\n       agent-pipeline review post --pr NUMBER --sha SHA --namespace NAME --verdict approve|request-changes --summary TEXT [--dry-run]\n       Range shape (RANGE = --issue NUMBER --branch NAME --base SHA --head SHA, never with --pr):\n       agent-pipeline review scope RANGE [--namespace NAME] | review prepare RANGE | review check RANGE\n       agent-pipeline review post RANGE --namespace NAME --verdict approve|request-changes --summary TEXT [--dry-run]",
+    "review scope --pr NUMBER [--namespace NAME] | review prepare --pr NUMBER --sha SHA\n       agent-pipeline review post --pr NUMBER --sha SHA --namespace NAME --verdict approve|request-changes --summary TEXT [--reading-digest DIGEST] [--dry-run]\n       Range shape (RANGE = --issue NUMBER --branch NAME --base SHA --head SHA, never with --pr):\n       agent-pipeline review scope RANGE [--namespace NAME] | review prepare RANGE | review check RANGE\n       agent-pipeline review post RANGE --namespace NAME --verdict approve|request-changes --summary TEXT [--reading-digest DIGEST] [--dry-run]",
   "heal-ci":
     "heal-ci <pr-number> | heal-ci inspect|rerun --pr NUMBER [options]",
   ship: "ship check|enqueue --pr NUMBER [--sha SHA] [--dry-run on enqueue]",

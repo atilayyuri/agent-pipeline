@@ -10,12 +10,13 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { discoverBundledRoot, moduleDirectory } from "./bundled.js";
-import { OutcomeError } from "./outcome.js";
+import { OutcomeError, type OutcomeCode } from "./outcome.js";
 import {
   BuildReviewVerdictSchema,
   type BuildReviewVerdict,
 } from "./artifacts.js";
-import type { ProcessRunner } from "./process.js";
+import type { ProcessResult, ProcessRunner } from "./process.js";
+import type { PreparedReading } from "./required-reading.js";
 import {
   COPILOT_MIN_AI_CREDITS,
   selectWorkerModel,
@@ -131,6 +132,9 @@ function epicStageInstructions(request: RuntimeWorkerRequest): string[] {
 
 export interface RuntimeDependencies {
   runner: ProcessRunner;
+  prepareReading?: (
+    request: RuntimeWorkerRequest,
+  ) => Promise<PreparedReading | undefined>;
   bundleRoot?: string;
   cliPath?: string;
   workerEnvironment: (
@@ -161,6 +165,11 @@ export interface RuntimeWorkerResult {
   elapsedMs: number;
   started: boolean;
   failure?: string;
+  stopReason?: {
+    code: Exclude<OutcomeCode, "OK"> | "TIMEOUT" | "CANCELLED" | "SIGNAL";
+    message: string;
+    data?: unknown;
+  };
   outputFile?: string;
   usage?: WorkerUsage;
   modelSelection?: ModelSelection;
@@ -475,6 +484,11 @@ export async function runRuntimeWorker(
       cancelled: true,
       elapsedMs: 0,
       started: false,
+      failure: "CANCELLED",
+      stopReason: {
+        code: "CANCELLED",
+        message: "Worker was cancelled before launch",
+      },
     };
   }
   const modelSelection = selectWorkerModel(
@@ -516,9 +530,12 @@ export async function runRuntimeWorker(
   if (request.runtime === "copilot") {
     await assertCopilotProjectHooksAbsent(request.cwd, bundleRoot, environment);
   }
+  await mkdir(request.stageDirectory, { recursive: true, mode: 0o700 });
+  const reading = await dependencies.prepareReading?.(request);
   const prompt = [
     workerEfficiencyInstructions,
     stripFrontmatter(brief),
+    ...(reading === undefined ? [] : [reading.instructions]),
     `You are the ${request.role} worker for issue #${request.issue}.`,
     request.pr === undefined
       ? "This is an issue stage."
@@ -690,9 +707,14 @@ export async function runRuntimeWorker(
   if (hasReferences) args.push("--add-dir", referenceDirectory);
   if (request.review !== undefined)
     args.push("--add-dir", request.review.directory);
+  if (reading !== undefined)
+    args.push("--add-dir", path.join(request.stageDirectory, "reading"));
   const started = performance.now();
   let spawned = false;
-  let result;
+  let result: ProcessResult | undefined;
+  let stopReason: RuntimeWorkerResult["stopReason"];
+  const stdoutFile = path.join(request.stageDirectory, "runtime-stdout.jsonl");
+  const stderrFile = path.join(request.stageDirectory, "runtime-stderr.log");
   const processRequest = {
     command: dependencies.executable ?? request.runtime,
     args: [...(dependencies.executableArgs ?? []), ...args],
@@ -708,6 +730,10 @@ export async function runRuntimeWorker(
       AGENT_PIPELINE_LANE_NONCE: request.laneNonce,
       AGENT_PIPELINE_WORKTREE: request.cwd,
       AGENT_PIPELINE_STAGE_DIRECTORY: request.stageDirectory,
+      AGENT_PIPELINE_READING_DIRECTORY:
+        reading === undefined
+          ? undefined
+          : path.join(request.stageDirectory, "reading"),
       AGENT_PIPELINE_MANAGED_DIRTY_RESUME: undefined,
       AGENT_PIPELINE_DIRTY_RESUME_ENDPOINT: undefined,
       AGENT_PIPELINE_DIRTY_RESUME_TOKEN: undefined,
@@ -738,7 +764,7 @@ export async function runRuntimeWorker(
     },
     inheritEnv: [],
     timeoutMs: request.timeoutMs,
-    maxOutputBytes: 8 * 1024 * 1024,
+    outputFiles: { stdout: stdoutFile, stderr: stderrFile },
     ...(request.signal === undefined ? {} : { signal: request.signal }),
     onSpawn: (pid: number) => {
       spawned = true;
@@ -748,23 +774,28 @@ export async function runRuntimeWorker(
   try {
     result = await dependencies.runner.run(processRequest);
   } catch (error) {
-    return {
-      role: request.role,
-      exitCode: 1,
-      timedOut: false,
-      cancelled: request.signal?.aborted ?? false,
-      started: spawned,
-      modelSelection,
-      elapsedMs: Math.round(performance.now() - started),
-      failure:
-        error instanceof OutcomeError ? error.outcome.code : "COMMAND_FAILED",
+    const outcome = error instanceof OutcomeError ? error.outcome : undefined;
+    stopReason = {
+      code:
+        outcome?.code === "COMMAND_FAILED" &&
+        record(outcome.data) &&
+        outcome.data.reason === "CANCELLED"
+          ? "CANCELLED"
+          : (outcome?.code ?? "COMMAND_FAILED"),
+      message: error instanceof Error ? error.message : "Managed worker failed",
+      ...(outcome?.data === undefined ? {} : { data: outcome.data }),
     };
   }
   const outputFile = path.join(request.stageDirectory, "runtime-output.json");
   try {
     await writeFile(
       outputFile,
-      JSON.stringify({ stdout: result.stdout, stderr: result.stderr }),
+      JSON.stringify({
+        stdout: result?.stdout ?? "",
+        stderr: result?.stderr ?? "",
+        stdoutFile,
+        stderrFile,
+      }),
       { mode: 0o600, flag: "wx" },
     );
   } catch {
@@ -774,7 +805,7 @@ export async function runRuntimeWorker(
       { stageDirectory: request.stageDirectory },
     );
   }
-  let usage = usageFromOutput(result.stdout);
+  let usage = usageFromOutput(result?.stdout ?? "");
   if (request.runtime === "copilot") {
     try {
       const usageFile = path.join(request.stageDirectory, "usage.json");
@@ -793,15 +824,44 @@ export async function runRuntimeWorker(
       // Usage is optional and cannot change the stage's authoritative outcome.
     }
   }
+  if (stopReason === undefined) {
+    if (result?.timedOut) {
+      stopReason = {
+        code: "TIMEOUT",
+        message: "Managed worker exceeded its timeout",
+        data: { timeoutMs: request.timeoutMs, signal: result.signal },
+      };
+    } else if (request.signal?.aborted) {
+      stopReason = {
+        code: "CANCELLED",
+        message: "Managed worker was cancelled",
+      };
+    } else if (result?.signal != null) {
+      stopReason = {
+        code: "SIGNAL",
+        message: `Managed worker stopped by ${result.signal}`,
+        data: { signal: result.signal },
+      };
+    } else if (result?.exitCode !== 0) {
+      stopReason = {
+        code: "COMMAND_FAILED",
+        message: "Managed worker exited with a nonzero status",
+        data: { exitCode: result?.exitCode },
+      };
+    }
+  }
   return {
     role: request.role,
-    exitCode: result.exitCode,
-    timedOut: result.timedOut,
+    exitCode: result?.exitCode ?? 1,
+    timedOut: result?.timedOut ?? false,
     cancelled: request.signal?.aborted ?? false,
     elapsedMs: Math.round(performance.now() - started),
-    started: true,
+    started: spawned || result !== undefined,
     modelSelection,
     outputFile,
+    ...(stopReason === undefined
+      ? {}
+      : { failure: stopReason.code, stopReason }),
     ...(usage === undefined ? {} : { usage }),
   };
 }

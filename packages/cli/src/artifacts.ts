@@ -24,6 +24,38 @@ const evidenceCommandSchema = z
   })
   .strict();
 
+export const ReadingListSchema = z
+  .object({
+    sources: z
+      .array(
+        z
+          .object({
+            kind: z.enum(["repository", "external"]),
+            repository: z.string().min(1),
+            commitSha: shaSchema,
+            files: z
+              .array(
+                z
+                  .object({ path: z.string().min(1), digest: digestSchema })
+                  .strict(),
+              )
+              .min(1),
+          })
+          .strict(),
+      )
+      .min(1),
+    issue: z
+      .object({
+        number: z.number().int().positive(),
+        bodyDigest: digestSchema,
+        commentsDigest: digestSchema,
+      })
+      .strict(),
+  })
+  .strict();
+
+export type ReadingList = z.infer<typeof ReadingListSchema>;
+
 export const VerificationEvidenceSchema = z
   .object({
     version: z.literal(2),
@@ -36,6 +68,7 @@ export const VerificationEvidenceSchema = z
     policySha: shaSchema,
     configDigest: digestSchema,
     commands: z.array(evidenceCommandSchema),
+    readingList: ReadingListSchema.optional(),
     createdAt: timestampSchema,
     digest: digestSchema,
   })
@@ -56,6 +89,7 @@ export const ReviewVerdictSchema = z
     namespace: z.string().regex(/^[a-z][a-z0-9-]{0,62}$/),
     verdict: z.enum(["approve", "request-changes"]),
     summary: z.string().min(1).max(10_000),
+    readingList: ReadingListSchema.optional(),
     createdAt: timestampSchema,
   })
   .strict();
@@ -108,6 +142,7 @@ export const RangeEvidenceSchema = z
     policySha: shaSchema,
     configDigest: digestSchema,
     commands: z.array(evidenceCommandSchema),
+    readingList: ReadingListSchema.optional(),
     createdAt: timestampSchema,
     digest: digestSchema,
   })
@@ -149,6 +184,7 @@ export const RangeVerdictSchema = z
     namespace: ReviewVerdictSchema.shape.namespace,
     verdict: ReviewVerdictSchema.shape.verdict,
     summary: ReviewVerdictSchema.shape.summary,
+    readingList: ReadingListSchema.optional(),
     createdAt: timestampSchema,
   })
   .strict();
@@ -377,6 +413,41 @@ export const HandoffPackSchema = z
 
 export type HandoffPack = z.infer<typeof HandoffPackSchema>;
 
+export const RetryStageSchema = z
+  .object({
+    version: z.literal(1),
+    kind: z.literal("retry-stage"),
+    issue: z.number().int().positive(),
+    stageId: uuidSchema,
+    actor: actorSchema,
+    role: z.enum([
+      "triager",
+      "planner",
+      "plan-checker",
+      "builder",
+      "reviewer",
+      "ci-healer",
+      "shipper",
+    ]),
+    status: z.enum(["running", "completed", "machinery-failed", "stopped"]),
+    code: z.string().min(1).max(100).optional(),
+    createdAt: timestampSchema,
+  })
+  .strict();
+
+export type RetryStage = z.infer<typeof RetryStageSchema>;
+
+export const RetryResetSchema = z
+  .object({
+    version: z.literal(1),
+    kind: z.literal("retry-reset"),
+    issue: z.number().int().positive(),
+    actor: actorSchema,
+    reason: z.string().trim().min(1).max(2_000),
+    createdAt: timestampSchema,
+  })
+  .strict();
+
 export const artifactSchemas = {
   verification: VerificationEvidenceSchema,
   handoff: HandoffPackSchema,
@@ -394,6 +465,8 @@ export const artifactSchemas = {
   "range-record": RangeRecordSchema,
   "range-evidence": RangeEvidenceSchema,
   "range-verdict": RangeVerdictSchema,
+  "retry-stage": RetryStageSchema,
+  "retry-reset": RetryResetSchema,
 } as const;
 
 export type ArtifactKind = keyof typeof artifactSchemas;

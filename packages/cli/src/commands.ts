@@ -24,6 +24,7 @@ import {
   RangeVerdictSchema,
   ReleaseAuthorizationSchema,
   ReviewVerdictSchema,
+  RetryResetSchema,
   VerificationEvidenceSchema,
   decodeArtifact,
   digest,
@@ -107,6 +108,12 @@ import {
   type RulesetSummary,
 } from "./enforcement.js";
 import { absent, present, unreadable, type Reading } from "./reading.js";
+import {
+  hasRequiredReading,
+  readingMatchesPolicy,
+  readingMismatch,
+  stageReading,
+} from "./required-reading.js";
 import { classifyTier, type TierDecision } from "./tier.js";
 import { reviewRubric } from "./review-rubric.js";
 import { loadPlan, validatePlan, type Plan } from "./plan.js";
@@ -115,10 +122,21 @@ import {
   resolvePullRequestBasePolicy,
   type TrustedPolicy,
 } from "./policy.js";
-import { OutcomeError, success, type Outcome } from "./outcome.js";
+import {
+  failureFromUnknown,
+  OutcomeError,
+  success,
+  type Outcome,
+} from "./outcome.js";
 import type { ProcessRunner } from "./process.js";
 import { authorizeManagedDirtyResume } from "./managed-dirty-resume.js";
 import { retireMergedLane, type LaneRetirement } from "./lane-retirement.js";
+import {
+  readRetryBudget,
+  retryBudgetStop,
+  retryLaneIssue,
+  type RetryBudget,
+} from "./retry-budget.js";
 
 export interface CommandEnvironment {
   cwd: string;
@@ -763,6 +781,19 @@ async function postCommentRecover(
     }
     if (existing[0] !== undefined) {
       if (existing[0].body === body) return existing[0];
+      const previous = decodeArtifact(existing[0].body, kind);
+      if (
+        (kind === "review-verdict" || kind === "range-verdict") &&
+        previous !== undefined &&
+        "verdict" in previous &&
+        "verdict" in artifact &&
+        previous.verdict !== artifact.verdict
+      ) {
+        throw new OutcomeError(
+          "CONFLICT",
+          "A review decision cannot be overwritten; use a fresh review stage",
+        );
+      }
       return await githubAdapter.updateComment(existing[0].id, body, actor);
     }
   }
@@ -1060,6 +1091,8 @@ async function commandInit(
     inspection.projectName as string,
     inspection.repository as string | undefined,
   );
+  const readFirst = await onboardingReading(commandContext.cwd);
+  if (readFirst.length > 0) config.readFirst = readFirst;
   let outputExists = false;
   try {
     await access(output);
@@ -1128,6 +1161,8 @@ async function commandOnboard(
     inspection.projectName as string,
     inspection.repository as string | undefined,
   );
+  const readFirst = await onboardingReading(commandContext.cwd);
+  if (readFirst.length > 0) proposedConfig.readFirst = readFirst;
   return success("Repository inspected for onboarding", {
     inspection,
     proposedConfig,
@@ -1139,6 +1174,24 @@ async function commandOnboard(
       text: renderProjectAgents(proposedConfig),
     },
   });
+}
+
+async function onboardingReading(cwd: string): Promise<string[]> {
+  const files: string[] = [];
+  for (const file of ["AGENTS.md", ".github/copilot-instructions.md"]) {
+    try {
+      const info = await lstat(path.resolve(cwd, file));
+      if (!info.isFile())
+        throw new OutcomeError(
+          "BLOCKED",
+          `Onboarding reading must be a regular file: ${file}`,
+        );
+      files.push(file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  return files;
 }
 
 async function commandDocs(
@@ -3594,6 +3647,7 @@ async function commandVerifyCommands(
     "output",
     "base",
     "branch",
+    "reading-digest",
   ]);
   const rangeMode = parsed.options.has("base") || parsed.options.has("branch");
   if (rangeMode && parsed.options.has("pr")) {
@@ -3666,6 +3720,13 @@ async function commandVerifyCommands(
     );
   }
   const selected = listOption(parsed, "name");
+  const readingList = await stageReading(
+    commandContext.environment ?? process.env,
+    ready.policy,
+    ready.issue,
+    option(parsed, "reading-digest"),
+    true,
+  );
   const required = requiredCommands(ready.policy.config, files);
   if (
     selected.length > 0 &&
@@ -3725,6 +3786,7 @@ async function commandVerifyCommands(
     policySha: ready.policy.commitSha,
     configDigest: ready.policy.configDigest,
     commands: results,
+    ...(readingList === undefined ? {} : { readingList }),
     createdAt: commandContext.clock.now().toISOString(),
   };
   let evidence: VerificationEvidence | RangeEvidence;
@@ -4554,6 +4616,15 @@ async function commandReviewScope(
     githubAdapter.listPullRequestCommits(scope.pr.number, scope.pr.headSha),
     githubAdapter.getIssue(verified.build.issue),
   ]);
+  const expectedReading = await stageReading(
+    commandContext.environment ?? process.env,
+    scope.policy,
+    issue,
+  );
+  const readingFailure = readingMismatch(
+    verified.evidence.readingList,
+    expectedReading,
+  );
   const pushers = commits.flatMap((commit) =>
     [commit.author.login, commit.committer.login].filter(
       (login): login is string => login !== null,
@@ -4586,6 +4657,14 @@ async function commandReviewScope(
       sha: verified.evidence.sha,
       evidenceDigest: verified.evidence.digest,
       verified: true,
+      ...(expectedReading === undefined
+        ? {}
+        : {
+            readingList: expectedReading,
+            readingVerdict:
+              readingFailure === undefined ? "matched" : "request-changes",
+            readingFailure,
+          }),
     },
     commits,
     authenticationMode,
@@ -4650,6 +4729,15 @@ async function commandRangeReviewScope(
   const requestedNamespace = requestedReviewNamespace(parsed, scope);
   const verified = await verifiedRange(githubAdapter, scope);
   const issue = await githubAdapter.getIssue(scope.issue);
+  const expectedReading = await stageReading(
+    commandContext.environment ?? process.env,
+    scope.policy,
+    issue,
+  );
+  const readingFailure = readingMismatch(
+    verified.evidence.readingList,
+    expectedReading,
+  );
   const authenticationMode =
     scope.policy.config.authentication?.mode ?? "strict";
   const actorIndependenceEnforced = authenticationMode === "strict";
@@ -4673,6 +4761,14 @@ async function commandRangeReviewScope(
       contentDigest: scope.range.contentDigest,
       evidenceDigest: verified.evidence.digest,
       verified: true,
+      ...(expectedReading === undefined
+        ? {}
+        : {
+            readingList: expectedReading,
+            readingVerdict:
+              readingFailure === undefined ? "matched" : "request-changes",
+            readingFailure,
+          }),
     },
     // Read from local Git and supplied by the builder: untrusted narrative.
     commits: scope.commits,
@@ -4742,6 +4838,7 @@ async function commandRangeReviewPost(
     "verdict",
     "summary",
     "dry-run",
+    "reading-digest",
   ]);
   const githubAdapter = await github(commandContext);
   const scope = await rangeReviewScope(commandContext, githubAdapter, input);
@@ -4764,6 +4861,19 @@ async function commandRangeReviewPost(
       "Review namespace is outside immutable scope",
     );
   }
+  const readingList = hasRequiredReading(scope.policy.config)
+    ? await stageReading(
+        commandContext.environment ?? process.env,
+        scope.policy,
+        await githubAdapter.getIssue(scope.issue),
+        option(parsed, "reading-digest"),
+        true,
+      )
+    : undefined;
+  const readingFailure = readingMismatch(
+    verified.evidence.readingList,
+    readingList,
+  );
   const parsedVerdict = RangeVerdictSchema.safeParse({
     version: 1,
     kind: "range-verdict",
@@ -4775,8 +4885,15 @@ async function commandRangeReviewPost(
     policySha: scope.policy.commitSha,
     configDigest: scope.policy.configDigest,
     namespace,
-    verdict: requiredOption(parsed, "verdict"),
-    summary: requiredOption(parsed, "summary"),
+    verdict:
+      readingFailure === undefined
+        ? requiredOption(parsed, "verdict")
+        : "request-changes",
+    summary:
+      readingFailure === undefined
+        ? requiredOption(parsed, "summary")
+        : `${readingFailure}\n\n${requiredOption(parsed, "summary")}`,
+    ...(readingList === undefined ? {} : { readingList }),
     createdAt: commandContext.clock.now().toISOString(),
   });
   if (!parsedVerdict.success) {
@@ -4834,10 +4951,23 @@ async function checkRange(
   const scope = await rangeReviewScope(commandContext, githubAdapter, input);
   const verified = await verifiedRange(githubAdapter, scope);
   const latest = latestRangeVerdicts(verified.comments, scope);
+  const issue = hasRequiredReading(scope.policy.config)
+    ? await githubAdapter.getIssue(scope.issue)
+    : undefined;
   const missingVerdicts = scope.requiredNamespaces.filter((namespace) => {
     const verdict = latest.get(namespace);
     return (
       verdict?.artifact.verdict !== "approve" ||
+      (issue !== undefined &&
+        (!readingMatchesPolicy(
+          verdict?.artifact.readingList,
+          scope.policy,
+          issue,
+        ) ||
+          readingMismatch(
+            verified.evidence.readingList,
+            verdict?.artifact.readingList,
+          ) !== undefined)) ||
       !independentRangeReviewer(scope.policy, verified, {
         actor: verdict.comment.author,
         worker: verdict.artifact.worker,
@@ -4946,6 +5076,7 @@ async function commandReviewPost(
     "verdict",
     "summary",
     "dry-run",
+    "reading-digest",
   ]);
   const prNumber = integerOption(parsed, "pr");
   const expectedSha = requiredSha(requiredOption(parsed, "sha"));
@@ -4979,6 +5110,19 @@ async function commandReviewPost(
       "Review namespace is outside immutable scope",
     );
   }
+  const readingList = hasRequiredReading(scope.policy.config)
+    ? await stageReading(
+        commandContext.environment ?? process.env,
+        scope.policy,
+        await githubAdapter.getIssue(verified.build.issue),
+        option(parsed, "reading-digest"),
+        true,
+      )
+    : undefined;
+  const readingFailure = readingMismatch(
+    verified.evidence.readingList,
+    readingList,
+  );
   const parsedVerdict = ReviewVerdictSchema.safeParse({
     version: 2,
     kind: "review-verdict",
@@ -4989,8 +5133,15 @@ async function commandReviewPost(
     policySha: scope.policy.commitSha,
     configDigest: scope.policy.configDigest,
     namespace,
-    verdict: requiredOption(parsed, "verdict"),
-    summary: requiredOption(parsed, "summary"),
+    verdict:
+      readingFailure === undefined
+        ? requiredOption(parsed, "verdict")
+        : "request-changes",
+    summary:
+      readingFailure === undefined
+        ? requiredOption(parsed, "summary")
+        : `${readingFailure}\n\n${requiredOption(parsed, "summary")}`,
+    ...(readingList === undefined ? {} : { readingList }),
     createdAt: commandContext.clock.now().toISOString(),
   });
   if (!parsedVerdict.success) {
@@ -5333,12 +5484,25 @@ async function verifyShip(
   }
   const comments = await githubAdapter.listIssueComments(prNumber);
   const latest = latestReviewVerdicts(comments, scope.policy, scope.pr.headSha);
+  const issue = hasRequiredReading(scope.policy.config)
+    ? await githubAdapter.getIssue(verified.build.issue)
+    : undefined;
   const pushers = await githubAdapter.listPullRequestCommitActors(prNumber);
   const disallowed = reviewParticipantActors(scope, verified, pushers);
   const missingVerdicts = scope.requiredNamespaces.filter((namespace) => {
     const verdict = latest.get(namespace);
     return (
       verdict?.artifact.verdict !== "approve" ||
+      (issue !== undefined &&
+        (!readingMatchesPolicy(
+          verdict?.artifact.readingList,
+          scope.policy,
+          issue,
+        ) ||
+          readingMismatch(
+            verified.evidence.readingList,
+            verdict?.artifact.readingList,
+          ) !== undefined)) ||
       (scope.policy.config.authentication?.mode === "shared-login"
         ? !independentWorker(verdict.artifact, verified.build, "reviewer")
         : disallowed.has(verdict.comment.author))
@@ -5932,6 +6096,7 @@ async function commandStatus(
   const resource = await githubAdapter.getIssueResource(Number(numberValue));
   if (resource.isPullRequest) {
     const pr = await githubAdapter.getPullRequest(resource.number);
+    const build = decodeArtifact(pr.body, "build-record");
     return success("Pull request status inspected", {
       kind: "pull-request",
       number: pr.number,
@@ -5939,6 +6104,15 @@ async function commandStatus(
       headSha: pr.headSha,
       baseSha: pr.baseSha,
       next: pr.state.toLowerCase() === "open" ? "review" : "stop",
+      ...(build === undefined
+        ? {}
+        : {
+            retryBudget: await readRetryBudget(
+              githubAdapter,
+              build.issue,
+              policy.config,
+            ),
+          }),
     });
   }
   const state = stateFromLabels(resource.labels);
@@ -5947,6 +6121,62 @@ async function commandStatus(
     number: resource.number,
     state,
     allowed: allowedTransitions(state),
+    retryBudget: await readRetryBudget(
+      githubAdapter,
+      resource.number,
+      policy.config,
+    ),
+  });
+}
+
+async function commandRetryReset(
+  commandContext: CommandContext,
+  parsed: ParsedArguments,
+): Promise<Outcome> {
+  rejectUnknownOptions(parsed, ["issue", "reason", "dry-run"]);
+  const issue = integerOption(parsed, "issue");
+  const adapter = await github(commandContext);
+  const policy = await resolveDefaultPolicy(adapter);
+  const actor = await adapter.currentActor();
+  requireRole(actor, policy.config.github.humanApprovers, "human operator");
+  const comments = await adapter.listIssueComments(issue);
+  if (retryLaneIssue(comments, issue, policy.config) !== issue) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "Reset the epic lane, not its child",
+    );
+  }
+  await adapter.getIssue(issue);
+  const parsedReset = RetryResetSchema.safeParse({
+    version: 1,
+    kind: "retry-reset",
+    issue,
+    actor,
+    reason: requiredOption(parsed, "reason"),
+    createdAt: commandContext.clock.now().toISOString(),
+  });
+  if (!parsedReset.success) {
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "Retry reset requires a nonempty reason",
+      {
+        issues: parsedReset.error.issues,
+      },
+    );
+  }
+  if (booleanOption(parsed, "dry-run"))
+    return planned("Retry budget reset", { artifact: parsedReset.data });
+  await assertPolicyCurrent(adapter, policy);
+  const comment = await postCommentRecover(
+    adapter,
+    issue,
+    encodeArtifact("retry-reset", parsedReset.data),
+    actor,
+  );
+  return success("Lane retry budgets reset", {
+    issue,
+    commentId: comment.id,
+    artifact: parsedReset.data,
   });
 }
 
@@ -6140,6 +6370,7 @@ async function commandOperate(
         number: resource.number,
         issue: resource.number,
       };
+      let retryBudget: Reading<RetryBudget> | undefined;
       const answer = (
         next: NextOperation["next"],
         stop: string | null,
@@ -6153,10 +6384,18 @@ async function commandOperate(
           policySha: policy.commitSha,
           baseSha: policy.commitSha,
           configDigest: policy.configDigest,
+          ...(retryBudget === undefined ? {} : { retryBudget }),
         });
       if (resource.state.toLowerCase() !== "open")
         return answer(null, "issue is closed");
-      const comments = await githubAdapter.listIssueComments(resource.number);
+      let comments: GitHubComment[];
+      try {
+        comments = await githubAdapter.listIssueComments(resource.number);
+      } catch (error) {
+        const failure = failureFromUnknown(error);
+        retryBudget = unreadable(`${failure.code}: ${failure.message}`);
+        return answer(null, "retry-budget-unreadable");
+      }
       const link = linkedEpicChild(comments, policy.config);
       if (link !== undefined) {
         return answer(
@@ -6164,6 +6403,25 @@ async function commandOperate(
           `child of epic #${link.epic}; it lands inside the epic lane`,
         );
       }
+      let prs: GitHubPullRequest[];
+      try {
+        prs = await githubAdapter.listPullRequests("all");
+      } catch (error) {
+        const failure = failureFromUnknown(error);
+        retryBudget = unreadable(`${failure.code}: ${failure.message}`);
+        return answer(null, "retry-budget-unreadable");
+      }
+      retryBudget = await readRetryBudget(
+        githubAdapter,
+        resource.number,
+        policy.config,
+        {
+          comments,
+          pullRequests: prs,
+        },
+      );
+      const budgetStop = retryBudgetStop(retryBudget);
+      if (budgetStop !== undefined) return answer(null, budgetStop);
       const epic = resource.labels.includes("type:epic");
       const linkageOf = async (): Promise<
         EpicLinkage | { kind: "invalid"; reason: string }
@@ -6200,7 +6458,6 @@ async function commandOperate(
             : "not dispatchable",
         );
       }
-      const prs = await githubAdapter.listPullRequests("all");
       const linked = prs.filter((candidate) => {
         if (!policy.config.roles.builders.includes(candidate.author))
           return false;
@@ -6296,6 +6553,14 @@ async function commandOperate(
       await githubAdapter.getIssue(linkedIssue),
     );
     if (reason !== undefined) return answer(null, reason);
+    const policy = await resolvePullRequestBasePolicy(githubAdapter, live);
+    const retryBudget = await readRetryBudget(
+      githubAdapter,
+      linkedIssue,
+      policy.config,
+    );
+    const stop = retryBudgetStop(retryBudget);
+    if (stop !== undefined) return answer(null, stop, { retryBudget });
   }
   if (live.isDraft)
     return answer("builder", null, { reason: "pull request is draft" });
@@ -6439,6 +6704,8 @@ export async function executeCommand(
     return await commandConfigValidate(commandContext, parsed);
   if (group === "repository" && second === "doctor")
     return await commandDoctor(commandContext, parsed);
+  if (group === "retry" && second === "reset" && third === undefined)
+    return await commandRetryReset(commandContext, parsed);
   if (group === "report" && second === undefined)
     return await commandReport(commandContext, parsed);
   if (group === "triage") {

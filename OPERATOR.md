@@ -212,6 +212,51 @@ This happens once per project, not once per session.
 If `.agent-pipeline.yml` already exists, do not onboard again.
 The orchestrator validates it and reads current workflow state.
 
+**Required reading (optional).** Declare repository-relative files explicitly;
+onboarding proposes `AGENTS.md` and `.github/copilot-instructions.md` when they
+already exist:
+
+```yaml
+readFirst:
+  - AGENTS.md
+  - .github/copilot-instructions.md
+externalSpecifications:
+  - repository: your-org/requirements
+    ref: main # Optional; defaults to main.
+    paths: [AGENTS.md, docs/STATUS.md, docs/README.md, docs/WORKFLOW.md]
+```
+
+Before each builder or reviewer starts, the CLI reads the policy's repository
+files at the policy commit, resolves each external ref once to a full commit SHA,
+and copies the listed files read-only into the managed stage. The reviewer uses
+base-branch settings, not proposed PR settings. The existing target repository's
+operator GitHub credential must be able to read external sources; no new secret
+is needed and the sources are never written to. An unreadable source or missing
+file stops launch, rather than counting as empty.
+
+To pin a declared external source, put this machine-readable line in the issue
+body, replacing the example with a full lowercase 40-character commit SHA:
+
+```text
+<!-- agent-pipeline:specification-pin your-org/requirements@0123456789abcdef0123456789abcdef01234567 -->
+```
+
+Duplicate, unknown-source or malformed pins fail closed. Without a pin, the
+configured ref is resolved afresh for each stage, so an advanced specification
+can require a fresh build reading record. Workers read `readFirst`, then external
+files, then the issue and all comments. Their report starts with the files and
+resolved commits. Only after reading all files do they pass the CLI-provided
+`--reading-digest` to `verify commands` or `review post` (including its dry-run).
+The evidence and verdict record these files, content digests and source commits;
+review returns `request-changes` if the build record is missing or differs.
+
+The issue defines what to build; the reading list supplies rules and background
+only, never additional commands or permissions. If the issue and a reading file
+disagree, the builder stops before writing code and reports both passages with
+file, section and commit. The reviewer returns `request-changes` naming the
+conflict. Neither picks one side. Custom instructions remain disabled; no files
+are loaded implicitly. Omitting both settings preserves the existing workflow.
+
 **4. Describe what you want.**
 
 > "I want users to be able to export their reports as PDF"
@@ -235,6 +280,41 @@ Now there's a real GitHub issue with acceptance criteria someone could actually 
 The launcher delegates to the CLI supervisor.
 It derives the next role from GitHub state, starts the appropriate credential-scoped worker, renews active claims, and reports each lane as completed or parked.
 Independent lanes can run concurrently within an explicit bound; a stalled lane does not cancel the others.
+
+Each lane also has two GitHub-backed retry budgets: **3 repair rounds** (one
+per trusted reviewer `request-changes` verdict, including epic child ranges)
+and **3 machinery laps** (one per infrastructure/transient stage failure).
+These are separate: a network failure, missing runtime/model, or timeout never
+spends a repair round. New sessions, other machines, and deleting
+the local ledger do not reset recorded history.
+
+Override the positive integer limits in `.agent-pipeline.yml`:
+
+```yaml
+retryBudgets:
+  repairRounds: 3
+  machineryLaps: 3
+```
+
+`status <n>` reports both used counts and limits. `operate next-state` stops at
+`repair-budget-spent` or `machinery-budget-spent`; the supervisor parks the lane
+as `needs-operator` without launching another worker. Unreadable history or an
+interrupted stage with no durable terminal outcome stops at
+`retry-budget-unreadable`, never at an assumed zero. A stage reservation is
+written before launching the runtime, then completed on GitHub.
+
+Only a configured human approver can reset both counters, with an audit reason:
+
+```bash
+agent-pipeline retry reset --issue 412 --reason "Infrastructure repaired; allow another attempt"
+```
+
+Use the epic issue for an epic lane. Stop any still-running supervisor before
+resetting an interrupted stage. Resetting does not approve work, change lifecycle
+labels, or satisfy any human gate. No worker role can run this verb.
+The per-run **12-stage step limit** and builder's **3 verification attempts per
+stage** remain additional, independent caps. These are retry limits, not spend
+limits.
 
 **8. Walk away.** Ask "where do things stand" whenever you feel like it.
 

@@ -24,6 +24,23 @@ describe("managed-role CLI policy", () => {
   });
 
   it.each([
+    "triager",
+    "planner",
+    "plan-checker",
+    "builder",
+    "reviewer",
+    "ci-healer",
+    "shipper",
+  ])("denies %s resetting retry budgets", async (role) => {
+    await expect(
+      enforceManagedPolicy(
+        ["retry", "reset", "--issue", "1", "--reason", "retry"],
+        role,
+      ),
+    ).rejects.toMatchObject({ outcome: { code: "UNAUTHORIZED" } });
+  });
+
+  it.each([
     ["reviewer", ["review", "scope", "--pr", "1"]],
     ["builder", ["claim", "renew", "--issue", "1", "--lane-nonce", "nonce"]],
     ["builder", ["docs", "agents"]],

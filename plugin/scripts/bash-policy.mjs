@@ -390,6 +390,7 @@ function scopedPath(file, cwd, environment, writing) {
     for (const name of [
       "AGENT_PIPELINE_BUNDLE_ROOT",
       "AGENT_PIPELINE_REVIEW_DIRECTORY",
+      "AGENT_PIPELINE_READING_DIRECTORY",
     ]) {
       if (
         typeof environment[name] === "string" &&

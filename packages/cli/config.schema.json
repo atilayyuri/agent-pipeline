@@ -144,6 +144,48 @@
       ],
       "additionalProperties": false
     },
+    "readFirst": {
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^(?!\\/|[A-Za-z]:)(?!.*[\\\\\\0\\r\\n?#])[^/]+(?:\\/[^/]+)*$"
+      }
+    },
+    "externalSpecifications": {
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "repository": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9-]*\\/(?!\\.{1,2}$)[A-Za-z0-9_.-]+$"
+          },
+          "ref": {
+            "default": "main",
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^\\s\\0?#]+$"
+          },
+          "paths": {
+            "minItems": 1,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^(?!\\/|[A-Za-z]:)(?!.*[\\\\\\0\\r\\n?#])[^/]+(?:\\/[^/]+)*$"
+            }
+          }
+        },
+        "required": [
+          "repository",
+          "paths"
+        ],
+        "additionalProperties": false
+      }
+    },
     "reviews": {
       "type": "object",
       "properties": {
@@ -322,6 +364,28 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 300
+        }
+      },
+      "additionalProperties": false
+    },
+    "retryBudgets": {
+      "default": {
+        "repairRounds": 3,
+        "machineryLaps": 3
+      },
+      "type": "object",
+      "properties": {
+        "repairRounds": {
+          "default": 3,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "machineryLaps": {
+          "default": 3,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
         }
       },
       "additionalProperties": false

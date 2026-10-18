@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { createServer } from "node:net";
 import { hostname } from "node:os";
@@ -29,6 +29,8 @@ import {
 import { resolveClaimState } from "../src/claims.js";
 import { NodeProcessRunner, type ProcessRequest } from "../src/process.js";
 import { reviewRubric } from "../src/review-rubric.js";
+import { GitHubAdapter } from "../src/github.js";
+import { prepareRequiredReading } from "../src/required-reading.js";
 import {
   authorizeManagedDirtyResume,
   withManagedDirtyResumeScope,
@@ -1981,6 +1983,187 @@ describe("compact claim lifecycle commands", () => {
 });
 
 describe("trusted evidence policy", () => {
+  it.each(["missing", "different", "matching"] as const)(
+    "records reviewer reading and refuses approval of %s build reading evidence",
+    async (mode) => {
+      const cwd = await workspace("review-required-reading");
+      directories.push(cwd);
+      const config = policyConfig({ readFirst: ["AGENTS.md"] });
+      const fixture = shipRunner(config, "reviewer");
+      const runner = new RoutingRunner((request) => {
+        if (
+          request.args?.at(-1) ===
+          `repos/owner/repo/contents/AGENTS.md?ref=${baseSha}`
+        ) {
+          return result(
+            JSON.stringify({
+              type: "file",
+              encoding: "base64",
+              content: Buffer.from("Background rules").toString("base64"),
+              sha: "f".repeat(40),
+            }),
+          );
+        }
+        return fixture.runner.run(request);
+      });
+      const adapter = new GitHubAdapter(runner, "owner/repo", cwd);
+      const reading = await prepareRequiredReading({
+        policy: {
+          repository: "owner/repo",
+          refName: "main",
+          commitSha: baseSha,
+          config,
+          configDigest: configDigest(config),
+        },
+        issue: await adapter.getIssue(9),
+        github: adapter,
+        externalRunner: () => {
+          throw new Error("No external source declared");
+        },
+        cwd,
+        stageDirectory: cwd,
+      });
+      try {
+        if (mode !== "missing") {
+          const record = structuredClone(reading!.readingList);
+          if (mode === "different") record.sources[0]!.commitSha = headSha;
+          const { digest: oldDigest, ...unsigned } = fixture.verification;
+          expect(oldDigest).toHaveLength(64);
+          const withReading = { ...unsigned, readingList: record };
+          const verification = VerificationEvidenceSchema.parse({
+            ...withReading,
+            digest: evidenceDigest(withReading),
+          });
+          const build = {
+            ...fixture.build,
+            evidenceDigest: verification.digest,
+          };
+          fixture.comments[0]!.body = encodeArtifact("build-record", build);
+          fixture.comments[1]!.body = encodeArtifact(
+            "verification",
+            verification,
+          );
+          fixture.setPullRequestBody(encodeArtifact("build-record", build));
+        }
+        const environment = { AGENT_PIPELINE_STAGE_DIRECTORY: cwd };
+        const scope = await executeCommand(["review", "scope", "--pr", "7"], {
+          cwd,
+          runner,
+          environment,
+        });
+        expect(scope).toMatchObject({
+          data: {
+            verification: {
+              readingList: reading!.readingList,
+              readingVerdict:
+                mode === "matching" ? "matched" : "request-changes",
+            },
+          },
+        });
+        const args = [
+          "review",
+          "post",
+          "--pr",
+          "7",
+          "--sha",
+          headSha,
+          "--namespace",
+          "source",
+          "--verdict",
+          "approve",
+          "--summary",
+          "Independent review",
+        ];
+        await expect(
+          executeCommand([...args, "--dry-run"], { cwd, runner, environment }),
+        ).rejects.toMatchObject({ outcome: { code: "BLOCKED" } });
+        const acknowledged = [...args, "--reading-digest", reading!.digest];
+        const dryRun = await executeCommand([...acknowledged, "--dry-run"], {
+          cwd,
+          runner,
+          environment,
+        });
+        expect(dryRun).toMatchObject({
+          data: {
+            verdict: {
+              verdict: mode === "matching" ? "approve" : "request-changes",
+              readingList: reading!.readingList,
+            },
+          },
+        });
+        const posted = await executeCommand(acknowledged, {
+          cwd,
+          runner,
+          environment,
+        });
+        expect(posted).toMatchObject({
+          data: {
+            verdict: {
+              verdict: mode === "matching" ? "approve" : "request-changes",
+              readingList: reading!.readingList,
+            },
+          },
+        });
+        if (mode !== "matching") {
+          await expect(
+            executeCommand(["ship", "check", "--pr", "7"], { cwd, runner }),
+          ).rejects.toMatchObject({ outcome: { code: "BLOCKED" } });
+        }
+      } finally {
+        await chmod(path.join(cwd, "reading"), 0o700);
+      }
+    },
+  );
+
+  it("onboarding proposes only existing regular rule files and config validate accepts the proposal", async () => {
+    const cwd = await workspace("onboard-reading");
+    directories.push(cwd);
+    await mkdir(path.join(cwd, ".github"));
+    await writeFile(path.join(cwd, "AGENTS.md"), "Existing rules");
+    await writeFile(
+      path.join(cwd, ".github", "copilot-instructions.md"),
+      "Existing instructions",
+    );
+    const runner = new RoutingRunner((request) => {
+      const args = request.args?.join(" ") ?? "";
+      if (args === "rev-parse --show-toplevel") return result(cwd);
+      if (args === "remote get-url origin")
+        return result("https://github.com/owner/repo.git");
+      if (args === "branch --show-current") return result("main");
+      if (args.startsWith("status ")) return result();
+      throw new Error(`Unexpected onboarding request ${args}`);
+    });
+    const proposed = await executeCommand(["onboard", "inspect"], {
+      cwd,
+      runner,
+    });
+    expect(proposed).toMatchObject({
+      data: {
+        proposedConfig: {
+          readFirst: ["AGENTS.md", ".github/copilot-instructions.md"],
+        },
+      },
+    });
+    await writeFile(
+      path.join(cwd, ".agent-pipeline.yml"),
+      configToYaml(
+        policyConfig({
+          readFirst: ["AGENTS.md", ".github/copilot-instructions.md"],
+          externalSpecifications: [
+            {
+              repository: "owner/spec",
+              ref: "main",
+              paths: ["docs/STATUS.md"],
+            },
+          ],
+        }),
+      ),
+    );
+    await expect(
+      executeCommand(["config", "validate"], { cwd, runner }),
+    ).resolves.toMatchObject({ ok: true, code: "OK" });
+  });
+
   it("reports bounded stdout and stderr tails when verification fails", async () => {
     const root = await workspace("verification-failure-diagnostics");
     directories.push(root);
@@ -2382,6 +2565,44 @@ describe("trusted evidence policy", () => {
     ).toHaveLength(1);
     expect(comments.at(-1)!.body).toContain("Updated verdict");
     expect(comments[2]!.body).toContain("44444444-4444-4444-8444-444444444444");
+  });
+
+  it("keeps a worker's review decision immutable so it cannot erase a repair round", async () => {
+    const cwd = await workspace("immutable-review-decision");
+    directories.push(cwd);
+    const config = policyConfig({ authentication: { mode: "shared-login" } });
+    config.roles.reviewers = ["builder"];
+    const { runner, comments } = shipRunner(config, "builder");
+    const environment = {
+      AGENT_PIPELINE_ROLE: "reviewer",
+      AGENT_PIPELINE_WORKER_RUN_ID: "55555555-5555-4555-8555-555555555555",
+    };
+    const args = [
+      "review",
+      "post",
+      "--pr",
+      "7",
+      "--sha",
+      headSha,
+      "--namespace",
+      "source",
+      "--summary",
+      "Finding",
+    ];
+    await executeCommand([...args, "--verdict", "request-changes"], {
+      cwd,
+      runner,
+      environment,
+    });
+    const before = comments.map((comment) => comment.body);
+    await expect(
+      executeCommand([...args, "--verdict", "approve"], {
+        cwd,
+        runner,
+        environment,
+      }),
+    ).rejects.toMatchObject({ outcome: { code: "CONFLICT" } });
+    expect(comments.map((comment) => comment.body)).toEqual(before);
   });
 
   it.each([

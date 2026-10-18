@@ -1037,9 +1037,21 @@ export class GitHubAdapter {
 
   async getFileAtRef(filePath: string, ref: string): Promise<string> {
     requireSha(ref, "content ref");
+    if (
+      filePath
+        .split("/")
+        .some((part) => part === "" || part === "." || part === "..") ||
+      /[\\\0\r\n]/.test(filePath)
+    ) {
+      throw new OutcomeError(
+        "INVALID_INPUT",
+        "Content path must be repository-relative",
+      );
+    }
+    const encodedPath = filePath.split("/").map(encodeURIComponent).join("/");
     const text = await this.gh([
       "api",
-      `repos/${this.repository}/contents/${filePath}?ref=${ref}`,
+      `repos/${this.repository}/contents/${encodedPath}?ref=${ref}`,
     ]);
     const response = this.parse(
       z

@@ -41,6 +41,24 @@ const reviewNamespaceSchema = z
 
 const actorListSchema = z.array(z.string().min(1)).default([]);
 
+const readingPathSchema = z
+  .string()
+  .min(1)
+  .regex(/^(?!\/|[A-Za-z]:)(?!.*[\\\0\r\n?#])[^/]+(?:\/[^/]+)*$/)
+  .refine(
+    (value) =>
+      !value.split("/").some((part) => [".", "..", ".git"].includes(part)),
+    "Reading paths must be repository-relative files outside .git",
+  );
+
+const readingPathsSchema = z
+  .array(readingPathSchema)
+  .min(1)
+  .refine(
+    (paths) => new Set(paths).size === paths.length,
+    "Duplicate reading paths",
+  );
+
 const rolesSchema = z
   .object({
     triagers: actorListSchema,
@@ -74,6 +92,31 @@ export const PipelineConfigSchema = z
       .default({}),
     worktreeSetup: worktreeSetupSchema.optional(),
     formatOnCommit: formatOnCommitSchema.optional(),
+    readFirst: readingPathsSchema.optional(),
+    externalSpecifications: z
+      .array(
+        z
+          .object({
+            repository: z
+              .string()
+              .regex(/^[A-Za-z0-9][A-Za-z0-9-]*\/(?!\.{1,2}$)[A-Za-z0-9_.-]+$/),
+            ref: z
+              .string()
+              .min(1)
+              .regex(/^[^\s\0?#]+$/)
+              .default("main"),
+            paths: readingPathsSchema,
+          })
+          .strict(),
+      )
+      .min(1)
+      .refine(
+        (sources) =>
+          new Set(sources.map((source) => source.repository.toLowerCase()))
+            .size === sources.length,
+        "Duplicate external specification repositories",
+      )
+      .optional(),
     reviews: z
       .object({
         namespaces: z.array(reviewNamespaceSchema).min(1),
@@ -104,6 +147,23 @@ export const PipelineConfigSchema = z
         claimTtlSeconds: 900,
         maxClockSkewSeconds: 30,
       }),
+    retryBudgets: z
+      .object({
+        repairRounds: z
+          .number()
+          .int()
+          .min(1)
+          .max(Number.MAX_SAFE_INTEGER)
+          .default(3),
+        machineryLaps: z
+          .number()
+          .int()
+          .min(1)
+          .max(Number.MAX_SAFE_INTEGER)
+          .default(3),
+      })
+      .strict()
+      .default({ repairRounds: 3, machineryLaps: 3 }),
     pullRequestPolicy: z
       .object({
         requireIndependentReview: z.literal(true).default(true),

@@ -46,6 +46,7 @@ const nonPathCode = new Set([
     "untrusted.body",
     "verdict.actor",
     "verification",
+    "verification.readingVerdict",
   ].map((field) => `data.${field}`),
 ]);
 

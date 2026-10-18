@@ -126,6 +126,8 @@ Onboard the target adapter, configure the identities and external protections, a
 
 ## How this file changes
 
+Changes to operator-visible verbs, flags, labels, roles, skills, limits, or setup steps must update this file, [OPERATOR.md](OPERATOR.md), and [README.md](README.md) together. Builders make those updates; reviewers request changes when they are missing, including in the trivial tier. Required CI checks tracked Markdown link targets and operator/agent repository-path pointers with `pnpm docs:check`, failing closed on empty file inventories.
+
 Reordering is a decision, and decisions get recorded. An item moves because something was learned, and the learning goes in `.decisions/` with the move — the way parallel dispatch landed behind epic assembly, and the way the board moved ahead of epic assembly in [ADR 0006](.decisions/0006-burst-correctness-ships-before-burst-throughput.md)'s amendment.
 
 An item is finished when its issue closes. It moves to **Done** with a pointer to what recorded it.

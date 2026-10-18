@@ -133,7 +133,7 @@ test("handles multiple backticks, space-containing pointers and glob scopes", as
 test("skips non-path code, external paths and parameterized examples", async (t) => {
   const root = fixture(t, {
     "README.md":
-      "`agent-pipeline docs agents` `/agent` `~/config.yml` `https://example.invalid` `data.output` `worktreeSetup.paths` `0.3.9` `plugin/skills/<name>/SKILL.md`",
+      "`agent-pipeline docs agents` `/agent` `~/config.yml` `https://example.invalid` `data.output` `data.verification.readingVerdict` `worktreeSetup.paths` `0.3.9` `plugin/skills/<name>/SKILL.md`",
     "notes.md": "`missing.md`",
   });
   assert.equal(
@@ -157,7 +157,8 @@ test("exceptions cover only documented runtime artifacts and scoped examples", a
 
 test("API-field exclusions do not hide similarly named missing files", async (t) => {
   const root = fixture(t, {
-    "README.md": "`data.json` `.agent-pipeline/missing.json`",
+    "README.md":
+      "`data.json` `.agent-pipeline/missing.json` `data.verification.readingVerdict.md`",
   });
   await assert.rejects(
     checkDocumentation(root, ["README.md"]),
@@ -167,6 +168,12 @@ test("API-field exclusions do not hide similarly named missing files", async (t)
   await assert.rejects(
     checkDocumentation(root, ["README.md"]),
     /pointer .agent-pipeline\/missing.json does not exist/,
+  );
+  mkdirSync(path.join(root, ".agent-pipeline"));
+  writeFileSync(path.join(root, ".agent-pipeline/missing.json"), "{}");
+  await assert.rejects(
+    checkDocumentation(root, ["README.md"]),
+    /pointer data\.verification\.readingVerdict\.md does not exist/,
   );
 });
 

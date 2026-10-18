@@ -770,6 +770,10 @@ Any new pull request commit invalidates evidence and verdicts bound to the previ
 
 ## Documentation
 
+Builders must update `OPERATOR.md`, `README.md`, and `ROADMAP.md` whenever a change affects an operator-visible verb, flag, label, role, skill, limit, or setup step. Reviewers request changes when those updates are missing, including in the trivial tier.
+
+Required CI includes `pnpm docs:check` in `pnpm validate`: relative Markdown link targets must resolve in every Git-tracked `.md` file, and backticked repository paths must exist in `OPERATOR.md`, `README.md`, `AGENTS.md`, and `plugin/**/*.md`. Both file inventories fail closed when empty. See [the checker](scripts/check-docs.mjs) for exact exceptions for runtime artifacts and target-repository examples.
+
 Start with whichever question you actually have.
 
 | Page | Answers |

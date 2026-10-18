@@ -135,6 +135,12 @@ Launcher skills start a worker rather than doing its job in your conversation.
 This inventory is checked by `pnpm test:plugin`, which is also part of `pnpm validate`.
 When adding or removing a skill or role, update its entry here in the same change.
 
+### Documentation stays with the change
+
+When a change alters a verb, flag, label, role, skill, limit, or setup step, the builder updates `OPERATOR.md`, `README.md`, and `ROADMAP.md` in the same change. Missing updates are a `request-changes` finding for the reviewer, even in the trivial tier.
+
+This repository's required CI runs `pnpm docs:check` through `pnpm validate`. It checks relative Markdown link targets in every Git-tracked `.md` file and backticked repository paths in `OPERATOR.md`, `README.md`, `AGENTS.md`, and `plugin/**/*.md`. Empty file inventories fail rather than pass. Intentional runtime artifacts and target-repository examples have exact, documented exceptions in [the checker](scripts/check-docs.mjs).
+
 ---
 
 ## A normal day

@@ -155,6 +155,21 @@ test("exceptions cover only documented runtime artifacts and scoped examples", a
   );
 });
 
+test("optional onboarding reading candidates are exempt only where documented", async (t) => {
+  const files = ["OPERATOR.md", "plugin/skills/onboard/SKILL.md"];
+  const root = fixture(t, {
+    ...Object.fromEntries(
+      files.map((file) => [file, "`.github/copilot-instructions.md`"]),
+    ),
+    "README.md": "`.github/copilot-instructions.md`",
+  });
+  assert.equal((await checkDocumentation(root, files)).exceptions, 2);
+  await assert.rejects(
+    checkDocumentation(root, [...files, "README.md"]),
+    /README\.md:1: pointer .github\/copilot-instructions\.md does not exist/,
+  );
+});
+
 test("API-field exclusions do not hide similarly named missing files", async (t) => {
   const root = fixture(t, {
     "README.md":

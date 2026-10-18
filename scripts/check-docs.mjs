@@ -64,6 +64,13 @@ const nonRepositoryPointers = [
     accepts: () => true,
   },
   {
+    value: ".github/copilot-instructions.md",
+    reason:
+      "Optional target-repository instructions, proposed only when already present.",
+    accepts: (file) =>
+      file === "OPERATOR.md" || file === "plugin/skills/onboard/SKILL.md",
+  },
+  {
     value: "pack.md",
     reason: "Example of an operator-created handoff file.",
     accepts: (file) => file === "OPERATOR.md",

@@ -711,6 +711,10 @@ share fixture definitions but retain fresh repositories, remotes, homes and
 credentials for each test; no test coverage or process-boundary checks are
 removed. Full and local timing reports are written under the ignored CLI test
 workspace as validation-timings.json and local-validation-timings.json.
+The end-to-end local-validation test reports representative edit timing without
+making the three-minute performance target a correctness assertion on shared
+hosts. It retains the 900-second safety timeout and checks that the expected
+integration suites ran.
 
 ---
 

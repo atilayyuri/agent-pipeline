@@ -118,6 +118,7 @@ import { classifyTier, type TierDecision } from "./tier.js";
 import { reviewRubric } from "./review-rubric.js";
 import { loadPlan, validatePlan, type Plan } from "./plan.js";
 import {
+  resolveBuilderPolicy,
   resolveDefaultPolicy,
   resolvePullRequestBasePolicy,
   type TrustedPolicy,
@@ -323,28 +324,6 @@ async function assertPolicyCurrent(
       actual: liveSha,
     });
   }
-}
-
-// Builders act under the live trusted policy even on a repair PR. GitHub
-// refreshes a PR's recorded base only when its head is pushed, so binding
-// builder verbs to that base would block the sync that brings the branch onto
-// the moved base. Review and ship stay bound to the PR's recorded base.
-async function resolveBuilderPolicy(
-  githubAdapter: GitHubAdapter,
-  prNumber: number | undefined,
-): Promise<TrustedPolicy> {
-  const policy = await resolveDefaultPolicy(githubAdapter);
-  if (prNumber !== undefined) {
-    const pr = await githubAdapter.getPullRequest(prNumber);
-    if (pr.baseRef !== policy.refName) {
-      throw new OutcomeError(
-        "MOVED",
-        "Pull request does not target the live default branch",
-        { expected: policy.refName, actual: pr.baseRef },
-      );
-    }
-  }
-  return policy;
 }
 
 async function reviewScope(

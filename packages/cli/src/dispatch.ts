@@ -21,6 +21,7 @@ import {
 import { GitAdapter } from "./git.js";
 import { GitHubAdapter, type GitHubPullRequest } from "./github.js";
 import {
+  resolveBuilderPolicy,
   resolveDefaultPolicy,
   resolvePullRequestBasePolicy,
   type TrustedPolicy,
@@ -483,13 +484,15 @@ export async function dispatchCommand(
             request.cwd,
           );
           const pull =
-            request.pr === undefined
+            request.pr === undefined || request.role === "builder"
               ? undefined
               : await adapter.getPullRequest(request.pr);
           const policy =
-            pull === undefined
-              ? await resolveDefaultPolicy(adapter)
-              : await resolvePullRequestBasePolicy(adapter, pull);
+            request.role === "builder"
+              ? await resolveBuilderPolicy(adapter, request.pr)
+              : pull === undefined
+                ? await resolveDefaultPolicy(adapter)
+                : await resolvePullRequestBasePolicy(adapter, pull);
           return { adapter, pull, policy };
         })();
         workerPolicies.set(request, prepared);

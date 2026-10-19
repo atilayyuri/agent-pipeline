@@ -333,11 +333,20 @@ describe("credential-aware command dispatch", () => {
     }
   });
 
-  it.each(["builder", "reviewer"] as const)(
-    "sizes %s worker waits from trusted policy, not the working adapter",
-    async (role) => {
+  it.each([
+    { role: "builder", repair: false },
+    { role: "builder", repair: true },
+    { role: "reviewer", repair: true },
+  ] as const)(
+    "sizes $role worker waits and reading from trusted policy (PR: $repair)",
+    async ({ role, repair }) => {
       const f = await fixture();
+      const liveSha = "c".repeat(40);
+      const policySha = role === "builder" ? liveSha : baseSha;
+      const stage = path.join(f.root, "stage");
+      await mkdir(stage);
       const config = testConfig({
+        readFirst: ["AGENTS.md"],
         commands: {
           validate: {
             run: ["pnpm", "validate"],
@@ -353,6 +362,32 @@ describe("credential-aware command dispatch", () => {
           timeoutSeconds: 1_500,
         },
       });
+      const recordedConfig = testConfig({
+        readFirst: ["OLD.md"],
+        commands: {
+          validate: {
+            run: ["pnpm", "validate"],
+            timeoutSeconds: 700,
+            required: true,
+            when: "always",
+            paths: ["**"],
+          },
+        },
+        worktreeSetup: {
+          run: ["pnpm", "install"],
+          paths: ["package.json"],
+          timeoutSeconds: 800,
+        },
+      });
+      const content = (text: string) =>
+        result(
+          JSON.stringify({
+            type: "file",
+            encoding: "base64",
+            content: Buffer.from(text).toString("base64"),
+            sha: "e".repeat(40),
+          }),
+        );
       await writeFile(
         path.join(f.repo, ".agent-pipeline.yml"),
         "untrusted: true\n",
@@ -360,61 +395,97 @@ describe("credential-aware command dispatch", () => {
       const runner = new RoutingRunner(async (request) => {
         if (request.command === "git") return await f.basicGit(request);
         const endpoint = request.args?.at(-1) ?? "";
+        if (endpoint === "repos/owner/repo/commits/main")
+          return result(JSON.stringify({ sha: liveSha }));
         if (
           endpoint ===
-          `repos/owner/repo/contents/.agent-pipeline.yml?ref=${baseSha}`
+            `repos/owner/repo/contents/.agent-pipeline.yml?ref=${liveSha}` ||
+          endpoint ===
+            `repos/owner/repo/contents/.agent-pipeline.yml?ref=${baseSha}`
         ) {
           expect(request.env?.GH_TOKEN).toBe(
             f.environment[`ROLE_${role.toUpperCase()}_TOKEN`],
           );
-          return result(
-            JSON.stringify({
-              type: "file",
-              encoding: "base64",
-              content: Buffer.from(configToYaml(config)).toString("base64"),
-              sha: "e".repeat(40),
-            }),
+          return content(
+            configToYaml(endpoint.endsWith(liveSha) ? config : recordedConfig),
           );
         }
+        if (
+          endpoint ===
+          `repos/owner/repo/contents/${role === "builder" ? "AGENTS.md" : "OLD.md"}?ref=${policySha}`
+        )
+          return content("Trusted reading");
         return f.github(request);
       });
       vi.spyOn(scheduler, "runAgentStage").mockImplementation(
         async (_options, dependencies) => {
-          const trusted = await dependencies.workerConfig!({
+          const request: RuntimeWorkerRequest = {
             runtime: "copilot",
             role,
             issue: 9,
-            ...(role === "reviewer" ? { pr: 7, headSha } : {}),
+            ...(repair ? { pr: 7, headSha } : {}),
             cwd: f.repo,
-            stageDirectory: path.join(f.root, "stage"),
+            stageDirectory: stage,
             laneNonce: nonce,
             timeoutMs: 1_800_000,
-          });
-          expect(trusted.commands.validate?.timeoutSeconds).toBe(1_200);
-          expect(trusted.worktreeSetup?.timeoutSeconds).toBe(1_500);
+          };
+          const trusted = await dependencies.workerConfig!(request);
+          expect(trusted.commands.validate?.timeoutSeconds).toBe(
+            role === "builder" ? 1_200 : 700,
+          );
+          expect(trusted.worktreeSetup?.timeoutSeconds).toBe(
+            role === "builder" ? 1_500 : 800,
+          );
+          const reading = await dependencies.prepareReading!(request);
+          expect(reading?.readingList.sources).toMatchObject([
+            {
+              kind: "repository",
+              repository: "owner/repo",
+              commitSha: policySha,
+              files: [{ path: role === "builder" ? "AGENTS.md" : "OLD.md" }],
+            },
+          ]);
           throw new OutcomeError(
             "BLOCKED",
             "Fixture inspected worker timeouts",
           );
         },
       );
-      await expect(
-        f.invoke(
-          [
-            "agent",
-            "run",
-            "--role",
-            role,
-            ...(role === "reviewer" ? ["--pr", "7"] : ["--issue", "9"]),
-          ],
-          runner,
+      try {
+        await expect(
+          f.invoke(
+            [
+              "agent",
+              "run",
+              "--role",
+              role,
+              ...(repair ? ["--pr", "7"] : ["--issue", "9"]),
+            ],
+            runner,
+          ),
+        ).rejects.toMatchObject({
+          outcome: {
+            code: "BLOCKED",
+            message: "Fixture inspected worker timeouts",
+          },
+        });
+      } finally {
+        await chmod(path.join(stage, "reading"), 0o700);
+      }
+      expect(
+        runner.requests.filter(
+          (request) =>
+            request.args?.at(-1) ===
+            `repos/owner/repo/contents/.agent-pipeline.yml?ref=${policySha}`,
         ),
-      ).rejects.toMatchObject({
-        outcome: {
-          code: "BLOCKED",
-          message: "Fixture inspected worker timeouts",
-        },
-      });
+      ).toHaveLength(1);
+      expect(
+        runner.requests.some(
+          (request) =>
+            request.args?.at(-1) ===
+            `repos/owner/repo/contents/.agent-pipeline.yml?ref=${role === "builder" ? baseSha : liveSha}`,
+        ),
+      ).toBe(false);
       expect(
         runner.requests.some(
           (request) =>
@@ -424,6 +495,46 @@ describe("credential-aware command dispatch", () => {
       ).toBe(false);
     },
   );
+
+  it("refuses repair builder policy when the PR no longer targets the live default branch", async () => {
+    const f = await fixture();
+    const runner = new RoutingRunner(async (request) => {
+      if (request.command === "git") return await f.basicGit(request);
+      if (request.args?.at(-1) === "repos/owner/repo/pulls/7") {
+        const pull: { base: { ref: string } } = JSON.parse(
+          f.github(request).stdout,
+        );
+        pull.base.ref = "old-main";
+        return result(JSON.stringify(pull));
+      }
+      return f.github(request);
+    });
+    vi.spyOn(scheduler, "runAgentStage").mockImplementation(
+      async (_options, dependencies) => {
+        await dependencies.workerConfig!({
+          runtime: "copilot",
+          role: "builder",
+          issue: 9,
+          pr: 7,
+          headSha,
+          cwd: f.repo,
+          stageDirectory: path.join(f.root, "stage"),
+          laneNonce: nonce,
+          timeoutMs: 1_800_000,
+        });
+        throw new Error("Unexpected worker configuration");
+      },
+    );
+    await expect(
+      f.invoke(["agent", "run", "--role", "builder", "--pr", "7"], runner),
+    ).rejects.toMatchObject({
+      outcome: {
+        code: "MOVED",
+        message: "Pull request does not target the live default branch",
+        data: { expected: "main", actual: "old-main" },
+      },
+    });
+  });
 
   it("refuses a shared profile when trusted policy is strict even if local policy opts in", async () => {
     const f = await fixture();

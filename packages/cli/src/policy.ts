@@ -61,6 +61,26 @@ export async function resolveDefaultPolicy(
   };
 }
 
+// Builders use live policy even on repairs; GitHub refreshes a PR's recorded
+// base only when its head is pushed. Review and ship stay bound to that base.
+export async function resolveBuilderPolicy(
+  github: GitHubAdapter,
+  prNumber: number | undefined,
+): Promise<TrustedPolicy> {
+  const policy = await resolveDefaultPolicy(github);
+  if (prNumber !== undefined) {
+    const pr = await github.getPullRequest(prNumber);
+    if (pr.baseRef !== policy.refName) {
+      throw new OutcomeError(
+        "MOVED",
+        "Pull request does not target the live default branch",
+        { expected: policy.refName, actual: pr.baseRef },
+      );
+    }
+  }
+  return policy;
+}
+
 export async function resolvePullRequestBasePolicy(
   github: GitHubAdapter,
   pr: GitHubPullRequest,

@@ -4,6 +4,71 @@ import { FakeProcessRunner } from "../src/process.js";
 import { result } from "./helpers.js";
 
 describe("GitHub adapter contracts", () => {
+  it.each([
+    { mergeBase: "b".repeat(40), contains: true },
+    { mergeBase: "c".repeat(40), contains: false },
+  ])(
+    "proves immutable ancestry from the merge base: $contains",
+    async ({ mergeBase, contains }) => {
+      const runner = new FakeProcessRunner([
+        result(JSON.stringify({ merge_base_commit: { sha: mergeBase } })),
+      ]);
+      const github = new GitHubAdapter(runner, "owner/repo", ".");
+      expect(
+        await github.isCommitAncestor("b".repeat(40), "a".repeat(40)),
+      ).toBe(contains);
+      expect(runner.requests[0]?.args).toEqual([
+        "api",
+        `repos/owner/repo/compare/${"b".repeat(40)}...${"a".repeat(40)}?per_page=1`,
+      ]);
+    },
+  );
+
+  it("recognises identical commits without a comparison request", async () => {
+    const runner = new FakeProcessRunner([]);
+    const github = new GitHubAdapter(runner, "owner/repo", ".");
+    expect(await github.isCommitAncestor("a".repeat(40), "a".repeat(40))).toBe(
+      true,
+    );
+    expect(runner.requests).toHaveLength(0);
+  });
+
+  it.each(["{}", '{"merge_base_commit":{"sha":"not-a-sha"}}'])(
+    "fails closed on malformed ancestry: %s",
+    async (response) => {
+      const github = new GitHubAdapter(
+        new FakeProcessRunner([result(response)]),
+        "owner/repo",
+        ".",
+      );
+      await expect(
+        github.isCommitAncestor("b".repeat(40), "a".repeat(40)),
+      ).rejects.toMatchObject({ outcome: { code: "MALFORMED" } });
+    },
+  );
+
+  it("reads only active effective rules for the encoded branch and includes every page", async () => {
+    const runner = new FakeProcessRunner([
+      result(
+        JSON.stringify([
+          [{ type: "merge_queue" }],
+          [{ type: "required_status_checks" }],
+        ]),
+      ),
+    ]);
+    const github = new GitHubAdapter(runner, "owner/repo", ".");
+    expect(await github.branchRulesRaw("release/next")).toEqual([
+      { type: "merge_queue" },
+      { type: "required_status_checks" },
+    ]);
+    expect(runner.requests[0]?.args).toEqual([
+      "api",
+      "--paginate",
+      "--slurp",
+      "repos/owner/repo/rules/branches/release%2Fnext?per_page=100",
+    ]);
+  });
+
   it("invokes only gh and validates pull request shapes", async () => {
     const runner = new FakeProcessRunner([
       result(

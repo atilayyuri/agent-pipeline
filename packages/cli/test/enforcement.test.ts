@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   classifyProbe,
+  readBranchRules,
   readProtection,
   readRulesets,
   summariseEnforcement,
+  upToDateRequirement,
 } from "../src/enforcement.js";
 import { OutcomeError } from "../src/outcome.js";
 import {
@@ -99,7 +101,7 @@ describe("classifying an enforcement probe", () => {
 describe("reading branch protection", () => {
   it("extracts reviews, code-owner review, checks and admin enforcement", () => {
     const reading = readProtection({
-      required_status_checks: { contexts: ["ci", "lint"] },
+      required_status_checks: { contexts: ["ci", "lint"], strict: true },
       required_pull_request_reviews: {
         required_approving_review_count: 2,
         require_code_owner_reviews: true,
@@ -112,6 +114,7 @@ describe("reading branch protection", () => {
     expect(reading.value.requiredApprovals).toBe(2);
     expect(reading.value.requiresCodeOwnerReview).toBe(true);
     expect(reading.value.requiredChecks).toEqual(["ci", "lint"]);
+    expect(reading.value.requiresUpToDateBranch).toBe(true);
     expect(reading.value.enforcesAdmins).toBe(true);
   });
 
@@ -122,11 +125,79 @@ describe("reading branch protection", () => {
     expect(reading.value.requiresReview).toBe(false);
     expect(reading.value.requiredApprovals).toBe(0);
     expect(reading.value.requiredChecks).toEqual([]);
+    expect(reading.value.requiresUpToDateBranch).toBe(false);
   });
 
   it("reads an unrecognised shape as unreadable rather than empty protection", () => {
     expect(readProtection(null).state).toBe("unreadable");
     expect(readProtection("nope").state).toBe("unreadable");
+    expect(
+      readProtection({ required_status_checks: { contexts: ["ci"] } }).state,
+    ).toBe("unreadable");
+  });
+});
+
+describe("effective branch freshness rules", () => {
+  it("requires strict checks to actually name checks", () => {
+    expect(
+      readProtection({
+        required_status_checks: { strict: true, contexts: [] },
+      }),
+    ).toMatchObject({
+      state: "present",
+      value: { requiresUpToDateBranch: false },
+    });
+    expect(
+      readBranchRules([
+        {
+          type: "required_status_checks",
+          parameters: {
+            strict_required_status_checks_policy: true,
+            required_status_checks: [],
+          },
+        },
+      ]),
+    ).toMatchObject({
+      state: "present",
+      value: { requiresUpToDateBranch: false },
+    });
+  });
+
+  it.each([null, {}, [null], [{}], [{ type: "required_status_checks" }]])(
+    "keeps malformed effective rules unreadable: %j",
+    (raw) => {
+      expect(readBranchRules(raw).state).toBe("unreadable");
+    },
+  );
+
+  it("does not let a queue rule mask malformed status checks", () => {
+    expect(
+      readBranchRules([
+        { type: "merge_queue" },
+        {
+          type: "required_status_checks",
+          parameters: { required_status_checks: [{ context: 42 }] },
+        },
+      ]).state,
+    ).toBe("unreadable");
+  });
+
+  it("combines independently proven enforcement without flattening unknown sources", () => {
+    const strict = readProtection({
+      required_status_checks: { strict: true, contexts: ["ci"] },
+    });
+    expect(upToDateRequirement(strict, unreadable("no rights"))).toEqual(
+      present(true),
+    );
+    expect(
+      upToDateRequirement(absent("no protection"), unreadable("no rights")),
+    ).toEqual(unreadable("no rights"));
+    expect(
+      upToDateRequirement(unreadable("no rights"), absent("no rules")).state,
+    ).toBe("unreadable");
+    expect(
+      upToDateRequirement(absent("no protection"), absent("no rules")).state,
+    ).toBe("absent");
   });
 });
 
@@ -183,10 +254,12 @@ describe("the human summary", () => {
       codeownersFile: absent("no file"),
       codeownersEnforced: unreadable("protection unreadable"),
       mergeQueue: absent("no ruleset is configured"),
+      upToDateBranch: unreadable("protection unreadable"),
     });
     expect(line).toContain("UNKNOWN");
     expect(line).toContain("protection: UNKNOWN");
     expect(line).toContain("merge queue: none");
+    expect(line).toContain("up-to-date branch: UNKNOWN");
   });
 
   it("renders a fully readable repository", () => {
@@ -198,15 +271,18 @@ describe("the human summary", () => {
         requiredApprovals: 1,
         requiresCodeOwnerReview: true,
         requiredChecks: ["ci"],
+        requiresUpToDateBranch: true,
         enforcesAdmins: true,
       }),
       rulesets: present({ count: 1, requiredChecks: ["ci"], mergeQueue: true }),
       codeownersFile: present({ path: ".github/CODEOWNERS" }),
       codeownersEnforced: present(true),
       mergeQueue: present(true),
+      upToDateBranch: present(true),
     });
     expect(line).toContain("1 approval(s)");
     expect(line).toContain("merge queue: available");
+    expect(line).toContain("up-to-date branch: required");
     expect(line).toContain("CODEOWNERS: enforced");
     expect(line).not.toContain("UNKNOWN");
   });

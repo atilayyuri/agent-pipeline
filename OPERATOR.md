@@ -706,7 +706,7 @@ CLI test files run with at most four workers. The independent delivery suites
 share fixture definitions but retain fresh repositories, remotes, homes and
 credentials for each test; no test coverage or process-boundary checks are
 removed. Full and local timing reports are written under the ignored CLI test
-workspace as `validation-timings.json` and `local-validation-timings.json`.
+workspace as validation-timings.json and local-validation-timings.json.
 
 ---
 

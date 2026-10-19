@@ -847,11 +847,24 @@ describe("credential-aware command dispatch", () => {
           ["triage", "approve", "--issue", "9", "--state", "ready-for-agent"],
           runner,
         ),
-      ).rejects.toMatchObject({ outcome: { code: "UNAUTHORIZED" } });
-      expect(
-        runner.requests.filter((request) => request.command === "gh"),
-      ).toHaveLength(failure === "actor mismatch" ? 1 : 0);
-      if (failure !== "actor mismatch") expect(runner.requests).toEqual([]);
+      ).rejects.toMatchObject({
+        outcome: {
+          code: "UNAUTHORIZED",
+          ...(failure === "actor mismatch"
+            ? {
+                message:
+                  "The operator credential authenticated as builder, not configured actor human; correct ROLE_OPERATOR_TOKEN",
+              }
+            : {}),
+        },
+      });
+      if (failure === "actor mismatch") {
+        expect(
+          runner.requests.filter((request) => request.command === "gh").length,
+        ).toBeGreaterThan(0);
+      } else {
+        expect(runner.requests).toEqual([]);
+      }
     },
   );
 

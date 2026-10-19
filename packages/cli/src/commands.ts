@@ -108,6 +108,12 @@ import {
   type RulesetSummary,
 } from "./enforcement.js";
 import { absent, present, unreadable, type Reading } from "./reading.js";
+import {
+  hasRequiredReading,
+  readingMatchesPolicy,
+  readingMismatch,
+  stageReading,
+} from "./required-reading.js";
 import { classifyTier, type TierDecision } from "./tier.js";
 import { reviewRubric } from "./review-rubric.js";
 import { loadPlan, validatePlan, type Plan } from "./plan.js";
@@ -1085,6 +1091,8 @@ async function commandInit(
     inspection.projectName as string,
     inspection.repository as string | undefined,
   );
+  const readFirst = await onboardingReading(commandContext.cwd);
+  if (readFirst.length > 0) config.readFirst = readFirst;
   let outputExists = false;
   try {
     await access(output);
@@ -1153,6 +1161,8 @@ async function commandOnboard(
     inspection.projectName as string,
     inspection.repository as string | undefined,
   );
+  const readFirst = await onboardingReading(commandContext.cwd);
+  if (readFirst.length > 0) proposedConfig.readFirst = readFirst;
   return success("Repository inspected for onboarding", {
     inspection,
     proposedConfig,
@@ -1164,6 +1174,24 @@ async function commandOnboard(
       text: renderProjectAgents(proposedConfig),
     },
   });
+}
+
+async function onboardingReading(cwd: string): Promise<string[]> {
+  const files: string[] = [];
+  for (const file of ["AGENTS.md", ".github/copilot-instructions.md"]) {
+    try {
+      const info = await lstat(path.resolve(cwd, file));
+      if (!info.isFile())
+        throw new OutcomeError(
+          "BLOCKED",
+          `Onboarding reading must be a regular file: ${file}`,
+        );
+      files.push(file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  return files;
 }
 
 async function commandDocs(
@@ -3619,6 +3647,7 @@ async function commandVerifyCommands(
     "output",
     "base",
     "branch",
+    "reading-digest",
   ]);
   const rangeMode = parsed.options.has("base") || parsed.options.has("branch");
   if (rangeMode && parsed.options.has("pr")) {
@@ -3691,6 +3720,13 @@ async function commandVerifyCommands(
     );
   }
   const selected = listOption(parsed, "name");
+  const readingList = await stageReading(
+    commandContext.environment ?? process.env,
+    ready.policy,
+    ready.issue,
+    option(parsed, "reading-digest"),
+    true,
+  );
   const required = requiredCommands(ready.policy.config, files);
   if (
     selected.length > 0 &&
@@ -3750,6 +3786,7 @@ async function commandVerifyCommands(
     policySha: ready.policy.commitSha,
     configDigest: ready.policy.configDigest,
     commands: results,
+    ...(readingList === undefined ? {} : { readingList }),
     createdAt: commandContext.clock.now().toISOString(),
   };
   let evidence: VerificationEvidence | RangeEvidence;
@@ -4579,6 +4616,15 @@ async function commandReviewScope(
     githubAdapter.listPullRequestCommits(scope.pr.number, scope.pr.headSha),
     githubAdapter.getIssue(verified.build.issue),
   ]);
+  const expectedReading = await stageReading(
+    commandContext.environment ?? process.env,
+    scope.policy,
+    issue,
+  );
+  const readingFailure = readingMismatch(
+    verified.evidence.readingList,
+    expectedReading,
+  );
   const pushers = commits.flatMap((commit) =>
     [commit.author.login, commit.committer.login].filter(
       (login): login is string => login !== null,
@@ -4611,6 +4657,14 @@ async function commandReviewScope(
       sha: verified.evidence.sha,
       evidenceDigest: verified.evidence.digest,
       verified: true,
+      ...(expectedReading === undefined
+        ? {}
+        : {
+            readingList: expectedReading,
+            readingVerdict:
+              readingFailure === undefined ? "matched" : "request-changes",
+            readingFailure,
+          }),
     },
     commits,
     authenticationMode,
@@ -4675,6 +4729,15 @@ async function commandRangeReviewScope(
   const requestedNamespace = requestedReviewNamespace(parsed, scope);
   const verified = await verifiedRange(githubAdapter, scope);
   const issue = await githubAdapter.getIssue(scope.issue);
+  const expectedReading = await stageReading(
+    commandContext.environment ?? process.env,
+    scope.policy,
+    issue,
+  );
+  const readingFailure = readingMismatch(
+    verified.evidence.readingList,
+    expectedReading,
+  );
   const authenticationMode =
     scope.policy.config.authentication?.mode ?? "strict";
   const actorIndependenceEnforced = authenticationMode === "strict";
@@ -4698,6 +4761,14 @@ async function commandRangeReviewScope(
       contentDigest: scope.range.contentDigest,
       evidenceDigest: verified.evidence.digest,
       verified: true,
+      ...(expectedReading === undefined
+        ? {}
+        : {
+            readingList: expectedReading,
+            readingVerdict:
+              readingFailure === undefined ? "matched" : "request-changes",
+            readingFailure,
+          }),
     },
     // Read from local Git and supplied by the builder: untrusted narrative.
     commits: scope.commits,
@@ -4767,6 +4838,7 @@ async function commandRangeReviewPost(
     "verdict",
     "summary",
     "dry-run",
+    "reading-digest",
   ]);
   const githubAdapter = await github(commandContext);
   const scope = await rangeReviewScope(commandContext, githubAdapter, input);
@@ -4789,6 +4861,19 @@ async function commandRangeReviewPost(
       "Review namespace is outside immutable scope",
     );
   }
+  const readingList = hasRequiredReading(scope.policy.config)
+    ? await stageReading(
+        commandContext.environment ?? process.env,
+        scope.policy,
+        await githubAdapter.getIssue(scope.issue),
+        option(parsed, "reading-digest"),
+        true,
+      )
+    : undefined;
+  const readingFailure = readingMismatch(
+    verified.evidence.readingList,
+    readingList,
+  );
   const parsedVerdict = RangeVerdictSchema.safeParse({
     version: 1,
     kind: "range-verdict",
@@ -4800,8 +4885,15 @@ async function commandRangeReviewPost(
     policySha: scope.policy.commitSha,
     configDigest: scope.policy.configDigest,
     namespace,
-    verdict: requiredOption(parsed, "verdict"),
-    summary: requiredOption(parsed, "summary"),
+    verdict:
+      readingFailure === undefined
+        ? requiredOption(parsed, "verdict")
+        : "request-changes",
+    summary:
+      readingFailure === undefined
+        ? requiredOption(parsed, "summary")
+        : `${readingFailure}\n\n${requiredOption(parsed, "summary")}`,
+    ...(readingList === undefined ? {} : { readingList }),
     createdAt: commandContext.clock.now().toISOString(),
   });
   if (!parsedVerdict.success) {
@@ -4859,10 +4951,23 @@ async function checkRange(
   const scope = await rangeReviewScope(commandContext, githubAdapter, input);
   const verified = await verifiedRange(githubAdapter, scope);
   const latest = latestRangeVerdicts(verified.comments, scope);
+  const issue = hasRequiredReading(scope.policy.config)
+    ? await githubAdapter.getIssue(scope.issue)
+    : undefined;
   const missingVerdicts = scope.requiredNamespaces.filter((namespace) => {
     const verdict = latest.get(namespace);
     return (
       verdict?.artifact.verdict !== "approve" ||
+      (issue !== undefined &&
+        (!readingMatchesPolicy(
+          verdict?.artifact.readingList,
+          scope.policy,
+          issue,
+        ) ||
+          readingMismatch(
+            verified.evidence.readingList,
+            verdict?.artifact.readingList,
+          ) !== undefined)) ||
       !independentRangeReviewer(scope.policy, verified, {
         actor: verdict.comment.author,
         worker: verdict.artifact.worker,
@@ -4971,6 +5076,7 @@ async function commandReviewPost(
     "verdict",
     "summary",
     "dry-run",
+    "reading-digest",
   ]);
   const prNumber = integerOption(parsed, "pr");
   const expectedSha = requiredSha(requiredOption(parsed, "sha"));
@@ -5004,6 +5110,19 @@ async function commandReviewPost(
       "Review namespace is outside immutable scope",
     );
   }
+  const readingList = hasRequiredReading(scope.policy.config)
+    ? await stageReading(
+        commandContext.environment ?? process.env,
+        scope.policy,
+        await githubAdapter.getIssue(verified.build.issue),
+        option(parsed, "reading-digest"),
+        true,
+      )
+    : undefined;
+  const readingFailure = readingMismatch(
+    verified.evidence.readingList,
+    readingList,
+  );
   const parsedVerdict = ReviewVerdictSchema.safeParse({
     version: 2,
     kind: "review-verdict",
@@ -5014,8 +5133,15 @@ async function commandReviewPost(
     policySha: scope.policy.commitSha,
     configDigest: scope.policy.configDigest,
     namespace,
-    verdict: requiredOption(parsed, "verdict"),
-    summary: requiredOption(parsed, "summary"),
+    verdict:
+      readingFailure === undefined
+        ? requiredOption(parsed, "verdict")
+        : "request-changes",
+    summary:
+      readingFailure === undefined
+        ? requiredOption(parsed, "summary")
+        : `${readingFailure}\n\n${requiredOption(parsed, "summary")}`,
+    ...(readingList === undefined ? {} : { readingList }),
     createdAt: commandContext.clock.now().toISOString(),
   });
   if (!parsedVerdict.success) {
@@ -5358,12 +5484,25 @@ async function verifyShip(
   }
   const comments = await githubAdapter.listIssueComments(prNumber);
   const latest = latestReviewVerdicts(comments, scope.policy, scope.pr.headSha);
+  const issue = hasRequiredReading(scope.policy.config)
+    ? await githubAdapter.getIssue(verified.build.issue)
+    : undefined;
   const pushers = await githubAdapter.listPullRequestCommitActors(prNumber);
   const disallowed = reviewParticipantActors(scope, verified, pushers);
   const missingVerdicts = scope.requiredNamespaces.filter((namespace) => {
     const verdict = latest.get(namespace);
     return (
       verdict?.artifact.verdict !== "approve" ||
+      (issue !== undefined &&
+        (!readingMatchesPolicy(
+          verdict?.artifact.readingList,
+          scope.policy,
+          issue,
+        ) ||
+          readingMismatch(
+            verified.evidence.readingList,
+            verdict?.artifact.readingList,
+          ) !== undefined)) ||
       (scope.policy.config.authentication?.mode === "shared-login"
         ? !independentWorker(verdict.artifact, verified.build, "reviewer")
         : disallowed.has(verdict.comment.author))

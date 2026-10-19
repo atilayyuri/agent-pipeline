@@ -36,6 +36,34 @@ const config = UserConfigSchema.parse({
 });
 
 describe("role credential isolation", () => {
+  it("redacts persisted worker streams as well as their returned tails", async () => {
+    const directory = await workspace("credential-file-output");
+    try {
+      const credential = resolveRoleCredential("builder", config, environment);
+      const runner = withRoleCredentials(new NodeProcessRunner(), credential);
+      const stdout = path.join(directory, "stdout");
+      const stderr = path.join(directory, "stderr");
+      const response = await runner.run({
+        command: process.execPath,
+        args: [
+          "-e",
+          "process.stdout.write(process.env.PIPELINE_BUILDER_TOKEN);process.stderr.write(process.env.PIPELINE_BUILDER_TOKEN);",
+        ],
+        env: createWorkerEnvironment(credential),
+        outputFiles: { stdout, stderr },
+      });
+      expect(response).toMatchObject({
+        exitCode: 0,
+        stdout: "[REDACTED]",
+        stderr: "[REDACTED]",
+      });
+      expect(await readFile(stdout, "utf8")).toBe("[REDACTED]");
+      expect(await readFile(stderr, "utf8")).toBe("[REDACTED]");
+    } finally {
+      await cleanup(directory);
+    }
+  });
+
   it("selects repository accounts across real subprocess boundaries without switching the active login", async () => {
     const directory = await workspace("repository-auth-process");
     try {

@@ -10,6 +10,78 @@ import { CLI_VERSION } from "../src/version.js";
 import { testConfig } from "./helpers.js";
 
 describe("configuration", () => {
+  it("accepts explicit reading sources with a default main ref and no implicit reading", () => {
+    expect(testConfig()).not.toHaveProperty("readFirst");
+    expect(testConfig()).not.toHaveProperty("externalSpecifications");
+    expect(
+      PipelineConfigSchema.parse({
+        ...testConfig(),
+        readFirst: ["AGENTS.md", ".github/copilot-instructions.md"],
+        externalSpecifications: [
+          { repository: "owner/spec", paths: ["docs/STATUS.md"] },
+        ],
+      }),
+    ).toMatchObject({
+      readFirst: ["AGENTS.md", ".github/copilot-instructions.md"],
+      externalSpecifications: [
+        { repository: "owner/spec", ref: "main", paths: ["docs/STATUS.md"] },
+      ],
+    });
+  });
+
+  it.each([
+    "/absolute",
+    "../outside",
+    "docs/../outside",
+    ".git/config",
+    "a//b",
+    "a\\b",
+    "a?ref=other",
+    "a\nb",
+    "C:/outside",
+  ])("rejects unsafe reading paths: %j", (file) => {
+    for (const setting of [
+      { readFirst: [file] },
+      { externalSpecifications: [{ repository: "owner/spec", paths: [file] }] },
+    ]) {
+      expect(() =>
+        PipelineConfigSchema.parse({ ...testConfig(), ...setting }),
+      ).toThrow();
+    }
+  });
+
+  it.each([
+    { readFirst: [] },
+    { readFirst: ["AGENTS.md", "AGENTS.md"] },
+    { externalSpecifications: [] },
+    {
+      externalSpecifications: [
+        { repository: "https://github.com/owner/spec", paths: ["a"] },
+      ],
+    },
+    { externalSpecifications: [{ repository: "owner/spec", paths: [] }] },
+    {
+      externalSpecifications: [
+        { repository: "owner/spec", ref: "", paths: ["a"] },
+      ],
+    },
+    {
+      externalSpecifications: [
+        { repository: "owner/spec", paths: ["a"], token: "not-allowed" },
+      ],
+    },
+    {
+      externalSpecifications: [
+        { repository: "owner/spec", paths: ["a"] },
+        { repository: "OWNER/SPEC", paths: ["b"] },
+      ],
+    },
+  ])("rejects malformed reading declarations: %j", (setting) => {
+    expect(() =>
+      PipelineConfigSchema.parse({ ...testConfig(), ...setting }),
+    ).toThrow();
+  });
+
   it("accepts a complete strict adapter", () => {
     expect(PipelineConfigSchema.parse(testConfig()).schemaVersion).toBe(1);
     expect(testConfig().pipelineVersion).toBe(CLI_VERSION);

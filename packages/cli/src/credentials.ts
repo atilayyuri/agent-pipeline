@@ -85,6 +85,7 @@ const workerRequestEnvironmentNames = [
   "AGENT_PIPELINE_LANE_NONCE",
   "AGENT_PIPELINE_WORKTREE",
   "AGENT_PIPELINE_STAGE_DIRECTORY",
+  "AGENT_PIPELINE_READING_DIRECTORY",
   "AGENT_PIPELINE_BUNDLE_ROOT",
   "AGENT_PIPELINE_REVIEW_DIRECTORY",
   "AGENT_PIPELINE_REVIEW_DIFF",
@@ -530,7 +531,19 @@ function scopedRequest(
     env[credential.tokenEnv] = secret.token;
     env.AGENT_PIPELINE_ROLE = credential.role;
   }
-  return { ...request, env, inheritEnv: [] };
+  return {
+    ...request,
+    ...(request.outputFiles === undefined
+      ? {}
+      : {
+          outputFiles: {
+            ...request.outputFiles,
+            redactions: secret.redactions,
+          },
+        }),
+    env,
+    inheritEnv: [],
+  };
 }
 
 function gitCommandIndex(args: readonly string[]): number | undefined {

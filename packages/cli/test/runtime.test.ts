@@ -109,34 +109,36 @@ describe("managed runtime processes", () => {
             PATH: process.env.PATH,
             COPILOT_TASK_WAIT_TIMEOUT_SECONDS: ambient,
           }),
-          workerConfig: async () =>
-            testConfig({
-              commands: {
-                short: {
-                  run: ["short"],
-                  timeoutSeconds: 10,
-                  required: true,
-                  when: "always",
-                  paths: ["**"],
+          workerConfig: () =>
+            Promise.resolve(
+              testConfig({
+                commands: {
+                  short: {
+                    run: ["short"],
+                    timeoutSeconds: 10,
+                    required: true,
+                    when: "always",
+                    paths: ["**"],
+                  },
+                  long: {
+                    run: ["long"],
+                    timeoutSeconds: verification,
+                    required: true,
+                    when: "always",
+                    paths: ["**"],
+                  },
                 },
-                long: {
-                  run: ["long"],
-                  timeoutSeconds: verification,
-                  required: true,
-                  when: "always",
-                  paths: ["**"],
-                },
-              },
-              ...(setup === 0
-                ? {}
-                : {
-                    worktreeSetup: {
-                      run: ["setup"],
-                      paths: ["package.json"],
-                      timeoutSeconds: setup,
-                    },
-                  }),
-            }),
+                ...(setup === 0
+                  ? {}
+                  : {
+                      worktreeSetup: {
+                        run: ["setup"],
+                        paths: ["package.json"],
+                        timeoutSeconds: setup,
+                      },
+                    }),
+              }),
+            ),
         },
       );
       expect(runner.requests[0]?.env?.COPILOT_TASK_WAIT_TIMEOUT_SECONDS).toBe(

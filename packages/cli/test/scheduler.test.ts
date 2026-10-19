@@ -1551,8 +1551,9 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
   it("fails a committed Copilot stage that leaves a background task pending", async () => {
     const { dependencies } = await fixture({ commit: 1, backgroundPending: 1 });
     const stages: RetryStageUpdate[] = [];
-    dependencies.retryStage = async (stage) => {
+    dependencies.retryStage = (stage) => {
       stages.push(stage);
+      return Promise.resolve();
     };
     const report = await runAgentStage(
       { role: "builder", issue: 1, runtime: "copilot" },

@@ -702,7 +702,8 @@ substitutes for those CI checks. Until this adapter change reaches the trusted
 default branch, builders (including this change's builder) still run the old
 full-suite verification policy.
 
-CLI test files run with at most four workers. The independent delivery suites
+CLI test files run with at most six workers, capped by available CPU parallelism.
+The independent delivery suites
 share fixture definitions but retain fresh repositories, remotes, homes and
 credentials for each test; no test coverage or process-boundary checks are
 removed. Full and local timing reports are written under the ignored CLI test

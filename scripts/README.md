@@ -37,13 +37,17 @@ for the local/CI boundary.
 `pnpm test:validation` covers routing, fail-closed inputs, failure propagation and
 complete registration of the split delivery suites. Both local and full
 validation include the unit regressions; full validation also runs a real local
-verification of a representative CLI test edit and checks its three-minute
-budget and selected test-file inventory. The full `pnpm validate` remains the required CI command,
+verification and checks its three-minute budget and selected test-file inventory.
+On machines with at least six available CPUs, it benchmarks a CLI source edit
+and asserts that every built-CLI integration suite ran. Smaller runners benchmark
+a narrow CLI test edit to avoid duplicating all integrations before the full
+test step. The full `pnpm validate` remains the required CI command,
 including every CLI test and the build.
 
 Both validators print per-step durations and write JSON timing reports under
 the ignored `packages/cli/test/.work/` directory. Full validation also records
 the ten slowest test files, test counts and machine details. Delivery suites
 share definitions in `packages/cli/test/delivery-suites.ts` and register once
-each in small integration-test entrypoints so Vitest's four workers can execute
-them in parallel without sharing per-test state.
+each in small integration-test entrypoints so Vitest's workers can execute
+them in parallel without sharing per-test state. Workers are capped at six and
+at the machine's available CPU parallelism.

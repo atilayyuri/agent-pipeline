@@ -19,13 +19,28 @@ import {
   type RoleCredential,
 } from "./credentials.js";
 import { GitAdapter } from "./git.js";
-import { GitHubAdapter } from "./github.js";
-import { resolveDefaultPolicy } from "./policy.js";
+import { GitHubAdapter, type GitHubPullRequest } from "./github.js";
+import {
+  resolveBuilderPolicy,
+  resolveDefaultPolicy,
+  resolvePullRequestBasePolicy,
+  type TrustedPolicy,
+} from "./policy.js";
+import {
+  hasRequiredReading,
+  prepareRequiredReading,
+} from "./required-reading.js";
+import { decodeArtifact } from "./artifacts.js";
 import { installIntegration } from "./integrations.js";
 import { enforceManagedPolicy } from "./managed-policy.js";
 import { OutcomeError, success, type Outcome } from "./outcome.js";
 import type { ProcessRequest, ProcessRunner } from "./process.js";
-import { workerRoles, type RuntimeName, type WorkerRole } from "./runtime.js";
+import {
+  workerRoles,
+  type RuntimeName,
+  type RuntimeWorkerRequest,
+  type WorkerRole,
+} from "./runtime.js";
 import {
   inspectManagedLanes,
   maximumConcurrency,
@@ -37,6 +52,7 @@ import {
 } from "./scheduler.js";
 import { loadUserConfig, pipelineRoles } from "./user-config.js";
 import { recordRetryStage } from "./retry-budget.js";
+import { withRetryReporting } from "./transient-retry.js";
 import {
   COPILOT_MIN_AI_CREDITS,
   parseWorkerModelOverride,
@@ -286,6 +302,13 @@ export async function dispatchCommand(
   argv: readonly string[],
   options: DispatchEnvironment,
 ): Promise<Outcome> {
+  return await withRetryReporting(() => dispatchCommandOnce(argv, options));
+}
+
+async function dispatchCommandOnce(
+  argv: readonly string[],
+  options: DispatchEnvironment,
+): Promise<Outcome> {
   const parsed = parseArguments(argv);
   const [group, action] = parsed.positionals;
   const environment = options.environment ?? process.env;
@@ -445,6 +468,45 @@ export async function dispatchCommand(
     const runner = localOnly ? base : roleRunner(readRole ?? "builder", true);
     const repo = await repository(runner);
     const runtimePolicy = (await loaded())?.config.runtimePolicy;
+    const workerPolicies = new WeakMap<
+      RuntimeWorkerRequest,
+      Promise<{
+        adapter: GitHubAdapter;
+        pull: GitHubPullRequest | undefined;
+        policy: TrustedPolicy;
+      }>
+    >();
+    const workerPolicy = (request: RuntimeWorkerRequest) => {
+      let prepared = workerPolicies.get(request);
+      if (prepared === undefined) {
+        prepared = (async () => {
+          if (localOnly) {
+            throw new OutcomeError(
+              "UNAUTHORIZED",
+              "Local lane inspection cannot prepare workers",
+            );
+          }
+          const adapter = new GitHubAdapter(
+            roleRunner(request.role, true, request.signal),
+            repo,
+            request.cwd,
+          );
+          const pull =
+            request.pr === undefined || request.role === "builder"
+              ? undefined
+              : await adapter.getPullRequest(request.pr);
+          const policy =
+            request.role === "builder"
+              ? await resolveBuilderPolicy(adapter, request.pr)
+              : pull === undefined
+                ? await resolveDefaultPolicy(adapter)
+                : await resolvePullRequestBasePolicy(adapter, pull);
+          return { adapter, pull, policy };
+        })();
+        workerPolicies.set(request, prepared);
+      }
+      return prepared;
+    };
     return {
       cwd: options.cwd,
       repo,
@@ -473,6 +535,44 @@ export async function dispatchCommand(
           }
           return await base.run(request);
         },
+      },
+      workerConfig: async (request) => {
+        return (await workerPolicy(request)).policy.config;
+      },
+      prepareReading: async (request) => {
+        if (request.role !== "builder" && request.role !== "reviewer")
+          return undefined;
+        const { adapter, pull, policy } = await workerPolicy(request);
+        if (!hasRequiredReading(policy.config)) return undefined;
+        const issueNumber =
+          pull === undefined || request.role === "builder"
+            ? request.issue
+            : decodeArtifact(pull.body, "build-record")?.issue;
+        if (issueNumber === undefined) {
+          throw new OutcomeError(
+            "MALFORMED",
+            "Review reading requires a trusted build issue identity",
+          );
+        }
+        return await prepareRequiredReading({
+          policy,
+          issue: await adapter.getIssue(issueNumber),
+          github: adapter,
+          externalRunner: async () => {
+            // External data uses the existing target-repository operator login,
+            // not a worker's token or an external repository's policy.
+            const operator = await credential("operator", true, repo);
+            if (operator === undefined)
+              throw new OutcomeError(
+                "UNAUTHORIZED",
+                "Specification reading requires the existing operator credential",
+              );
+            await validate(operator, request.signal);
+            return withRoleCredentials(base, operator);
+          },
+          cwd: request.cwd,
+          stageDirectory: request.stageDirectory,
+        });
       },
       execute: async (args, scope) => {
         if (mode === "inspect")
@@ -645,8 +745,10 @@ export async function dispatchCommand(
         );
         if (report.execution === "failed" || laneFailed(report.observation)) {
           return new OutcomeError(
-            "COMMAND_FAILED",
-            "Role stage failed; delivery is not asserted",
+            report.observation.error?.code === "OUTPUT_LIMIT"
+              ? "OUTPUT_LIMIT"
+              : "COMMAND_FAILED",
+            `Role stage failed; delivery is not asserted${report.observation.error === undefined ? "" : `: ${report.observation.error.message}`}`,
             report,
           ).outcome;
         }

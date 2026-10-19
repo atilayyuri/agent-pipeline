@@ -66,6 +66,8 @@ describe("user configuration", () => {
     "  builder: {actor: builder, tokenEnv: COPILOT_GITHUB_TOKEN}",
     "  builder: {actor: builder, tokenEnv: PATH}",
     "  builder: {actor: builder, tokenEnv: AGENT_PIPELINE_REVIEW_DIFF}",
+    "  builder: {actor: builder, tokenEnv: AGENT_PIPELINE_STAGE_DIRECTORY}",
+    "  builder: {actor: builder, tokenEnv: AGENT_PIPELINE_READING_DIRECTORY}",
     "  builder: {actor: builder, tokenEnv: AGENT_PIPELINE_PR}",
     "  builder: {actor: builder, tokenEnv: CLAUDE_CODE_DISABLE_AUTO_MEMORY}",
     "  builder: {actor: builder, tokenEnv: github_pat_dummy_secret}",

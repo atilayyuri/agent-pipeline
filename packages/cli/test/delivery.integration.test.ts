@@ -1179,7 +1179,15 @@ process.stdout.write(JSON.stringify({result:${JSON.stringify(explanation)}})+'\\
     expect(JSON.parse(await readFile(outputFile, "utf8"))).toEqual({
       stdout: `${JSON.stringify({ result: explanation })}\n`,
       stderr: "",
+      stdoutFile: path.join(path.dirname(outputFile), "runtime-stdout.jsonl"),
+      stderrFile: path.join(path.dirname(outputFile), "runtime-stderr.log"),
     });
+    expect(
+      await readFile(
+        path.join(path.dirname(outputFile), "runtime-stdout.jsonl"),
+        "utf8",
+      ),
+    ).toBe(`${JSON.stringify({ result: explanation })}\n`);
     const state = JSON.parse(await readFile(f.statePath, "utf8")) as {
       prs: Record<string, unknown>;
       comments: Record<string, Array<{ body: string }>>;

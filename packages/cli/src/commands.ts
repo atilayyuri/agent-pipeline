@@ -100,18 +100,28 @@ import { bundledDocs, readBundledDoc, type BundledDoc } from "./bundled.js";
 import { mergeProjectAgents, renderProjectAgents } from "./project-agents.js";
 import {
   classifyProbe,
+  readBranchRules,
   readProtection,
   readRulesets,
   summariseEnforcement,
+  upToDateRequirement,
+  type BranchRules,
   type BranchProtection,
   type EnforcementReport,
   type RulesetSummary,
 } from "./enforcement.js";
 import { absent, present, unreadable, type Reading } from "./reading.js";
+import {
+  hasRequiredReading,
+  readingMatchesPolicy,
+  readingMismatch,
+  stageReading,
+} from "./required-reading.js";
 import { classifyTier, type TierDecision } from "./tier.js";
 import { reviewRubric } from "./review-rubric.js";
 import { loadPlan, validatePlan, type Plan } from "./plan.js";
 import {
+  resolveBuilderPolicy,
   resolveDefaultPolicy,
   resolvePullRequestBasePolicy,
   type TrustedPolicy,
@@ -123,6 +133,7 @@ import {
   type Outcome,
 } from "./outcome.js";
 import type { ProcessRunner } from "./process.js";
+import { withRetryReporting } from "./transient-retry.js";
 import { authorizeManagedDirtyResume } from "./managed-dirty-resume.js";
 import { retireMergedLane, type LaneRetirement } from "./lane-retirement.js";
 import {
@@ -317,28 +328,6 @@ async function assertPolicyCurrent(
       actual: liveSha,
     });
   }
-}
-
-// Builders act under the live trusted policy even on a repair PR. GitHub
-// refreshes a PR's recorded base only when its head is pushed, so binding
-// builder verbs to that base would block the sync that brings the branch onto
-// the moved base. Review and ship stay bound to the PR's recorded base.
-async function resolveBuilderPolicy(
-  githubAdapter: GitHubAdapter,
-  prNumber: number | undefined,
-): Promise<TrustedPolicy> {
-  const policy = await resolveDefaultPolicy(githubAdapter);
-  if (prNumber !== undefined) {
-    const pr = await githubAdapter.getPullRequest(prNumber);
-    if (pr.baseRef !== policy.refName) {
-      throw new OutcomeError(
-        "MOVED",
-        "Pull request does not target the live default branch",
-        { expected: policy.refName, actual: pr.baseRef },
-      );
-    }
-  }
-  return policy;
 }
 
 async function reviewScope(
@@ -1085,6 +1074,8 @@ async function commandInit(
     inspection.projectName as string,
     inspection.repository as string | undefined,
   );
+  const readFirst = await onboardingReading(commandContext.cwd);
+  if (readFirst.length > 0) config.readFirst = readFirst;
   let outputExists = false;
   try {
     await access(output);
@@ -1153,6 +1144,8 @@ async function commandOnboard(
     inspection.projectName as string,
     inspection.repository as string | undefined,
   );
+  const readFirst = await onboardingReading(commandContext.cwd);
+  if (readFirst.length > 0) proposedConfig.readFirst = readFirst;
   return success("Repository inspected for onboarding", {
     inspection,
     proposedConfig,
@@ -1164,6 +1157,24 @@ async function commandOnboard(
       text: renderProjectAgents(proposedConfig),
     },
   });
+}
+
+async function onboardingReading(cwd: string): Promise<string[]> {
+  const files: string[] = [];
+  for (const file of ["AGENTS.md", ".github/copilot-instructions.md"]) {
+    try {
+      const info = await lstat(path.resolve(cwd, file));
+      if (!info.isFile())
+        throw new OutcomeError(
+          "BLOCKED",
+          `Onboarding reading must be a regular file: ${file}`,
+        );
+      files.push(file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  return files;
 }
 
 async function commandDocs(
@@ -1258,12 +1269,13 @@ async function enforcementReport(
           ? absent("no branch protection requires a code owner's review")
           : present(branchProtection.value.requiresCodeOwnerReview);
 
+  const branchRules = await effectiveBranchRules(githubAdapter, defaultBranch);
   const mergeQueue: Reading<boolean> =
-    rulesets.state === "present"
-      ? present(rulesets.value.mergeQueue)
-      : rulesets.state === "absent"
-        ? absent(rulesets.reason)
-        : unreadable(rulesets.reason);
+    branchRules.state === "present"
+      ? branchRules.value.mergeQueue
+        ? present(true)
+        : absent("no active merge queue rule applies to this branch")
+      : branchRules;
 
   const partial = {
     repository: githubAdapter.repository,
@@ -1273,8 +1285,53 @@ async function enforcementReport(
     codeownersFile,
     codeownersEnforced,
     mergeQueue,
+    upToDateBranch: upToDateRequirement(branchProtection, branchRules),
   };
   return { ...partial, summary: summariseEnforcement(partial) };
+}
+
+async function effectiveBranchRules(
+  githubAdapter: GitHubAdapter,
+  branch: string,
+): Promise<Reading<BranchRules>> {
+  try {
+    return readBranchRules(await githubAdapter.branchRulesRaw(branch));
+  } catch (error) {
+    return classifyProbe(
+      error,
+      "effective branch rules",
+      "no active branch rules are configured",
+    );
+  }
+}
+
+async function requireCurrentBase(
+  githubAdapter: GitHubAdapter,
+  pr: GitHubPullRequest,
+): Promise<{ baseSha: string; viaMergeQueue: boolean }> {
+  const baseSha = await githubAdapter.resolveCommitSha(pr.baseRef);
+  if (await githubAdapter.isCommitAncestor(baseSha, pr.headSha)) {
+    return { baseSha, viaMergeQueue: false };
+  }
+  const rules = await effectiveBranchRules(githubAdapter, pr.baseRef);
+  if (
+    rules.state === "present" &&
+    rules.value.mergeQueue &&
+    rules.value.requiredChecks.length > 0
+  ) {
+    return { baseSha, viaMergeQueue: true };
+  }
+  throw new OutcomeError(
+    "STALE",
+    "Pull request head does not contain the current base. Run a builder build sync stage, then CI and independent review on the new head before shipping",
+    {
+      pr: pr.number,
+      sha: pr.headSha,
+      base: pr.baseRef,
+      baseSha,
+      branchRules: rules,
+    },
+  );
 }
 
 async function commandDoctor(
@@ -3619,6 +3676,7 @@ async function commandVerifyCommands(
     "output",
     "base",
     "branch",
+    "reading-digest",
   ]);
   const rangeMode = parsed.options.has("base") || parsed.options.has("branch");
   if (rangeMode && parsed.options.has("pr")) {
@@ -3691,6 +3749,13 @@ async function commandVerifyCommands(
     );
   }
   const selected = listOption(parsed, "name");
+  const readingList = await stageReading(
+    commandContext.environment ?? process.env,
+    ready.policy,
+    ready.issue,
+    option(parsed, "reading-digest"),
+    true,
+  );
   const required = requiredCommands(ready.policy.config, files);
   if (
     selected.length > 0 &&
@@ -3750,6 +3815,7 @@ async function commandVerifyCommands(
     policySha: ready.policy.commitSha,
     configDigest: ready.policy.configDigest,
     commands: results,
+    ...(readingList === undefined ? {} : { readingList }),
     createdAt: commandContext.clock.now().toISOString(),
   };
   let evidence: VerificationEvidence | RangeEvidence;
@@ -4579,6 +4645,15 @@ async function commandReviewScope(
     githubAdapter.listPullRequestCommits(scope.pr.number, scope.pr.headSha),
     githubAdapter.getIssue(verified.build.issue),
   ]);
+  const expectedReading = await stageReading(
+    commandContext.environment ?? process.env,
+    scope.policy,
+    issue,
+  );
+  const readingFailure = readingMismatch(
+    verified.evidence.readingList,
+    expectedReading,
+  );
   const pushers = commits.flatMap((commit) =>
     [commit.author.login, commit.committer.login].filter(
       (login): login is string => login !== null,
@@ -4611,6 +4686,14 @@ async function commandReviewScope(
       sha: verified.evidence.sha,
       evidenceDigest: verified.evidence.digest,
       verified: true,
+      ...(expectedReading === undefined
+        ? {}
+        : {
+            readingList: expectedReading,
+            readingVerdict:
+              readingFailure === undefined ? "matched" : "request-changes",
+            readingFailure,
+          }),
     },
     commits,
     authenticationMode,
@@ -4675,6 +4758,15 @@ async function commandRangeReviewScope(
   const requestedNamespace = requestedReviewNamespace(parsed, scope);
   const verified = await verifiedRange(githubAdapter, scope);
   const issue = await githubAdapter.getIssue(scope.issue);
+  const expectedReading = await stageReading(
+    commandContext.environment ?? process.env,
+    scope.policy,
+    issue,
+  );
+  const readingFailure = readingMismatch(
+    verified.evidence.readingList,
+    expectedReading,
+  );
   const authenticationMode =
     scope.policy.config.authentication?.mode ?? "strict";
   const actorIndependenceEnforced = authenticationMode === "strict";
@@ -4698,6 +4790,14 @@ async function commandRangeReviewScope(
       contentDigest: scope.range.contentDigest,
       evidenceDigest: verified.evidence.digest,
       verified: true,
+      ...(expectedReading === undefined
+        ? {}
+        : {
+            readingList: expectedReading,
+            readingVerdict:
+              readingFailure === undefined ? "matched" : "request-changes",
+            readingFailure,
+          }),
     },
     // Read from local Git and supplied by the builder: untrusted narrative.
     commits: scope.commits,
@@ -4767,6 +4867,7 @@ async function commandRangeReviewPost(
     "verdict",
     "summary",
     "dry-run",
+    "reading-digest",
   ]);
   const githubAdapter = await github(commandContext);
   const scope = await rangeReviewScope(commandContext, githubAdapter, input);
@@ -4789,6 +4890,19 @@ async function commandRangeReviewPost(
       "Review namespace is outside immutable scope",
     );
   }
+  const readingList = hasRequiredReading(scope.policy.config)
+    ? await stageReading(
+        commandContext.environment ?? process.env,
+        scope.policy,
+        await githubAdapter.getIssue(scope.issue),
+        option(parsed, "reading-digest"),
+        true,
+      )
+    : undefined;
+  const readingFailure = readingMismatch(
+    verified.evidence.readingList,
+    readingList,
+  );
   const parsedVerdict = RangeVerdictSchema.safeParse({
     version: 1,
     kind: "range-verdict",
@@ -4800,8 +4914,15 @@ async function commandRangeReviewPost(
     policySha: scope.policy.commitSha,
     configDigest: scope.policy.configDigest,
     namespace,
-    verdict: requiredOption(parsed, "verdict"),
-    summary: requiredOption(parsed, "summary"),
+    verdict:
+      readingFailure === undefined
+        ? requiredOption(parsed, "verdict")
+        : "request-changes",
+    summary:
+      readingFailure === undefined
+        ? requiredOption(parsed, "summary")
+        : `${readingFailure}\n\n${requiredOption(parsed, "summary")}`,
+    ...(readingList === undefined ? {} : { readingList }),
     createdAt: commandContext.clock.now().toISOString(),
   });
   if (!parsedVerdict.success) {
@@ -4859,10 +4980,23 @@ async function checkRange(
   const scope = await rangeReviewScope(commandContext, githubAdapter, input);
   const verified = await verifiedRange(githubAdapter, scope);
   const latest = latestRangeVerdicts(verified.comments, scope);
+  const issue = hasRequiredReading(scope.policy.config)
+    ? await githubAdapter.getIssue(scope.issue)
+    : undefined;
   const missingVerdicts = scope.requiredNamespaces.filter((namespace) => {
     const verdict = latest.get(namespace);
     return (
       verdict?.artifact.verdict !== "approve" ||
+      (issue !== undefined &&
+        (!readingMatchesPolicy(
+          verdict?.artifact.readingList,
+          scope.policy,
+          issue,
+        ) ||
+          readingMismatch(
+            verified.evidence.readingList,
+            verdict?.artifact.readingList,
+          ) !== undefined)) ||
       !independentRangeReviewer(scope.policy, verified, {
         actor: verdict.comment.author,
         worker: verdict.artifact.worker,
@@ -4971,6 +5105,7 @@ async function commandReviewPost(
     "verdict",
     "summary",
     "dry-run",
+    "reading-digest",
   ]);
   const prNumber = integerOption(parsed, "pr");
   const expectedSha = requiredSha(requiredOption(parsed, "sha"));
@@ -5004,6 +5139,19 @@ async function commandReviewPost(
       "Review namespace is outside immutable scope",
     );
   }
+  const readingList = hasRequiredReading(scope.policy.config)
+    ? await stageReading(
+        commandContext.environment ?? process.env,
+        scope.policy,
+        await githubAdapter.getIssue(verified.build.issue),
+        option(parsed, "reading-digest"),
+        true,
+      )
+    : undefined;
+  const readingFailure = readingMismatch(
+    verified.evidence.readingList,
+    readingList,
+  );
   const parsedVerdict = ReviewVerdictSchema.safeParse({
     version: 2,
     kind: "review-verdict",
@@ -5014,8 +5162,15 @@ async function commandReviewPost(
     policySha: scope.policy.commitSha,
     configDigest: scope.policy.configDigest,
     namespace,
-    verdict: requiredOption(parsed, "verdict"),
-    summary: requiredOption(parsed, "summary"),
+    verdict:
+      readingFailure === undefined
+        ? requiredOption(parsed, "verdict")
+        : "request-changes",
+    summary:
+      readingFailure === undefined
+        ? requiredOption(parsed, "summary")
+        : `${readingFailure}\n\n${requiredOption(parsed, "summary")}`,
+    ...(readingList === undefined ? {} : { readingList }),
     createdAt: commandContext.clock.now().toISOString(),
   });
   if (!parsedVerdict.success) {
@@ -5337,6 +5492,7 @@ async function verifyShip(
       "Pull request must be open and non-draft",
     );
   }
+  const currentBase = await requireCurrentBase(githubAdapter, scope.pr);
   const verified = await verifiedBuild(githubAdapter, scope);
   await requireActiveIssue(githubAdapter, verified.build.issue);
   const checks = latestChecks(await githubAdapter.listChecks(scope.pr.headSha));
@@ -5358,12 +5514,25 @@ async function verifyShip(
   }
   const comments = await githubAdapter.listIssueComments(prNumber);
   const latest = latestReviewVerdicts(comments, scope.policy, scope.pr.headSha);
+  const issue = hasRequiredReading(scope.policy.config)
+    ? await githubAdapter.getIssue(verified.build.issue)
+    : undefined;
   const pushers = await githubAdapter.listPullRequestCommitActors(prNumber);
   const disallowed = reviewParticipantActors(scope, verified, pushers);
   const missingVerdicts = scope.requiredNamespaces.filter((namespace) => {
     const verdict = latest.get(namespace);
     return (
       verdict?.artifact.verdict !== "approve" ||
+      (issue !== undefined &&
+        (!readingMatchesPolicy(
+          verdict?.artifact.readingList,
+          scope.policy,
+          issue,
+        ) ||
+          readingMismatch(
+            verified.evidence.readingList,
+            verdict?.artifact.readingList,
+          ) !== undefined)) ||
       (scope.policy.config.authentication?.mode === "shared-login"
         ? !independentWorker(verdict.artifact, verified.build, "reviewer")
         : disallowed.has(verdict.comment.author))
@@ -5433,6 +5602,7 @@ async function verifyShip(
     data: {
       pr: prNumber,
       sha: scope.pr.headSha,
+      ...currentBase,
       policySha: scope.policy.commitSha,
       configDigest: scope.policy.configDigest,
       checks: requiredChecks,
@@ -5591,6 +5761,13 @@ async function commandShipEnqueue(
     );
   }
   await requireActiveIssue(githubAdapter, verified.verified.build.issue);
+  const currentBase = await requireCurrentBase(
+    githubAdapter,
+    verified.scope.pr,
+  );
+  const requireQueue =
+    verified.scope.policy.config.merge.requireQueue ||
+    currentBase.viaMergeQueue;
   const immediatelyLive = await githubAdapter.getPullRequest(prNumber);
   if (immediatelyLive.headSha !== verified.scope.pr.headSha) {
     throw new OutcomeError(
@@ -5603,14 +5780,14 @@ async function commandShipEnqueue(
       ...verified.data,
       actor,
       strategy: verified.scope.policy.config.merge.strategy,
-      requireQueue: verified.scope.policy.config.merge.requireQueue,
+      requireQueue,
     });
   }
   const after = await githubAdapter.mergeWithExpectedHead(
     prNumber,
     verified.scope.policy.config.merge.strategy,
     verified.scope.pr.headSha,
-    verified.scope.policy.config.merge.requireQueue,
+    requireQueue,
   );
   const merged =
     after.state.toLowerCase() === "closed" &&
@@ -5621,10 +5798,7 @@ async function commandShipEnqueue(
     ? { queued: false as const }
     : await githubAdapter.mergeQueueState(prNumber);
   const accepted =
-    merged ||
-    queue.queued ||
-    (!verified.scope.policy.config.merge.requireQueue &&
-      after.autoMergeEnabled);
+    merged || queue.queued || (!requireQueue && after.autoMergeEnabled);
   if (!accepted) {
     throw new OutcomeError(
       "UNKNOWN",
@@ -6499,6 +6673,13 @@ function setOption(
 }
 
 export async function executeCommand(
+  argv: readonly string[],
+  environment: CommandEnvironment,
+): Promise<Outcome> {
+  return await withRetryReporting(() => executeCommandOnce(argv, environment));
+}
+
+async function executeCommandOnce(
   argv: readonly string[],
   environment: CommandEnvironment,
 ): Promise<Outcome> {

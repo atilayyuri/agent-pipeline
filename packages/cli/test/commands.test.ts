@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { createServer } from "node:net";
 import { hostname } from "node:os";
@@ -29,6 +29,8 @@ import {
 import { resolveClaimState } from "../src/claims.js";
 import { NodeProcessRunner, type ProcessRequest } from "../src/process.js";
 import { reviewRubric } from "../src/review-rubric.js";
+import { GitHubAdapter } from "../src/github.js";
+import { prepareRequiredReading } from "../src/required-reading.js";
 import {
   authorizeManagedDirtyResume,
   withManagedDirtyResumeScope,
@@ -333,6 +335,12 @@ function shipRunner(
         ),
       );
     }
+    if (
+      joined ===
+      `api repos/owner/repo/compare/${baseSha}...${headSha}?per_page=1`
+    ) {
+      return result(JSON.stringify({ merge_base_commit: { sha: baseSha } }));
+    }
     if (joined === `api repos/owner/repo/git/commits/${baseSha}`) {
       return result(JSON.stringify({ tree: { sha: baseTree } }));
     }
@@ -557,6 +565,309 @@ function shipRunnerWithLane(
     return await delegate.run(request);
   });
 }
+
+describe("shipping against the current base", () => {
+  const advancedBase = "f".repeat(40);
+  const comparePath = (base: string) =>
+    `api repos/owner/repo/compare/${base}...${headSha}?per_page=1`;
+  const rulesPath =
+    "api --paginate --slurp repos/owner/repo/rules/branches/main?per_page=100";
+  const checksRule = {
+    type: "required_status_checks",
+    parameters: {
+      strict_required_status_checks_policy: false,
+      required_status_checks: [{ context: "test" }],
+    },
+  };
+
+  async function fixture(
+    options: {
+      liveBase?: string;
+      mergeBase?: string;
+      rules?: unknown[];
+      rulesResponse?: ReturnType<typeof result>;
+      config?: PipelineConfig;
+    } = {},
+  ) {
+    const root = await workspace("ship-current-base");
+    directories.push(root);
+    const built = shipRunner(options.config ?? policyConfig());
+    const liveBase = options.liveBase ?? advancedBase;
+    const runner = new RoutingRunner(async (request) => {
+      const joined = request.args?.join(" ");
+      if (joined === "api repos/owner/repo/commits/main")
+        return result(JSON.stringify({ sha: liveBase }));
+      if (joined === comparePath(liveBase))
+        return result(
+          JSON.stringify({
+            merge_base_commit: { sha: options.mergeBase ?? baseSha },
+          }),
+        );
+      if (joined === rulesPath)
+        return (
+          options.rulesResponse ?? result(JSON.stringify([options.rules ?? []]))
+        );
+      return await built.runner.run(request);
+    });
+    return { ...built, runner, root };
+  }
+
+  it.each([baseSha, advancedBase])(
+    "refuses green CI and review when live base %s is not an ancestor, even with a recorded PR base",
+    async (liveBase) => {
+      const f = await fixture({ liveBase, mergeBase: "e".repeat(40) });
+      const check = executeCommand(["ship", "check", "--pr", "7"], {
+        cwd: f.root,
+        runner: f.runner,
+      });
+      await expect(check).rejects.toMatchObject({
+        outcome: {
+          code: "STALE",
+          data: { sha: headSha, baseSha: liveBase },
+        },
+      });
+      await expect(check).rejects.toThrow(
+        /build sync.*CI and independent review/,
+      );
+    },
+  );
+
+  it("accepts a head containing the current base even when the recorded PR base is older", async () => {
+    const f = await fixture({ mergeBase: advancedBase });
+    expect(
+      await executeCommand(["ship", "check", "--pr", "7"], {
+        cwd: f.root,
+        runner: f.runner,
+      }),
+    ).toMatchObject({
+      ok: true,
+      data: { baseSha: advancedBase, viaMergeQueue: false },
+    });
+  });
+
+  it.each([
+    { name: "no queue", rules: [] },
+    {
+      name: "a queue without merged-result checks",
+      rules: [{ type: "merge_queue" }],
+    },
+    { name: "checks without a queue", rules: [checksRule] },
+  ])("refuses a stale head with $name", async ({ rules }) => {
+    const f = await fixture({
+      rules,
+      config: policyConfig({
+        merge: { strategy: "squash", requireQueue: true },
+      }),
+    });
+    await expect(
+      executeCommand(["ship", "enqueue", "--pr", "7"], {
+        cwd: f.root,
+        runner: f.runner,
+      }),
+    ).rejects.toMatchObject({ outcome: { code: "STALE" } });
+    expect(
+      f.runner.requests.some((request) => request.args?.[0] === "pr"),
+    ).toBe(false);
+  });
+
+  it.each([
+    result("", 1, "gh: Resource not accessible by integration (HTTP 403)"),
+    result(
+      JSON.stringify([[{ type: "required_status_checks", parameters: {} }]]),
+    ),
+  ])(
+    "does not grant a queue exception for unreadable or malformed rules",
+    async (rulesResponse) => {
+      const f = await fixture({ rulesResponse });
+      await expect(
+        executeCommand(["ship", "check", "--pr", "7"], {
+          cwd: f.root,
+          runner: f.runner,
+        }),
+      ).rejects.toMatchObject({
+        outcome: {
+          code: "STALE",
+          data: { branchRules: { state: "unreadable" } },
+        },
+      });
+    },
+  );
+
+  it("requires the actual queue path for a stale head with an active queue and required checks", async () => {
+    const f = await fixture({ rules: [{ type: "merge_queue" }, checksRule] });
+    expect(
+      await executeCommand(["ship", "check", "--pr", "7"], {
+        cwd: f.root,
+        runner: f.runner,
+      }),
+    ).toMatchObject({ ok: true, data: { viaMergeQueue: true } });
+    expect(
+      await executeCommand(["ship", "enqueue", "--pr", "7"], {
+        cwd: f.root,
+        runner: f.runner,
+      }),
+    ).toMatchObject({ ok: true, data: { queue: { queued: true } } });
+    const merge = f.runner.requests.find(
+      (request) => request.args?.[0] === "pr",
+    );
+    expect(merge?.args).toContain("--match-head-commit");
+    expect(merge?.args).not.toContain("--squash");
+  });
+
+  it("does not bypass fresh independent review for a queue exception", async () => {
+    const f = await fixture({ rules: [{ type: "merge_queue" }, checksRule] });
+    f.comments.splice(2, 1);
+    await expect(
+      executeCommand(["ship", "check", "--pr", "7"], {
+        cwd: f.root,
+        runner: f.runner,
+      }),
+    ).rejects.toMatchObject({
+      outcome: {
+        code: "BLOCKED",
+        message: "Trusted independent verdicts are missing",
+      },
+    });
+  });
+
+  it("rechecks a base that advances during the ship gate before any merge mutation", async () => {
+    const f = await fixture();
+    let reads = 0;
+    const runner = new RoutingRunner(async (request) => {
+      if (request.args?.join(" ") === "api repos/owner/repo/commits/main") {
+        reads += 1;
+        return result(
+          JSON.stringify({ sha: reads === 1 ? baseSha : advancedBase }),
+        );
+      }
+      return await f.runner.run(request);
+    });
+    await expect(
+      executeCommand(["ship", "enqueue", "--pr", "7"], {
+        cwd: f.root,
+        runner,
+      }),
+    ).rejects.toMatchObject({ outcome: { code: "STALE" } });
+    expect(reads).toBe(2);
+    expect(runner.requests.some((request) => request.args?.[0] === "pr")).toBe(
+      false,
+    );
+  });
+});
+
+describe("repository doctor base enforcement", () => {
+  it.each([
+    {
+      name: "classic strict protection",
+      protection: {
+        required_status_checks: { strict: true, contexts: ["test"] },
+      },
+      rules: [],
+      upToDate: "present",
+      queue: "absent",
+    },
+    {
+      name: "strict effective rules",
+      protection: {},
+      rules: [
+        {
+          type: "required_status_checks",
+          parameters: {
+            strict_required_status_checks_policy: true,
+            required_status_checks: [{ context: "test" }],
+          },
+        },
+      ],
+      upToDate: "present",
+      queue: "absent",
+    },
+    {
+      name: "an effective merge queue",
+      protection: {},
+      rules: [{ type: "merge_queue" }],
+      upToDate: "absent",
+      queue: "present",
+    },
+    {
+      name: "no enforcement",
+      protection: {},
+      rules: [],
+      upToDate: "absent",
+      queue: "absent",
+    },
+    {
+      name: "unreadable enforcement",
+      protection: null,
+      rules: null,
+      upToDate: "unreadable",
+      queue: "unreadable",
+    },
+  ])(
+    "reports $name without confusing absent and unreadable",
+    async ({ protection, rules, upToDate, queue }) => {
+      const root = await workspace("doctor-base");
+      directories.push(root);
+      const config = policyConfig();
+      await writeFile(
+        path.join(root, ".agent-pipeline.yml"),
+        configToYaml(config),
+      );
+      const runner = new RoutingRunner((request) => {
+        const policy = policyRoute(request, config);
+        if (policy !== undefined) return policy;
+        const joined = request.args?.join(" ");
+        if (
+          joined === "auth status" ||
+          joined === "status --porcelain=v1 --untracked-files=all"
+        )
+          return result();
+        if (joined === "rev-parse --show-toplevel") return result(root);
+        if (joined === "api repos/owner/repo/branches/main/protection")
+          return protection === null
+            ? result(
+                "",
+                1,
+                "gh: Resource not accessible by integration (HTTP 403)",
+              )
+            : result(JSON.stringify(protection));
+        if (joined === "api repos/owner/repo/rulesets?includes_parents=true")
+          return result("[]");
+        if (
+          joined ===
+          "api --paginate --slurp repos/owner/repo/rules/branches/main?per_page=100"
+        )
+          return rules === null
+            ? result(
+                "",
+                1,
+                "gh: Resource not accessible by integration (HTTP 403)",
+              )
+            : result(JSON.stringify([rules]));
+        if (
+          joined === "api repos/owner/repo/contents/.github/CODEOWNERS?ref=main"
+        )
+          return result("", 1, "gh: Not Found (HTTP 404)");
+        throw new Error(`Unexpected request: ${request.command} ${joined}`);
+      });
+      expect(
+        await executeCommand(["repository", "doctor"], { cwd: root, runner }),
+      ).toMatchObject({
+        ok: true,
+        data: {
+          enforcement: {
+            upToDateBranch: { state: upToDate },
+            mergeQueue: { state: queue },
+          },
+        },
+      });
+      expect(
+        runner.requests.filter((request) =>
+          request.args?.some((arg) => arg.includes("/rules/branches/")),
+        ),
+      ).toHaveLength(1);
+    },
+  );
+});
 
 describe("builder repair findings", () => {
   async function repairFixture(overrides: Partial<PipelineConfig> = {}) {
@@ -1981,6 +2292,187 @@ describe("compact claim lifecycle commands", () => {
 });
 
 describe("trusted evidence policy", () => {
+  it.each(["missing", "different", "matching"] as const)(
+    "records reviewer reading and refuses approval of %s build reading evidence",
+    async (mode) => {
+      const cwd = await workspace("review-required-reading");
+      directories.push(cwd);
+      const config = policyConfig({ readFirst: ["AGENTS.md"] });
+      const fixture = shipRunner(config, "reviewer");
+      const runner = new RoutingRunner((request) => {
+        if (
+          request.args?.at(-1) ===
+          `repos/owner/repo/contents/AGENTS.md?ref=${baseSha}`
+        ) {
+          return result(
+            JSON.stringify({
+              type: "file",
+              encoding: "base64",
+              content: Buffer.from("Background rules").toString("base64"),
+              sha: "f".repeat(40),
+            }),
+          );
+        }
+        return fixture.runner.run(request);
+      });
+      const adapter = new GitHubAdapter(runner, "owner/repo", cwd);
+      const reading = await prepareRequiredReading({
+        policy: {
+          repository: "owner/repo",
+          refName: "main",
+          commitSha: baseSha,
+          config,
+          configDigest: configDigest(config),
+        },
+        issue: await adapter.getIssue(9),
+        github: adapter,
+        externalRunner: () => {
+          throw new Error("No external source declared");
+        },
+        cwd,
+        stageDirectory: cwd,
+      });
+      try {
+        if (mode !== "missing") {
+          const record = structuredClone(reading!.readingList);
+          if (mode === "different") record.sources[0]!.commitSha = headSha;
+          const { digest: oldDigest, ...unsigned } = fixture.verification;
+          expect(oldDigest).toHaveLength(64);
+          const withReading = { ...unsigned, readingList: record };
+          const verification = VerificationEvidenceSchema.parse({
+            ...withReading,
+            digest: evidenceDigest(withReading),
+          });
+          const build = {
+            ...fixture.build,
+            evidenceDigest: verification.digest,
+          };
+          fixture.comments[0]!.body = encodeArtifact("build-record", build);
+          fixture.comments[1]!.body = encodeArtifact(
+            "verification",
+            verification,
+          );
+          fixture.setPullRequestBody(encodeArtifact("build-record", build));
+        }
+        const environment = { AGENT_PIPELINE_STAGE_DIRECTORY: cwd };
+        const scope = await executeCommand(["review", "scope", "--pr", "7"], {
+          cwd,
+          runner,
+          environment,
+        });
+        expect(scope).toMatchObject({
+          data: {
+            verification: {
+              readingList: reading!.readingList,
+              readingVerdict:
+                mode === "matching" ? "matched" : "request-changes",
+            },
+          },
+        });
+        const args = [
+          "review",
+          "post",
+          "--pr",
+          "7",
+          "--sha",
+          headSha,
+          "--namespace",
+          "source",
+          "--verdict",
+          "approve",
+          "--summary",
+          "Independent review",
+        ];
+        await expect(
+          executeCommand([...args, "--dry-run"], { cwd, runner, environment }),
+        ).rejects.toMatchObject({ outcome: { code: "BLOCKED" } });
+        const acknowledged = [...args, "--reading-digest", reading!.digest];
+        const dryRun = await executeCommand([...acknowledged, "--dry-run"], {
+          cwd,
+          runner,
+          environment,
+        });
+        expect(dryRun).toMatchObject({
+          data: {
+            verdict: {
+              verdict: mode === "matching" ? "approve" : "request-changes",
+              readingList: reading!.readingList,
+            },
+          },
+        });
+        const posted = await executeCommand(acknowledged, {
+          cwd,
+          runner,
+          environment,
+        });
+        expect(posted).toMatchObject({
+          data: {
+            verdict: {
+              verdict: mode === "matching" ? "approve" : "request-changes",
+              readingList: reading!.readingList,
+            },
+          },
+        });
+        if (mode !== "matching") {
+          await expect(
+            executeCommand(["ship", "check", "--pr", "7"], { cwd, runner }),
+          ).rejects.toMatchObject({ outcome: { code: "BLOCKED" } });
+        }
+      } finally {
+        await chmod(path.join(cwd, "reading"), 0o700);
+      }
+    },
+  );
+
+  it("onboarding proposes only existing regular rule files and config validate accepts the proposal", async () => {
+    const cwd = await workspace("onboard-reading");
+    directories.push(cwd);
+    await mkdir(path.join(cwd, ".github"));
+    await writeFile(path.join(cwd, "AGENTS.md"), "Existing rules");
+    await writeFile(
+      path.join(cwd, ".github", "copilot-instructions.md"),
+      "Existing instructions",
+    );
+    const runner = new RoutingRunner((request) => {
+      const args = request.args?.join(" ") ?? "";
+      if (args === "rev-parse --show-toplevel") return result(cwd);
+      if (args === "remote get-url origin")
+        return result("https://github.com/owner/repo.git");
+      if (args === "branch --show-current") return result("main");
+      if (args.startsWith("status ")) return result();
+      throw new Error(`Unexpected onboarding request ${args}`);
+    });
+    const proposed = await executeCommand(["onboard", "inspect"], {
+      cwd,
+      runner,
+    });
+    expect(proposed).toMatchObject({
+      data: {
+        proposedConfig: {
+          readFirst: ["AGENTS.md", ".github/copilot-instructions.md"],
+        },
+      },
+    });
+    await writeFile(
+      path.join(cwd, ".agent-pipeline.yml"),
+      configToYaml(
+        policyConfig({
+          readFirst: ["AGENTS.md", ".github/copilot-instructions.md"],
+          externalSpecifications: [
+            {
+              repository: "owner/spec",
+              ref: "main",
+              paths: ["docs/STATUS.md"],
+            },
+          ],
+        }),
+      ),
+    );
+    await expect(
+      executeCommand(["config", "validate"], { cwd, runner }),
+    ).resolves.toMatchObject({ ok: true, code: "OK" });
+  });
+
   it("reports bounded stdout and stderr tails when verification fails", async () => {
     const root = await workspace("verification-failure-diagnostics");
     directories.push(root);

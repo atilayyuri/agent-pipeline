@@ -15,16 +15,30 @@ export const exitCodes = {
   GIT_FAILURE: 30,
   GITHUB_FAILURE: 31,
   COMMAND_FAILED: 32,
+  OUTPUT_LIMIT: 33,
   INTERNAL: 70,
 } as const;
 
 export type OutcomeCode = keyof typeof exitCodes;
+
+export interface RetryAttempt {
+  operation: string;
+  attempt: number;
+  delayMs: number;
+  code: "TRANSIENT";
+}
+
+export interface RetryReport {
+  count: number;
+  attempts: RetryAttempt[];
+}
 
 export interface SuccessOutcome<T = unknown> {
   ok: true;
   code: "OK";
   message: string;
   data?: T;
+  retries?: RetryReport;
 }
 
 export interface FailureOutcome<T = unknown> {
@@ -33,6 +47,7 @@ export interface FailureOutcome<T = unknown> {
   message: string;
   retryable: boolean;
   data?: T;
+  retries?: RetryReport;
 }
 
 export type Outcome<T = unknown> = SuccessOutcome<T> | FailureOutcome<T>;

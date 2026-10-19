@@ -13,6 +13,7 @@ import {
   type SchedulerDependencies,
 } from "../src/scheduler.js";
 import { OutcomeError, success } from "../src/outcome.js";
+import { withRetryReporting } from "../src/transient-retry.js";
 import type { RetryStageUpdate } from "../src/retry-budget.js";
 import { cleanup, workspace } from "./helpers.js";
 
@@ -36,6 +37,7 @@ async function fixture(
     push?: boolean;
     barrier?: number;
     cancelDelay?: number;
+    backgroundPending?: number;
   } = {},
 ) {
   const root = await workspace("scheduler");
@@ -86,6 +88,9 @@ const begin = () => setTimeout(() => {
     .filter(event => event.event === 'start' && event.issue === issue).length;
   if(issue!==${options.noProgress ?? -1} || attempts > ${options.progressAfter ?? Number.MAX_SAFE_INTEGER}) writeFileSync(${JSON.stringify(path.join(root, ".git"))}+'/'+issue+'-'+role, 'done');
   record('end');
+  if (issue === ${options.backgroundPending ?? -1}) console.log(JSON.stringify({
+    type:'session.warning', data:{warningType:'background_task_wait_timeout'}
+  }));
   process.exit(issue===${options.fail ?? -1}?1:0);
 },${options.delay ?? 120});
 if (${options.barrier ?? 0} > 1) {
@@ -223,6 +228,272 @@ if (role === 'builder' && issue === ${options.commit ?? -1}) {
 }
 
 describe("bounded managed scheduling with real git worktrees and workers", () => {
+  it("retries pre-worker transient stages, re-reads routing, and starts only one worker", async () => {
+    const { dependencies, log } = await fixture();
+    const execute = dependencies.execute;
+    let failures = 0;
+    dependencies.execute = (argv, scope) => {
+      if (argv[0] === "operate" && failures++ < 2)
+        return Promise.resolve(
+          new OutcomeError("TRANSIENT", "offline").outcome,
+        );
+      return execute(argv, scope);
+    };
+    const outcome = await withRetryReporting(async () =>
+      success(
+        "scheduled",
+        await operateRun({ issues: [1], runtime: "claude" }, dependencies),
+      ),
+    );
+    expect(outcome.data?.workerCount).toBe(1);
+    expect(outcome.data?.lanes[0]?.reason).toBe("done");
+    expect(outcome.retries).toMatchObject({
+      count: 2,
+      attempts: [
+        { operation: "Supervisor pre-worker stage", attempt: 2 },
+        { operation: "Supervisor pre-worker stage", attempt: 3 },
+      ],
+    });
+    const events = (await readFile(log, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { event: string });
+    expect(events.filter((event) => event.event === "start")).toHaveLength(1);
+  });
+
+  it.each(["TRANSIENT", "UNAUTHORIZED"] as const)(
+    "bounds pre-worker %s failures without starting a worker",
+    async (code) => {
+      const { dependencies } = await fixture();
+      let calls = 0;
+      dependencies.execute = () => {
+        calls += 1;
+        return Promise.resolve(new OutcomeError(code, "unavailable").outcome);
+      };
+      const report = await operateRun(
+        { issues: [1], runtime: "claude" },
+        dependencies,
+      );
+      expect(report.workerCount).toBe(0);
+      expect(report.lanes[0]?.error?.code).toBe(code);
+      expect(calls).toBe(code === "TRANSIENT" ? 3 : 1);
+    },
+  );
+
+  it("returns cancelled reports for every lane when already aborted", async () => {
+    const { dependencies, calls } = await fixture();
+    const operator = new AbortController();
+    operator.abort();
+    const report = await operateRun(
+      { issues: [1, 2, 3], runtime: "claude", signal: operator.signal },
+      dependencies,
+    );
+    expect(report.workerCount).toBe(0);
+    expect(
+      report.lanes.map(({ elapsedMs, ...lane }) => {
+        expect(elapsedMs).toBeGreaterThanOrEqual(0);
+        return lane;
+      }),
+    ).toEqual(
+      [1, 2, 3].map((issue) => ({
+        issue,
+        status: "parked",
+        reason: "cancelled",
+        next: null,
+        steps: 0,
+        workers: [],
+        worktrees: [],
+      })),
+    );
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each(["OK", "UNAUTHORIZED"] as const)(
+    "keeps active and queued lane reports on cancellation, including %s claim release",
+    async (claimRelease) => {
+      const { dependencies, log, calls } = await fixture({ delay: 30_000 });
+      const operator = new AbortController();
+      const execute = dependencies.execute;
+      dependencies.execute = async (argv, scope) => {
+        if (
+          argv[0] === "claim" &&
+          argv[1] === "renew" &&
+          existsSync(log) &&
+          readFileSync(log, "utf8").includes('"event":"start"')
+        )
+          operator.abort();
+        const outcome = await execute(argv, scope);
+        return argv[0] === "claim" &&
+          argv[1] === "release" &&
+          claimRelease !== "OK"
+          ? new OutcomeError(claimRelease, "release denied").outcome
+          : outcome;
+      };
+      const report = await operateRun(
+        {
+          issues: [1, 2, 3],
+          concurrency: 1,
+          runtime: "claude",
+          signal: operator.signal,
+        },
+        dependencies,
+      );
+      expect(report.workerCount).toBe(1);
+      expect(report.lanes.map((lane) => [lane.issue, lane.reason])).toEqual([
+        [1, "cancelled"],
+        [2, "cancelled"],
+        [3, "cancelled"],
+      ]);
+      expect(report.lanes[0]).toMatchObject({
+        status: "parked",
+        claimRelease,
+        steps: 1,
+        workers: [
+          {
+            started: true,
+            cancelled: true,
+            stopReason: { code: "CANCELLED" },
+          },
+        ],
+        error: { code: "CANCELLED" },
+      });
+      for (const lane of report.lanes.slice(1)) {
+        expect(lane).toMatchObject({
+          status: "parked",
+          steps: 0,
+          workers: [],
+          worktrees: [],
+        });
+        expect(lane.claimRelease).toBeUndefined();
+      }
+      expect(
+        calls.filter(
+          (call) => call.argv[0] === "claim" && call.argv[1] === "release",
+        ),
+      ).toHaveLength(1);
+      expect(
+        calls.every(
+          (call) => !call.argv.includes("2") && !call.argv.includes("3"),
+        ),
+      ).toBe(true);
+    },
+  );
+
+  it("cancels retry backoff without losing the failed lane's diagnostics", async () => {
+    const { dependencies, calls } = await fixture();
+    const operator = new AbortController();
+    const execute = dependencies.execute;
+    let acquired = false;
+    let failures = 0;
+    dependencies.execute = (argv, scope) => {
+      if (argv[0] === "claim" && argv[1] === "acquire") acquired = true;
+      if (argv[0] === "operate" && acquired) {
+        failures += 1;
+        return Promise.resolve(
+          new OutcomeError("TRANSIENT", "offline before worker", {
+            diagnostic: "connection reset",
+          }).outcome,
+        );
+      }
+      return execute(argv, scope);
+    };
+    const listen = operator.signal.addEventListener.bind(operator.signal);
+    const backoff = vi
+      .spyOn(operator.signal, "addEventListener")
+      .mockImplementationOnce((...args) => {
+        listen(...args);
+        operator.abort();
+      });
+    try {
+      const outcome = await withRetryReporting(async () =>
+        success(
+          "scheduled",
+          await operateRun(
+            { issues: [1, 2], runtime: "claude", signal: operator.signal },
+            dependencies,
+          ),
+        ),
+      );
+      expect(backoff).toHaveBeenCalledOnce();
+      expect(failures).toBe(1);
+      expect(outcome.data?.workerCount).toBe(0);
+      expect(outcome.data?.lanes[0]).toMatchObject({
+        issue: 1,
+        status: "parked",
+        reason: "cancelled",
+        next: "builder",
+        workers: [],
+        claimRelease: "OK",
+        error: {
+          code: "TRANSIENT",
+          message: "offline before worker",
+          data: { diagnostic: "connection reset" },
+        },
+      });
+      expect(outcome.data?.lanes[0]?.worktrees).toHaveLength(1);
+      expect(outcome.data?.lanes[1]).toMatchObject({
+        issue: 2,
+        status: "parked",
+        reason: "cancelled",
+        workers: [],
+        worktrees: [],
+      });
+      expect(outcome.retries).toMatchObject({
+        count: 1,
+        attempts: [{ operation: "Supervisor pre-worker stage", attempt: 2 }],
+      });
+      expect(
+        calls.filter(
+          (call) => call.argv[0] === "claim" && call.argv[1] === "release",
+        ),
+      ).toHaveLength(1);
+    } finally {
+      backoff.mockRestore();
+    }
+  });
+
+  it("does not restart a stage after a worker has started", async () => {
+    const { dependencies, log } = await fixture();
+    const execute = dependencies.execute;
+    dependencies.execute = (argv, scope) => {
+      if (argv[0] === "operate" && existsSync(log))
+        return Promise.resolve(
+          new OutcomeError("TRANSIENT", "offline after worker").outcome,
+        );
+      return execute(argv, scope);
+    };
+    const report = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    expect(report.workerCount).toBe(1);
+    expect(report.lanes[0]?.error?.code).toBe("TRANSIENT");
+    const events = (await readFile(log, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { event: string });
+    expect(events.filter((event) => event.event === "start")).toHaveLength(1);
+  });
+
+  it("retries agent-stage initial routing before launching a worker", async () => {
+    const { dependencies } = await fixture();
+    const execute = dependencies.execute;
+    let failures = 0;
+    dependencies.execute = (argv, scope) => {
+      if (argv[0] === "operate" && failures++ < 2)
+        return Promise.resolve(
+          new OutcomeError("TRANSIENT", "offline").outcome,
+        );
+      return execute(argv, scope);
+    };
+    const report = await runAgentStage(
+      { issue: 1, role: "builder", runtime: "claude" },
+      dependencies,
+    );
+    expect(report.execution).toBe("completed");
+    expect(report.workerCount).toBe(1);
+  });
+
   it.each([
     "repair-budget-spent",
     "machinery-budget-spent",
@@ -254,52 +525,82 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     expect(record).not.toHaveBeenCalled();
   });
 
-  it("persists one machinery lap per failed stage across supervisor restarts and stops exactly at three", async () => {
-    const { dependencies, baseSha } = await fixture({ fail: 1 });
-    const stages = new Map<string, RetryStageUpdate>();
-    dependencies.retryStage = (update) => {
-      stages.set(update.stageId, update);
-      return Promise.resolve();
-    };
-    const execute = dependencies.execute;
-    dependencies.execute = (argv, scope) => {
-      if (argv[0] !== "operate") return execute(argv, scope);
-      const spent =
-        [...stages.values()].filter(
-          (stage) => stage.status === "machinery-failed",
-        ).length >= 3;
-      return Promise.resolve(
-        success("route", {
-          kind: "issue",
-          number: 1,
-          next: spent ? null : "builder",
-          stop: spent ? "machinery-budget-spent" : null,
-          policySha: baseSha,
-        }),
+  it.each([
+    { mode: "failed", reason: "worker-failed" },
+    { mode: "timeout", reason: "worker-timeout" },
+    { mode: "missing", reason: "NOT_FOUND" },
+  ])(
+    "persists one machinery lap per $mode stage across supervisor restarts and stops exactly at three",
+    async ({ mode, reason }) => {
+      const { dependencies, baseSha } = await fixture(
+        mode === "timeout" ? { delay: 200 } : { fail: 1 },
       );
-    };
-    const reports = [];
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-      reports.push(
-        await operateRun(
-          { issues: [1], runtime: "claude" },
-          { ...dependencies },
-        ),
+      if (mode === "missing")
+        dependencies.workerEnvironment = () => {
+          throw new OutcomeError("NOT_FOUND", "Runtime unavailable");
+        };
+      const stages = new Map<string, RetryStageUpdate>();
+      dependencies.retryStage = (update) => {
+        stages.set(update.stageId, update);
+        return Promise.resolve();
+      };
+      const execute = dependencies.execute;
+      dependencies.execute = (argv, scope) => {
+        if (argv[0] !== "operate") return execute(argv, scope);
+        const spent =
+          [...stages.values()].filter(
+            (stage) => stage.status === "machinery-failed",
+          ).length >= 3;
+        return Promise.resolve(
+          success("route", {
+            kind: "issue",
+            number: 1,
+            next: spent ? null : "builder",
+            stop: spent ? "machinery-budget-spent" : null,
+            policySha: baseSha,
+          }),
+        );
+      };
+      const reports = [];
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        reports.push(
+          await operateRun(
+            {
+              issues: [1],
+              runtime: "claude",
+              ...(mode === "timeout" ? { workerTimeoutMs: 30 } : {}),
+            },
+            { ...dependencies },
+          ),
+        );
+      }
+      expect(reports.map((report) => report.workerCount)).toEqual(
+        mode === "missing" ? [0, 0, 0, 0] : [1, 1, 1, 0],
       );
-    }
-    expect(reports.map((report) => report.workerCount)).toEqual([1, 1, 1, 0]);
-    expect(reports.map((report) => report.lanes[0]?.reason)).toEqual([
-      "worker-failed",
-      "worker-failed",
-      "machinery-budget-spent",
-      "machinery-budget-spent",
-    ]);
-    expect([...stages.values()].map((stage) => stage.status)).toEqual([
-      "machinery-failed",
-      "machinery-failed",
-      "machinery-failed",
-    ]);
-  });
+      expect(reports.map((report) => report.lanes[0]?.reason)).toEqual([
+        reason,
+        reason,
+        mode === "missing" ? reason : "machinery-budget-spent",
+        "machinery-budget-spent",
+      ]);
+      expect([...stages.values()].map((stage) => stage.status)).toEqual([
+        "machinery-failed",
+        "machinery-failed",
+        "machinery-failed",
+      ]);
+      if (mode === "timeout")
+        for (const report of reports.slice(0, 3)) {
+          expect(report.lanes[0]?.workers[0]).toMatchObject({
+            failure: "TIMEOUT",
+            stopReason: {
+              code: "TIMEOUT",
+              data: { timeoutMs: 30 },
+            },
+          });
+          expect(report.lanes[0]?.workers[0]?.outputFile).toBeTypeOf("string");
+        }
+    },
+  );
 
   it("records successful stages without spending machinery and fails closed when terminal persistence fails", async () => {
     const first = await fixture();
@@ -499,6 +800,13 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
       "worker-timeout",
       "worker-timeout",
     ]);
+    for (const lane of result.lanes) {
+      expect(lane.error).toMatchObject({
+        code: "TIMEOUT",
+        data: { timeoutMs: 100 },
+      });
+      expect(lane.workers[0]?.stopReason).toEqual(lane.error);
+    }
     expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(2);
     expect(result.elapsedMs).toBeLessThan(5_000);
   });
@@ -1358,6 +1666,15 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
         dependencies,
       ).finally(stopPolling);
       expect(report.observation.reason).toBe(reason);
+      if (stop !== undefined) {
+        expect(report.observation.workers[0]?.stopReason).toMatchObject({
+          code: "CANCELLED",
+          message: "Process was cancelled",
+        });
+        expect(report.observation.error).toEqual(
+          report.observation.workers[0]?.stopReason,
+        );
+      }
       const tree = report.observation.worktrees[0]!;
       expect(tree).toContain("reviewer-1-");
       expect(existsSync(tree)).toBe(false);
@@ -1496,6 +1813,35 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     expect(result.observation.workers[0]?.outputFile).toMatch(
       /runtime-output\.json$/,
     );
+  });
+
+  it("fails a committed Copilot stage that leaves a background task pending", async () => {
+    const { dependencies } = await fixture({ commit: 1, backgroundPending: 1 });
+    const stages: RetryStageUpdate[] = [];
+    dependencies.retryStage = (stage) => {
+      stages.push(stage);
+      return Promise.resolve();
+    };
+    const report = await runAgentStage(
+      { role: "builder", issue: 1, runtime: "copilot" },
+      dependencies,
+    );
+    expect(report).toMatchObject({
+      execution: "failed",
+      delivery: "not-asserted",
+      observation: {
+        reason: "worker-failed",
+        error: {
+          code: "COMMAND_FAILED",
+          data: { reason: "BACKGROUND_TASK_PENDING" },
+        },
+        workers: [{ exitCode: 0, failure: "COMMAND_FAILED" }],
+      },
+    });
+    expect(stages.at(-1)).toMatchObject({
+      status: "machinery-failed",
+      code: "COMMAND_FAILED",
+    });
   });
 
   it("records an observed pull request as isolated-stage delivery without a local commit", async () => {

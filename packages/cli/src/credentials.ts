@@ -1,6 +1,7 @@
 import path from "node:path";
 import { isTransientGitHubFailure } from "./github.js";
 import { OutcomeError } from "./outcome.js";
+import { retryTransient } from "./transient-retry.js";
 import type {
   ProcessRequest,
   ProcessResult,
@@ -68,6 +69,7 @@ export const workerEnvironmentNames = [
   "CLAUDE_CODE_OAUTH_TOKEN",
   "CLAUDE_CONFIG_DIR",
   "COPILOT_HOME",
+  "COPILOT_TASK_WAIT_TIMEOUT_SECONDS",
 ] as const;
 
 const ambientTokenNames = [
@@ -85,6 +87,7 @@ const workerRequestEnvironmentNames = [
   "AGENT_PIPELINE_LANE_NONCE",
   "AGENT_PIPELINE_WORKTREE",
   "AGENT_PIPELINE_STAGE_DIRECTORY",
+  "AGENT_PIPELINE_READING_DIRECTORY",
   "AGENT_PIPELINE_BUNDLE_ROOT",
   "AGENT_PIPELINE_REVIEW_DIRECTORY",
   "AGENT_PIPELINE_REVIEW_DIFF",
@@ -530,7 +533,19 @@ function scopedRequest(
     env[credential.tokenEnv] = secret.token;
     env.AGENT_PIPELINE_ROLE = credential.role;
   }
-  return { ...request, env, inheritEnv: [] };
+  return {
+    ...request,
+    ...(request.outputFiles === undefined
+      ? {}
+      : {
+          outputFiles: {
+            ...request.outputFiles,
+            redactions: secret.redactions,
+          },
+        }),
+    env,
+    inheritEnv: [],
+  };
 }
 
 function gitCommandIndex(args: readonly string[]): number | undefined {
@@ -794,6 +809,16 @@ export function withRoleCredentials(
 }
 
 export async function validateRoleCredential(
+  runner: ProcessRunner,
+  credential: RoleCredential,
+  cwd?: string,
+): Promise<string> {
+  return await retryTransient("GitHub credential check", () =>
+    validateRoleCredentialOnce(runner, credential, cwd),
+  );
+}
+
+async function validateRoleCredentialOnce(
   runner: ProcessRunner,
   credential: RoleCredential,
   cwd?: string,

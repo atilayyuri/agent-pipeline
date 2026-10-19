@@ -1,9 +1,9 @@
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { NodeProcessRunner } from "../src/process.js";
+import { FakeProcessRunner, NodeProcessRunner } from "../src/process.js";
 import { runRuntimeWorker } from "../src/runtime.js";
-import { cleanup, workspace } from "./helpers.js";
+import { cleanup, result, testConfig, workspace } from "./helpers.js";
 
 const directories: string[] = [];
 const bundleRoot = path.resolve("../..");
@@ -45,6 +45,257 @@ describe("managed runtime processes", () => {
     expect(brief).toContain(
       "a formatter or any other commit failure still stops the stage",
     );
+    expect(brief).toContain(
+      "shell wait at least as long as the adapter's longest command timeout",
+    );
+    expect(brief).toContain(
+      "Never end your turn while verification is still running.",
+    );
+  });
+
+  it.each([
+    { verification: 900, setup: 120, worker: 1_800_000, expected: 960 },
+    { verification: 120, setup: 1_200, worker: 1_800_000, expected: 1_260 },
+    { verification: 900, setup: 900, worker: 900_999, expected: 900 },
+    { verification: 30, setup: 0, worker: 1_800_000, expected: 600 },
+    {
+      verification: 900,
+      setup: 0,
+      worker: 1_800_000,
+      ambient: "1500",
+      expected: 1_500,
+    },
+    {
+      verification: 900,
+      setup: 0,
+      worker: 1_800_000,
+      ambient: "9999",
+      expected: 1_800,
+    },
+    {
+      verification: 900,
+      setup: 0,
+      worker: 1_800_000,
+      ambient: "invalid",
+      expected: 960,
+    },
+    {
+      verification: 900,
+      setup: 0,
+      worker: 1_800_000,
+      ambient: "1",
+      expected: 960,
+    },
+  ])(
+    "bounds Copilot background waiting by trusted timeouts: $verification/$setup/$worker/$ambient",
+    async ({ verification, setup, worker, ambient, expected }) => {
+      const root = await workspace("runtime-background-wait");
+      directories.push(root);
+      const runner = new FakeProcessRunner([result()]);
+      await runRuntimeWorker(
+        {
+          runtime: "copilot",
+          role: "builder",
+          issue: 42,
+          cwd: root,
+          laneNonce: "test-lane",
+          stageDirectory: path.join(root, "stage"),
+          timeoutMs: worker,
+        },
+        {
+          runner,
+          bundleRoot,
+          workerEnvironment: () => ({
+            PATH: process.env.PATH,
+            COPILOT_TASK_WAIT_TIMEOUT_SECONDS: ambient,
+          }),
+          workerConfig: () =>
+            Promise.resolve(
+              testConfig({
+                commands: {
+                  short: {
+                    run: ["short"],
+                    timeoutSeconds: 10,
+                    required: true,
+                    when: "always",
+                    paths: ["**"],
+                  },
+                  long: {
+                    run: ["long"],
+                    timeoutSeconds: verification,
+                    required: true,
+                    when: "always",
+                    paths: ["**"],
+                  },
+                },
+                ...(setup === 0
+                  ? {}
+                  : {
+                      worktreeSetup: {
+                        run: ["setup"],
+                        paths: ["package.json"],
+                        timeoutSeconds: setup,
+                      },
+                    }),
+              }),
+            ),
+        },
+      );
+      expect(runner.requests[0]?.env?.COPILOT_TASK_WAIT_TIMEOUT_SECONDS).toBe(
+        String(expected),
+      );
+      expect(expected * 1_000).toBeLessThanOrEqual(worker);
+      const args = runner.requests[0]!.args!;
+      const prompt = args[args.indexOf("-p") + 1]!;
+      expect(prompt).toContain(
+        `longest verification command timeout is ${verification} seconds`,
+      );
+      expect(prompt).toContain(
+        `shell wait of at least ${verification} seconds`,
+      );
+      expect(prompt).toContain("continue waiting on the same running command");
+    },
+  );
+
+  it.each(["stdout", "stderr"] as const)(
+    "rejects a zero-exit Copilot worker with a pending background task in full %s",
+    async (stream) => {
+      const root = await workspace("runtime-background-pending");
+      directories.push(root);
+      const warning = JSON.stringify({
+        type: "session.warning",
+        data: { warningType: "background_task_wait_timeout" },
+      });
+      const worker = await runRuntimeWorker(
+        {
+          runtime: "copilot",
+          role: "builder",
+          issue: 42,
+          cwd: root,
+          laneNonce: "test-lane",
+          stageDirectory: path.join(root, "stage"),
+          timeoutMs: 5_000,
+        },
+        {
+          runner: new NodeProcessRunner(),
+          bundleRoot,
+          workerEnvironment: () => ({ PATH: process.env.PATH }),
+          executable: process.execPath,
+          executableArgs: [
+            "-e",
+            `const {writeSync} = require('node:fs'); writeSync(${stream === "stdout" ? 1 : 2}, ${JSON.stringify(warning + "\n")} + 'x'.repeat(128 * 1024) + '\\n');`,
+            "--",
+          ],
+        },
+      );
+      expect(worker).toMatchObject({
+        exitCode: 0,
+        timedOut: false,
+        failure: "COMMAND_FAILED",
+        stopReason: {
+          code: "COMMAND_FAILED",
+          message: "Managed worker ended with a background task still pending",
+          data: {
+            reason: "BACKGROUND_TASK_PENDING",
+            warning: "background_task_wait_timeout",
+          },
+        },
+      });
+      const output = JSON.parse(
+        await readFile(worker.outputFile!, "utf8"),
+      ) as Record<string, string>;
+      expect(output[stream]).not.toContain("background_task_wait_timeout");
+    },
+  );
+
+  it.each([0, 128 * 1024])(
+    "does not mistake %i bytes of quoted warning data for a pending runtime task",
+    async (padding) => {
+      const root = await workspace("runtime-background-quoted");
+      directories.push(root);
+      const worker = await runRuntimeWorker(
+        {
+          runtime: "copilot",
+          role: "builder",
+          issue: 42,
+          cwd: root,
+          laneNonce: "test-lane",
+          stageDirectory: path.join(root, "stage"),
+          timeoutMs: 5_000,
+        },
+        {
+          runner: new NodeProcessRunner(),
+          bundleRoot,
+          workerEnvironment: () => ({ PATH: process.env.PATH }),
+          executable: process.execPath,
+          executableArgs: [
+            "-e",
+            `require('node:fs').writeSync(1, JSON.stringify({type:'assistant.message',data:{content:'x'.repeat(${padding}) + 'background_task_wait_timeout: giving up on the wait with work still pending'}}));`,
+            "--",
+          ],
+        },
+      );
+      expect(worker.stopReason).toBeUndefined();
+    },
+  );
+
+  it("recognizes a plain Copilot background wait warning", async () => {
+    const root = await workspace("runtime-background-warning");
+    directories.push(root);
+    const worker = await runRuntimeWorker(
+      {
+        runtime: "copilot",
+        role: "builder",
+        issue: 42,
+        cwd: root,
+        laneNonce: "test-lane",
+        stageDirectory: path.join(root, "stage"),
+        timeoutMs: 5_000,
+      },
+      {
+        runner: new FakeProcessRunner([
+          result(
+            "",
+            0,
+            "WARNING background_task_wait_timeout: Timed out after 600s waiting for background tasks to finish; giving up on the wait with work still pending.",
+          ),
+        ]),
+        bundleRoot,
+        workerEnvironment: () => ({ PATH: process.env.PATH }),
+      },
+    );
+    expect(worker.stopReason?.data).toMatchObject({
+      reason: "BACKGROUND_TASK_PENDING",
+    });
+  });
+
+  it("fails closed when a truncated runtime stream cannot be inspected", async () => {
+    const root = await workspace("runtime-background-unreadable");
+    directories.push(root);
+    await expect(
+      runRuntimeWorker(
+        {
+          runtime: "copilot",
+          role: "builder",
+          issue: 42,
+          cwd: root,
+          laneNonce: "test-lane",
+          stageDirectory: path.join(root, "stage"),
+          timeoutMs: 5_000,
+        },
+        {
+          runner: new FakeProcessRunner([result("x".repeat(64 * 1024))]),
+          bundleRoot,
+          workerEnvironment: () => ({ PATH: process.env.PATH }),
+        },
+      ),
+    ).rejects.toMatchObject({
+      outcome: {
+        code: "COMMAND_FAILED",
+        message:
+          "Managed runtime output could not be inspected for pending background tasks",
+      },
+    });
   });
 
   it.each(["claude", "copilot"] as const)(
@@ -66,6 +317,7 @@ writeFileSync('observed.json', JSON.stringify({
   sibling: process.env.PIPELINE_BUILDER_TOKEN,
   ambient: process.env.GH_TOKEN,
   autoMemoryDisabled: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY,
+  backgroundWait: process.env.COPILOT_TASK_WAIT_TIMEOUT_SECONDS,
   allowAll: process.env.COPILOT_ALLOW_ALL
 }));
 console.log(JSON.stringify({type:'result',usage:{input_tokens:12,output_tokens:4,cache_read_input_tokens:100,cache_creation_input_tokens:20}}));`,
@@ -133,6 +385,8 @@ console.log(JSON.stringify({type:'result',usage:{input_tokens:12,output_tokens:4
       expect(observed.runId).not.toBe("inherited-run-must-not-be-reused");
       expect(observed).not.toHaveProperty("ambient");
       expect(observed).not.toHaveProperty("allowAll");
+      if (runtime === "copilot") expect(observed.backgroundWait).toBe("5");
+      else expect(observed).not.toHaveProperty("backgroundWait");
       const args = observed.args as string[];
       expect(args[args.indexOf("--model") + 1]).toBe("task-model");
       expect(args[args.indexOf("--effort") + 1]).toBe("high");
@@ -701,7 +955,169 @@ writeFileSync('prompt.json', JSON.stringify(process.argv.slice(2)));`,
     );
     expect(result.timedOut).toBe(true);
     expect(result.exitCode).not.toBe(0);
+    expect(result).toMatchObject({
+      failure: "TIMEOUT",
+      stopReason: {
+        code: "TIMEOUT",
+        message: "Managed worker exceeded its timeout",
+        data: { timeoutMs: 100 },
+      },
+    });
     expect(result.elapsedMs).toBeLessThan(5_000);
+  });
+
+  it.each(["claude", "copilot"] as const)(
+    "retains more than 8 MiB per %s output stream without killing the worker or buffering it",
+    async (runtime) => {
+      const root = await workspace("runtime-large-output");
+      directories.push(root);
+      const script = path.join(root, "worker.mjs");
+      const bytes = 9 * 1024 * 1024;
+      const final =
+        JSON.stringify({
+          type: "result",
+          usage: { input_tokens: 12, output_tokens: 4 },
+        }) + "\n";
+      await writeFile(
+        script,
+        `import {writeSync} from 'node:fs';
+const event = JSON.stringify({type:'event',text:'x'.repeat(1000)})+'\\n';
+for (let bytes = 0; bytes < ${bytes}; bytes += event.length) writeSync(1, event);
+writeSync(1, ${JSON.stringify(final)});
+writeSync(2, Buffer.alloc(${bytes}, 'e'));`,
+      );
+      const result = await runRuntimeWorker(
+        {
+          runtime,
+          role: "builder",
+          issue: 42,
+          cwd: root,
+          laneNonce: "test-lane",
+          stageDirectory: path.join(root, "stage"),
+          timeoutMs: 15_000,
+          ...(runtime === "copilot" ? { maxAiCredits: 30 } : {}),
+        },
+        {
+          runner: new NodeProcessRunner(),
+          bundleRoot,
+          workerEnvironment: () => ({ PATH: process.env.PATH }),
+          executable: process.execPath,
+          executableArgs: [script],
+        },
+      );
+      expect(result).toMatchObject({
+        exitCode: 0,
+        timedOut: false,
+        cancelled: false,
+        usage: { inputTokens: 12, outputTokens: 4 },
+      });
+      expect(result.stopReason).toBeUndefined();
+      const output = JSON.parse(await readFile(result.outputFile!, "utf8")) as {
+        stdout: string;
+        stderr: string;
+        stdoutFile: string;
+        stderrFile: string;
+      };
+      expect(Buffer.byteLength(output.stdout)).toBeLessThanOrEqual(64 * 1024);
+      expect(Buffer.byteLength(output.stderr)).toBe(64 * 1024);
+      expect(output.stdout.endsWith(final)).toBe(true);
+      expect((await stat(output.stdoutFile)).size).toBeGreaterThan(bytes);
+      expect((await stat(output.stderrFile)).size).toBe(bytes);
+      for (const file of [output.stdoutFile, output.stderrFile]) {
+        expect((await stat(file)).mode & 0o777).toBe(0o600);
+      }
+    },
+  );
+
+  it.each([
+    {
+      script: "process.kill(process.pid, 'SIGTERM');",
+      code: "SIGNAL",
+      data: { signal: "SIGTERM" },
+    },
+    {
+      script: "process.exitCode = 4;",
+      code: "COMMAND_FAILED",
+      data: { exitCode: 4 },
+    },
+  ])(
+    "reports a worker stopped by $code with retained diagnostics",
+    async ({ script: ending, code, data }) => {
+      const root = await workspace("runtime-stop-reason");
+      directories.push(root);
+      const script = path.join(root, "worker.mjs");
+      await writeFile(
+        script,
+        `process.stderr.write('before stopping');${ending}`,
+      );
+      const result = await runRuntimeWorker(
+        {
+          runtime: "claude",
+          role: "builder",
+          issue: 42,
+          cwd: root,
+          laneNonce: "test-lane",
+          stageDirectory: path.join(root, "stage"),
+          timeoutMs: 5_000,
+        },
+        {
+          runner: new NodeProcessRunner(),
+          bundleRoot,
+          workerEnvironment: () => ({ PATH: process.env.PATH }),
+          executable: process.execPath,
+          executableArgs: [script],
+        },
+      );
+      expect(result).toMatchObject({
+        failure: code,
+        stopReason: { code, data },
+      });
+      const output = JSON.parse(await readFile(result.outputFile!, "utf8")) as {
+        stderrFile: string;
+      };
+      expect(await readFile(output.stderrFile, "utf8")).toBe("before stopping");
+    },
+  );
+
+  it("reports runtime cancellation and retains the raw output files", async () => {
+    const root = await workspace("runtime-cancellation");
+    directories.push(root);
+    const controller = new AbortController();
+    const result = await runRuntimeWorker(
+      {
+        runtime: "claude",
+        role: "builder",
+        issue: 42,
+        cwd: root,
+        laneNonce: "test-lane",
+        stageDirectory: path.join(root, "stage"),
+        timeoutMs: 5_000,
+        signal: controller.signal,
+        onSpawn: () => controller.abort("untrusted cancellation reason"),
+      },
+      {
+        runner: new NodeProcessRunner(),
+        bundleRoot,
+        workerEnvironment: () => ({ PATH: process.env.PATH }),
+        executable: process.execPath,
+        executableArgs: ["-e", "setInterval(() => {}, 1000)"],
+      },
+    );
+    expect(result).toMatchObject({
+      cancelled: true,
+      started: true,
+      failure: "CANCELLED",
+      stopReason: { code: "CANCELLED", message: "Process was cancelled" },
+    });
+    expect(JSON.stringify(result)).not.toContain(
+      "untrusted cancellation reason",
+    );
+    const output = JSON.parse(await readFile(result.outputFile!, "utf8")) as {
+      stdoutFile: string;
+      stderrFile: string;
+    };
+    expect((await stat(output.stdoutFile)).size).toBe(0);
+    expect((await stat(output.stderrFile)).size).toBe(0);
   });
 
   it.each(["claude", "copilot"] as const)(
@@ -738,7 +1154,18 @@ writeFileSync('prompt.json', JSON.stringify(process.argv.slice(2)));`,
       expect(JSON.parse(await readFile(outputFile, "utf8"))).toEqual({
         stdout: "final worker message",
         stderr: "worker diagnostic",
+        stdoutFile: path.join(root, "stage", "runtime-stdout.jsonl"),
+        stderrFile: path.join(root, "stage", "runtime-stderr.log"),
       });
+      expect(
+        await readFile(
+          path.join(root, "stage", "runtime-stdout.jsonl"),
+          "utf8",
+        ),
+      ).toBe("final worker message");
+      expect(
+        await readFile(path.join(root, "stage", "runtime-stderr.log"), "utf8"),
+      ).toBe("worker diagnostic");
       expect((await stat(outputFile)).mode & 0o777).toBe(0o600);
     },
   );

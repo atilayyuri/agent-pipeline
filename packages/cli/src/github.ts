@@ -1,9 +1,17 @@
 import { z } from "zod";
 import { OutcomeError } from "./outcome.js";
 import type { ProcessRunner } from "./process.js";
+import { retryTransient } from "./transient-retry.js";
 
 export function isTransientGitHubFailure(detail: string): boolean {
-  return /timeout|temporar|rate limit|502|503|504|connection reset|connection refused|no such host|network is unreachable|unexpected EOF|broken pipe|error connecting to/i.test(
+  if (
+    /\b401\b|\b404\b|bad credentials|authentication failed|permission denied|unauthorized/i.test(
+      detail,
+    ) ||
+    (/\b403\b|forbidden/i.test(detail) && !/rate limit/i.test(detail))
+  )
+    return false;
+  return /timeout|timed out|temporar|rate limit|502|503|504|connection reset|connection refused|no such host|network is unreachable|unexpected EOF|broken pipe|error connecting to/i.test(
     detail,
   );
 }
@@ -243,6 +251,13 @@ export class GitHubAdapter {
   }
 
   private async gh(args: readonly string[], input?: unknown): Promise<string> {
+    return await retryTransient("GitHub read", () => this.ghOnce(args, input));
+  }
+
+  private async ghOnce(
+    args: readonly string[],
+    input?: unknown,
+  ): Promise<string> {
     const result = await this.runner.run({
       command: "gh",
       githubAuth: true,
@@ -274,11 +289,12 @@ export class GitHubAdapter {
     }
     if (result.exitCode !== 0) {
       const detail = result.stderr.trim().slice(0, 2_000);
-      const transient = isTransientGitHubFailure(detail);
       const unauthorized = /\b401\b|\b403\b|unauthorized|forbidden/i.test(
         detail,
       );
       const notFound = /\b404\b|not found/i.test(detail);
+      const transient =
+        result.signal === null && isTransientGitHubFailure(detail);
       throw new OutcomeError(
         transient
           ? "TRANSIENT"
@@ -300,7 +316,7 @@ export class GitHubAdapter {
     input?: unknown,
   ): Promise<string> {
     try {
-      return await this.gh(args, input);
+      return await this.ghOnce(args, input);
     } catch (error) {
       if (error instanceof OutcomeError) {
         throw new OutcomeError(
@@ -554,6 +570,42 @@ export class GitHubAdapter {
       `repos/${this.repository}/rulesets?includes_parents=true`,
     ]);
     return JSON.parse(text);
+  }
+
+  async branchRulesRaw(branch: string): Promise<unknown> {
+    const text = await this.gh([
+      "api",
+      "--paginate",
+      "--slurp",
+      `repos/${this.repository}/rules/branches/${encodeURIComponent(branch)}?per_page=100`,
+    ]);
+    return this.parse(
+      z.array(z.array(z.unknown())),
+      text,
+      "effective branch rules",
+    ).flat();
+  }
+
+  async isCommitAncestor(
+    ancestor: string,
+    descendant: string,
+  ): Promise<boolean> {
+    requireSha(ancestor, "ancestor SHA");
+    requireSha(descendant, "descendant SHA");
+    if (ancestor === descendant) return true;
+    const text = await this.gh([
+      "api",
+      `repos/${this.repository}/compare/${ancestor}...${descendant}?per_page=1`,
+    ]);
+    const comparison = this.parse(
+      z.object({ merge_base_commit: z.object({ sha: z.string() }) }),
+      text,
+      "commit ancestry",
+    );
+    return (
+      requireSha(comparison.merge_base_commit.sha, "merge base SHA") ===
+      ancestor
+    );
   }
 
   async getDefaultBranch(): Promise<string> {
@@ -1037,9 +1089,21 @@ export class GitHubAdapter {
 
   async getFileAtRef(filePath: string, ref: string): Promise<string> {
     requireSha(ref, "content ref");
+    if (
+      filePath
+        .split("/")
+        .some((part) => part === "" || part === "." || part === "..") ||
+      /[\\\0\r\n]/.test(filePath)
+    ) {
+      throw new OutcomeError(
+        "INVALID_INPUT",
+        "Content path must be repository-relative",
+      );
+    }
+    const encodedPath = filePath.split("/").map(encodeURIComponent).join("/");
     const text = await this.gh([
       "api",
-      `repos/${this.repository}/contents/${filePath}?ref=${ref}`,
+      `repos/${this.repository}/contents/${encodedPath}?ref=${ref}`,
     ]);
     const response = this.parse(
       z

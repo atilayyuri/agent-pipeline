@@ -11,6 +11,20 @@ Run `agent-pipeline onboard inspect` first.
 
 Present both `data.proposedConfig` and `data.proposedAgents` for human approval.
 
+Onboarding proposes `readFirst` entries for `AGENTS.md` and
+`.github/copilot-instructions.md` when those files already exist. Review that
+explicit list with the owner. Optional `externalSpecifications` entries name
+`repository: owner/repo`, `ref` (default `main`) and repository-relative `paths`;
+use the existing operator GitHub credential, never a new secret. An issue can pin
+a declared source with
+`<!-- agent-pipeline:specification-pin owner/repo@FULL_40_CHARACTER_COMMIT_SHA -->`.
+Builder and reviewer stages snapshot these files read-only at resolved commits,
+then include the issue and all comments. Missing or unreadable files block launch.
+Workers acknowledge the reading digest in build evidence and review verdicts.
+The issue defines the work; reading files supply rules and background, not new
+permissions. A conflict stops the builder before code changes and requires a
+reviewer `request-changes` verdict naming both passages, files, sections and commits.
+
 Only after explicit approval, run `agent-pipeline init $ARGUMENTS`, then `agent-pipeline config validate`.
 
 Use `--dry-run` on `init` when approval is not yet available.

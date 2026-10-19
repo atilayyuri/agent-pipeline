@@ -301,6 +301,7 @@ The plugin record must report version `0.3.9` and `enabled: true`.
 The CLI package includes its own documents, decision corpus, plugin, and integration resources, including when installed from a release tarball.
 For role credential setup, bounded execution, and opt-in Copilot/Claude hooks, see [managed runtime operations](docs/operations/managed-runtime.md).
 Installing without those credentials leaves managed execution blocked.
+Managed Copilot workers size background-task waiting from trusted adapter command/setup timeouts, capped by the worker deadline; unfinished background work fails the stage instead of claiming successful delivery.
 
 ## Set up a target repository
 
@@ -769,6 +770,10 @@ Fix the reported contract or repository precondition. Do not bypass a failed ada
 Any new pull request commit invalidates evidence and verdicts bound to the previous head. Rerun verification and independent review at the current SHA.
 
 ## Documentation
+
+Builders must update `OPERATOR.md`, `README.md`, and `ROADMAP.md` whenever a change affects an operator-visible verb, flag, label, role, skill, limit, or setup step. Reviewers request changes when those updates are missing, including in the trivial tier.
+
+Required CI includes `pnpm docs:check` in `pnpm validate`: relative Markdown link targets must resolve in every Git-tracked `.md` file, and backticked repository paths must exist in `OPERATOR.md`, `README.md`, `AGENTS.md`, and `plugin/**/*.md`. Both file inventories fail closed when empty. See [the checker](scripts/check-docs.mjs) for exact exceptions for runtime artifacts and target-repository examples.
 
 Start with whichever question you actually have.
 

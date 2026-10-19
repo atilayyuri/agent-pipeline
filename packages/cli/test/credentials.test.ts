@@ -36,6 +36,34 @@ const config = UserConfigSchema.parse({
 });
 
 describe("role credential isolation", () => {
+  it("redacts persisted worker streams as well as their returned tails", async () => {
+    const directory = await workspace("credential-file-output");
+    try {
+      const credential = resolveRoleCredential("builder", config, environment);
+      const runner = withRoleCredentials(new NodeProcessRunner(), credential);
+      const stdout = path.join(directory, "stdout");
+      const stderr = path.join(directory, "stderr");
+      const response = await runner.run({
+        command: process.execPath,
+        args: [
+          "-e",
+          "process.stdout.write(process.env.PIPELINE_BUILDER_TOKEN);process.stderr.write(process.env.PIPELINE_BUILDER_TOKEN);",
+        ],
+        env: createWorkerEnvironment(credential),
+        outputFiles: { stdout, stderr },
+      });
+      expect(response).toMatchObject({
+        exitCode: 0,
+        stdout: "[REDACTED]",
+        stderr: "[REDACTED]",
+      });
+      expect(await readFile(stdout, "utf8")).toBe("[REDACTED]");
+      expect(await readFile(stderr, "utf8")).toBe("[REDACTED]");
+    } finally {
+      await cleanup(directory);
+    }
+  });
+
   it("selects repository accounts across real subprocess boundaries without switching the active login", async () => {
     const directory = await workspace("repository-auth-process");
     try {
@@ -577,7 +605,9 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
     const credential = resolveRoleCredential("builder", config, environment);
     const failure = async (stderr: string) => {
       const error: unknown = await validateRoleCredential(
-        new FakeProcessRunner([result("", 1, stderr)]),
+        new FakeProcessRunner(
+          Array.from({ length: 3 }, () => result("", 1, stderr)),
+        ),
         credential,
         "/repo",
       ).catch((caught: unknown) => caught);
@@ -609,7 +639,9 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
     "reports the network failure %j during identity verification as retryable",
     async (stderr) => {
       const error: unknown = await validateRoleCredential(
-        new FakeProcessRunner([result("", 1, stderr)]),
+        new FakeProcessRunner(
+          Array.from({ length: 3 }, () => result("", 1, stderr)),
+        ),
         resolveRoleCredential("builder", config, environment),
         "/repo",
       ).catch((caught: unknown) => caught);
@@ -641,6 +673,28 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
       },
     });
     expect(runner.requests[0]?.env?.GITHUB_TOKEN).toBeUndefined();
+  });
+
+  it("retries transient credential checks without changing the selected token", async () => {
+    const runner = new FakeProcessRunner([
+      result("", 1, "TLS handshake timeout"),
+      result("", 1, "connection reset"),
+      result('{"login":"builder"}'),
+    ]);
+    await expect(
+      validateRoleCredential(
+        runner,
+        resolveRoleCredential("builder", config, environment),
+        "/repo",
+      ),
+    ).resolves.toBe("builder");
+    expect(runner.requests).toHaveLength(3);
+    expect(
+      runner.requests.every(
+        (request) =>
+          request.env?.GH_TOKEN === environment.PIPELINE_BUILDER_TOKEN,
+      ),
+    ).toBe(true);
   });
 
   it("rejects an actor mismatch before trusting the role identity", async () => {
@@ -676,6 +730,7 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
       AGENT_PIPELINE_CONFIG_HOME: "/fixture/pipeline-config",
       CLAUDE_CODE_OAUTH_TOKEN: "dummy-claude-service-auth",
       COPILOT_GITHUB_TOKEN: "dummy-human-copilot-token",
+      COPILOT_TASK_WAIT_TIMEOUT_SECONDS: "960",
       NODE_OPTIONS: "--require /untrusted/hook.js",
       GIT_CONFIG_GLOBAL: "/human/gitconfig",
       SSH_AUTH_SOCK: "/human/ssh",
@@ -685,6 +740,7 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
       AGENT_PIPELINE_CONFIG_HOME: "/fixture/pipeline-config",
       PIPELINE_BUILDER_TOKEN: environment.PIPELINE_BUILDER_TOKEN,
       CLAUDE_CODE_OAUTH_TOKEN: "dummy-claude-service-auth",
+      COPILOT_TASK_WAIT_TIMEOUT_SECONDS: "960",
       HOME: "/fixture/home",
     });
     expect(
@@ -727,6 +783,7 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
         AGENT_PIPELINE_LANE_NONCE: "lane-nonce",
         AGENT_PIPELINE_WORKTREE: "/worktrees/lane",
         AGENT_PIPELINE_BUNDLE_ROOT: "/bundle",
+        COPILOT_TASK_WAIT_TIMEOUT_SECONDS: "1260",
       },
       inheritEnv: ["GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN"],
     });
@@ -736,6 +793,7 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
       AGENT_PIPELINE_LANE_NONCE: "lane-nonce",
       AGENT_PIPELINE_WORKTREE: "/worktrees/lane",
       AGENT_PIPELINE_BUNDLE_ROOT: "/bundle",
+      COPILOT_TASK_WAIT_TIMEOUT_SECONDS: "1260",
       PIPELINE_BUILDER_TOKEN: environment.PIPELINE_BUILDER_TOKEN,
     });
     expect(base.requests[0]?.env?.GH_TOKEN).toBeUndefined();

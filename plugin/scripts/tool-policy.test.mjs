@@ -19,12 +19,20 @@ async function fixture(run) {
   try {
     const worktree = path.join(directory, "worktree");
     const review = path.join(directory, "review");
+    const reading = path.join(directory, "stage", "reading");
     await mkdir(worktree);
     await mkdir(review);
+    await mkdir(reading, { recursive: true });
     await writeFile(path.join(worktree, "source.ts"), "old\n");
     await writeFile(path.join(review, "review.patch"), "immutable patch\n");
+    await writeFile(path.join(reading, "0-0.txt"), "required rules\n");
+    await writeFile(
+      path.join(directory, "stage", "runtime-output.json"),
+      "private\n",
+    );
+    await symlink(review, path.join(reading, "escape"));
     await symlink(review, path.join(worktree, "escape"));
-    await run({ directory, worktree, review });
+    await run({ directory, worktree, review, reading });
   } finally {
     await rm(directory, { recursive: true });
   }
@@ -55,6 +63,7 @@ function call(runtime, f, role, name, args) {
       AGENT_PIPELINE_WORKTREE: f.worktree,
       AGENT_PIPELINE_BUNDLE_ROOT: root,
       AGENT_PIPELINE_REVIEW_DIRECTORY: f.review,
+      AGENT_PIPELINE_READING_DIRECTORY: f.reading,
       AGENT_PIPELINE_REVIEW_DIFF: path.join(f.review, "review.patch"),
     },
   });
@@ -64,6 +73,37 @@ function call(runtime, f, role, name, args) {
 }
 
 for (const runtime of ["claude", "copilot"]) {
+  test(`${runtime}: required reading is readable but grants no stage or mutation access`, async () => {
+    await fixture(async (f) => {
+      for (const role of ["builder", "reviewer"]) {
+        assert.equal(
+          call(runtime, f, role, "Read", {
+            file_path: path.join(f.reading, "0-0.txt"),
+          }).permissionDecision,
+          "allow",
+        );
+        assert.equal(
+          call(runtime, f, role, "Read", {
+            file_path: path.join(f.directory, "stage", "runtime-output.json"),
+          }).permissionDecision,
+          "deny",
+        );
+        assert.equal(
+          call(runtime, f, role, "Read", {
+            file_path: path.join(f.reading, "escape", "review.patch"),
+          }).permissionDecision,
+          "deny",
+        );
+        assert.equal(
+          call(runtime, f, role, "Write", {
+            file_path: path.join(f.reading, "0-0.txt"),
+            content: "changed",
+          }).permissionDecision,
+          "deny",
+        );
+      }
+    });
+  });
   test(`${runtime}: managed builder can edit only its source worktree`, async () => {
     await fixture(async (f) => {
       const allowed = call(runtime, f, "builder", "Edit", {

@@ -39,6 +39,7 @@ import {
 } from "./artifacts.js";
 import { GitAdapter } from "./git.js";
 import type { RetryStageUpdate } from "./retry-budget.js";
+import { retryTransient } from "./transient-retry.js";
 
 export const maximumConcurrency = 8;
 const GIT_DIAGNOSTIC_TAIL_CHARACTERS = 2_048;
@@ -283,6 +284,7 @@ function machineryCode(code: string): boolean {
     "GITHUB_FAILURE",
     "NOT_FOUND",
     "COMMAND_FAILED",
+    "TIMEOUT",
     "UNKNOWN",
     "INTERNAL",
   ].includes(code);
@@ -1438,7 +1440,10 @@ async function runLane(
         report.workers.push(worker);
         report.steps += 1;
         const failed =
-          worker.cancelled || worker.timedOut || worker.exitCode !== 0;
+          worker.cancelled ||
+          worker.timedOut ||
+          worker.exitCode !== 0 ||
+          worker.stopReason !== undefined;
         const machineryFailure =
           deadline.signal.aborted ||
           (renewalFailure !== undefined && machineryOutcome(renewalFailure)) ||
@@ -1482,7 +1487,8 @@ async function runLane(
           };
           return report;
         }
-        if (worker.cancelled || worker.timedOut || worker.exitCode !== 0) {
+        if (failed) {
+          if (worker.stopReason !== undefined) report.error = worker.stopReason;
           report.reason = deadline.signal.aborted
             ? "lane-timeout"
             : worker.timedOut
@@ -1553,6 +1559,7 @@ async function runLane(
     if (route.next === null && terminal(route.stop))
       report.status = "completed";
   } catch (error) {
+    const workerStopReason = report.workers.at(-1)?.stopReason;
     report.reason =
       renewalFailure !== undefined
         ? "claim-renewal-failed"
@@ -1567,6 +1574,14 @@ async function runLane(
         message: renewalFailure.message,
         data: {
           renewalError: renewalFailure,
+          followUpError: failureFromUnknown(error),
+        },
+      };
+    } else if (workerStopReason !== undefined) {
+      report.error = {
+        ...workerStopReason,
+        data: {
+          workerStopReason,
           followUpError: failureFromUnknown(error),
         },
       };
@@ -1672,6 +1687,95 @@ async function runLane(
   return report;
 }
 
+async function runLaneWithRetries(
+  issue: number,
+  options: LaneRunOptions,
+  dependencies: SchedulerDependencies,
+  context: RepositoryContext,
+  initialRoute?: Route,
+): Promise<LaneReport> {
+  const started = performance.now();
+  let lastReport: LaneReport | undefined;
+  let lastFailure: OutcomeError | undefined;
+  let first = true;
+  try {
+    return await retryTransient(
+      "Supervisor pre-worker stage",
+      async () => {
+        const remaining =
+          (options.timeoutMs ?? 60 * 60_000) - (performance.now() - started);
+        if (remaining <= 0) {
+          return {
+            ...(lastReport ?? {
+              issue,
+              status: "parked" as const,
+              next: null,
+              steps: 0,
+              workers: [],
+              worktrees: [],
+            }),
+            reason: "lane-timeout",
+            elapsedMs: Math.round(performance.now() - started),
+          };
+        }
+        const route = first ? initialRoute : undefined;
+        first = false;
+        lastReport = await runLane(
+          issue,
+          { ...options, timeoutMs: remaining },
+          dependencies,
+          context,
+          route,
+        );
+        if (
+          lastReport.error?.code === "TRANSIENT" &&
+          ["TRANSIENT", "worker-failed"].includes(lastReport.reason) &&
+          !lastReport.workers.some((worker) => worker.started) &&
+          lastReport.phase !== "needs-operator" &&
+          (lastReport.claimRelease === undefined ||
+            lastReport.claimRelease === "OK")
+        ) {
+          lastFailure = new OutcomeError(
+            "TRANSIENT",
+            "Stage failed before any worker started",
+            lastReport,
+          );
+          throw lastFailure;
+        }
+        return {
+          ...lastReport,
+          elapsedMs: Math.round(performance.now() - started),
+        };
+      },
+      options.signal,
+    );
+  } catch (error) {
+    if (
+      options.signal?.aborted &&
+      error instanceof OutcomeError &&
+      error.outcome.code === "COMMAND_FAILED"
+    ) {
+      return {
+        ...(lastReport ?? {
+          issue,
+          status: "parked" as const,
+          next: null,
+          steps: 0,
+          workers: [],
+          worktrees: [],
+        }),
+        reason: "cancelled",
+        elapsedMs: Math.round(performance.now() - started),
+      };
+    }
+    if (error !== lastFailure || lastReport === undefined) throw error;
+    return {
+      ...lastReport,
+      elapsedMs: Math.round(performance.now() - started),
+    };
+  }
+}
+
 export async function runAgentStage(
   options: AgentStageOptions,
   dependencies: SchedulerDependencies,
@@ -1703,20 +1807,25 @@ export async function runAgentStage(
     );
   }
   const context = await repositoryContext(dependencies, options.role);
-  const value = checked(
-    await dependencies.execute(
-      [
-        "operate",
-        "next-state",
-        options.pr === undefined ? "--issue" : "--pr",
-        String(options.pr ?? options.issue),
-      ],
-      {
-        cwd: context.cwd,
-        role: options.role,
-        ...(options.signal === undefined ? {} : { signal: options.signal }),
-      },
-    ),
+  const value = await retryTransient(
+    "Supervisor initial routing",
+    async () =>
+      checked(
+        await dependencies.execute(
+          [
+            "operate",
+            "next-state",
+            options.pr === undefined ? "--issue" : "--pr",
+            String(options.pr ?? options.issue),
+          ],
+          {
+            cwd: context.cwd,
+            role: options.role,
+            ...(options.signal === undefined ? {} : { signal: options.signal }),
+          },
+        ),
+      ),
+    options.signal,
   );
   const target = object(value) && object(value.target) ? value.target : value;
   const issue =
@@ -1739,7 +1848,7 @@ export async function runAgentStage(
       "Routing returned a different PR than requested",
     );
   }
-  const lane = await runLane(
+  const lane = await runLaneWithRetries(
     issue,
     {
       issues: [issue],
@@ -1837,7 +1946,7 @@ export async function operateRun(
     Array.from({ length: Math.min(concurrency, issues.length) }, async () => {
       while (cursor < issues.length) {
         const index = cursor++;
-        lanes[index] = await runLane(
+        lanes[index] = await runLaneWithRetries(
           issues[index]!,
           options,
           dependencies,

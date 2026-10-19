@@ -23,7 +23,8 @@ concurrency:
 
 jobs:
   # Reuses this repository's own integrity workflow rather than restating its
-  # steps: it already runs `pnpm validate` (format, lint, typecheck, tests,
+  # steps: it already runs `pnpm validate` (documentation links and pointers,
+  # format, lint, typecheck, tests,
   # plugin script tests, build), validates the plugin manifest and published
   # contract schemas, proves validation mutated no tracked file, and checks the
   # label and workflow templates. A second copy of that list would drift.

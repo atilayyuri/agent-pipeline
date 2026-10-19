@@ -134,6 +134,35 @@ Include that profile's `credentials.operator` for roleless inspection such as `s
 A global credential entry is never substituted for a missing profile entry.
 No profile token substitutes for Claude or Copilot model-service authentication.
 
+### Transient GitHub failures
+
+Safe GitHub reads, including role credential checks, issue and pull request
+reads, exact-commit fetches, and `ls-remote` publication read-back, make at most
+three attempts. Transient network failures, request timeouts, rate limits, and
+temporary server failures use 250 ms then 500 ms backoff inside the verb.
+Rejected credentials, forbidden access other than rate limits, missing resources,
+malformed responses, and local Git failures are not retried. Nested read helpers
+do not multiply the per-request attempt bound.
+
+Every verb's JSON outcome includes `retries.count` and `retries.attempts`.
+The count is the number of retries, excluding initial calls; each attempt records
+the operation, next attempt number, backoff in milliseconds, and `TRANSIENT` code.
+Retry diagnostics never contain request bodies, arguments, or credentials.
+Exhausted reads still return `TRANSIENT`; they never become successful or empty
+readings.
+
+Mutations are not blindly replayed. Existing mutation read-back and `UNKNOWN`
+outcomes remain in force, and retrying a publication read never replays its push.
+The supervisor also retries a transient stage at most twice before any worker
+has started, re-reading routing and retaining the overall lane deadline. It does
+not restart a stage once a worker started, when claim release is unconfirmed,
+or when an operator gate blocks the lane. Stage retries appear in the same JSON
+retry report and do not bypass durable retry budgets or human gates.
+Operator cancellation before a lane starts or during retry backoff returns a
+`cancelled` lane report rather than discarding the supervisor's reports. Reports
+retain any previous failure and claim-release diagnostics, including for active
+lanes when additional issues are queued.
+
 ### Legacy strict configuration
 
 Existing configurations without `authProfiles` remain supported:
@@ -311,9 +340,17 @@ For a completed builder stage, `agent run` fails with `COMMAND_FAILED` when it f
 This includes edit-only stages: retained worktree edits are not a successful delivery, but remain available for a subsequent managed continuation.
 A newly observed pull request, a changed head on an existing pull request, or a new lane commit preserves the successful result, provided execution and read-back otherwise succeed.
 An existing pull request whose head is unchanged does not establish delivery; the supervisor compares the read-back with the route immediately before the worker ran.
-Its result includes the worker record under `data.observation.workers`; each completed worker records `outputFile`, the local stage-directory `runtime-output.json` containing its stdout and stderr, so an operator can inspect why it stopped.
-When a builder reports no change, open that file and inspect `stdout` and `stderr` for the worker's final message and diagnostics; `execution: "completed"` only means the runtime process finished.
-The file is readable only by its owner, and its contents are never posted to GitHub automatically because they can contain local paths.
+Its result includes the worker record under `data.observation.workers`. Worker stdout and stderr stream to private stage-directory files (`runtime-stdout.jsonl` and `runtime-stderr.log`), without an in-memory event-stream size limit. Known credential strings are redacted while streaming, including across chunk boundaries.
+Each launched worker records `outputFile`, a local `runtime-output.json` manifest with `stdoutFile` and `stderrFile` paths and at most the last 64 KiB of each stream in `stdout` and `stderr`. If process supervision fails, the manifest still links the raw files; its tails may be empty.
+When a builder reports no change, inspect those tails and then the raw files for the worker's final message and diagnostics; `execution: "completed"` only means the runtime process finished.
+Stopped workers report `failure` and a structured `stopReason` containing `code`, `message`, and available diagnostics under `data`; the lane observation also exposes that reason as `error`.
+Timeouts (`TIMEOUT`, with `timeoutMs`), cancellation (`CANCELLED`), and terminating signals (`SIGNAL`) remain distinct. The worker timeout and Copilot AI credit limit are unchanged.
+Managed Copilot workers set `COPILOT_TASK_WAIT_TIMEOUT_SECONDS` to the longest trusted adapter verification or worktree setup timeout plus 60 seconds, with a 600-second floor and a cap at the worker timeout (rounded down to whole seconds). A valid positive integer operator setting can raise this wait, but cannot lower the automatic minimum or exceed the worker cap. No other worker environment setting is added.
+Builder timeouts and required reading use the live default-branch policy, including on repair pull requests; reviewer workers remain bound to the pull request's recorded base policy. Both reject a pull request that no longer targets the live default branch.
+Builder prompts include the longest verification command timeout and require waiting for `verify commands` to finish, continuing on the same command when the shell's initial wait is capped. A Copilot `background_task_wait_timeout` warning in either full output stream fails the stage with `COMMAND_FAILED` and `stopReason.data.reason: "BACKGROUND_TASK_PENDING"`, even after a zero exit and a local commit; delivery remains `not-asserted`.
+Runtime timeouts and missing runtimes are recorded as `machinery-failed` stages and count against the machinery budget, not the repair budget; timeout stop reasons and retained output remain available.
+Size-limited, buffered commands still stop on overflow with `OUTPUT_LIMIT` (exit code 33), including `maxOutputBytes` and the observed `outputBytes`. `agent run` preserves this code and diagnostics rather than returning an unexplained `COMMAND_FAILED`.
+The output files are readable only by their owner, and their contents are never posted to GitHub automatically because they can contain local paths.
 Only builders edit source files; CI healers request policy-approved transient retries and return code failures to builders.
 Builders use `build sync` to merge an advanced trusted base into their clean, claimed non-default branch without rewriting history.
 Conflicting merges stop after a guarded rollback of that merge attempt; successful synchronization requires fresh evidence.

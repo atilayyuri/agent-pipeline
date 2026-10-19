@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   ClaimRecordSchema,
@@ -21,6 +21,8 @@ import {
   type PipelineConfig,
 } from "../src/config.js";
 import { GitAdapter } from "../src/git.js";
+import { GitHubAdapter } from "../src/github.js";
+import { prepareRequiredReading } from "../src/required-reading.js";
 import { NodeProcessRunner, type ProcessRequest } from "../src/process.js";
 import {
   cleanup,
@@ -288,6 +290,7 @@ async function rangeFixture(config: PipelineConfig = rangeConfig()) {
     recordBuild,
     post,
     run,
+    runner,
   };
 }
 
@@ -315,6 +318,104 @@ const approve = (baseSha: string, headSha: string) => [
 ];
 
 describe("range-scoped review", () => {
+  it("records acknowledged builder reading in range evidence and refuses unrecorded range approvals", async () => {
+    const config = rangeConfig({ readFirst: ["README.md"] });
+    const f = await rangeFixture(config);
+    const stage = path.join(f.root, ".git", "reading-stage");
+    await mkdir(stage);
+    const runner = new RoutingRunner((request) => {
+      if (
+        request.args?.at(-1) ===
+        `repos/owner/repo/contents/README.md?ref=${policySha}`
+      ) {
+        return result(
+          JSON.stringify({
+            type: "file",
+            encoding: "base64",
+            content: Buffer.from("fixture rules").toString("base64"),
+            sha: "e".repeat(40),
+          }),
+        );
+      }
+      return f.runner.run(request);
+    });
+    const github = new GitHubAdapter(runner, "owner/repo", f.root);
+    const reading = await prepareRequiredReading({
+      policy: {
+        repository: "owner/repo",
+        refName: "main",
+        commitSha: policySha,
+        config,
+        configDigest: configDigest(config),
+      },
+      issue: await github.getIssue(12),
+      github,
+      externalRunner: () => {
+        throw new Error("No external source declared");
+      },
+      cwd: f.root,
+      stageDirectory: stage,
+    });
+    try {
+      const environment = { AGENT_PIPELINE_STAGE_DIRECTORY: stage };
+      f.state.actor = "builder";
+      const args = [
+        "verify",
+        "commands",
+        "--issue",
+        "12",
+        "--lane-nonce",
+        laneNonce,
+        "--base",
+        f.base,
+        "--branch",
+        "epic",
+      ];
+      await expect(f.run(args, environment, claimTime)).rejects.toMatchObject({
+        outcome: { code: "BLOCKED" },
+      });
+      await expect(
+        f.run(
+          [...args, "--reading-digest", reading!.digest],
+          environment,
+          claimTime,
+        ),
+      ).resolves.toMatchObject({
+        data: {
+          evidence: {
+            kind: "range-evidence",
+            readingList: reading!.readingList,
+          },
+        },
+      });
+      f.state.actor = "reviewer";
+      f.recordBuild(await f.range(f.base, f.head));
+      await expect(
+        f.run(["review", "scope", ...rangeArgs(f.base, f.head)], environment),
+      ).resolves.toMatchObject({
+        data: { verification: { readingVerdict: "request-changes" } },
+      });
+      await expect(
+        f.run(
+          [...approve(f.base, f.head), "--reading-digest", reading!.digest],
+          environment,
+        ),
+      ).resolves.toMatchObject({
+        data: {
+          verdict: {
+            verdict: "request-changes",
+            readingList: reading!.readingList,
+          },
+        },
+      });
+      await expect(
+        f.run(["review", "check", ...rangeArgs(f.base, f.head)]),
+      ).rejects.toMatchObject({ outcome: { code: "BLOCKED" } });
+    } finally {
+      await chmod(path.join(stage, "reading"), 0o700);
+    }
+  });
+
   it("reports the range shape and never substitutes a pull request read", async () => {
     const f = await rangeFixture();
     const commitRange = await f.range(f.base, f.head);

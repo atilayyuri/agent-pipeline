@@ -2,13 +2,16 @@ import { chmod, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { encodeArtifact } from "../src/artifacts.js";
 import { configToYaml } from "../src/config.js";
 import { dispatchCommand } from "../src/dispatch.js";
 import { OutcomeError } from "../src/outcome.js";
 import type { ProcessRequest } from "../src/process.js";
 import { NodeProcessRunner } from "../src/process.js";
+import * as scheduler from "../src/scheduler.js";
+import type { PreparedReading } from "../src/required-reading.js";
+import type { RuntimeWorkerRequest } from "../src/runtime.js";
 import {
   parseUserConfigText,
   type CredentialRole,
@@ -38,6 +41,7 @@ const roles: CredentialRole[] = [
   "operator",
 ];
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(directories.splice(0).map(cleanup));
 });
 
@@ -228,6 +232,371 @@ async function fixture(bindings: CredentialRole[] = roles) {
 }
 
 describe("credential-aware command dispatch", () => {
+  it("retries the first two network failures inside a verb and reports its attempts", async () => {
+    const f = await fixture();
+    let issueCalls = 0;
+    const runner = new RoutingRunner(async (request) => {
+      if (request.command === "git") return await f.basicGit(request);
+      if (request.args?.join(" ") === "api repos/owner/repo/issues/9") {
+        issueCalls += 1;
+        if (issueCalls <= 2) return result("", 1, "TLS handshake timeout");
+      }
+      return f.github(request);
+    });
+    const outcome = await f.invoke(
+      ["triage", "inspect", "--issue", "9"],
+      runner,
+    );
+    expect(outcome).toMatchObject({
+      ok: true,
+      code: "OK",
+      retries: {
+        count: 2,
+        attempts: [
+          {
+            operation: "GitHub read",
+            attempt: 2,
+            delayMs: 250,
+            code: "TRANSIENT",
+          },
+          {
+            operation: "GitHub read",
+            attempt: 3,
+            delayMs: 500,
+            code: "TRANSIENT",
+          },
+        ],
+      },
+    });
+    expect(issueCalls).toBe(3);
+    expect(JSON.stringify(outcome.retries)).not.toContain(
+      f.environment.ROLE_TRIAGER_TOKEN,
+    );
+  });
+
+  it("does not retry a rejected request even when its diagnostic mentions a timeout", async () => {
+    const f = await fixture();
+    let issueCalls = 0;
+    const runner = new RoutingRunner(async (request) => {
+      if (request.command === "git") return await f.basicGit(request);
+      if (request.args?.join(" ") === "api repos/owner/repo/issues/9") {
+        issueCalls += 1;
+        return result("", 1, "HTTP 401: bad credentials; timeout information");
+      }
+      return f.github(request);
+    });
+    await expect(
+      f.invoke(["triage", "inspect", "--issue", "9"], runner),
+    ).rejects.toMatchObject({
+      outcome: { code: "UNAUTHORIZED", retries: { count: 0, attempts: [] } },
+    });
+    expect(issueCalls).toBe(1);
+  });
+
+  it("prepares reviewer reading from base policy and fetches external files with the existing operator credential", async () => {
+    const f = await fixture();
+    const stage = path.join(f.root, "reading-stage");
+    await mkdir(stage);
+    const config = testConfig({
+      readFirst: ["AGENTS.md"],
+      externalSpecifications: [
+        { repository: "owner/spec", ref: "main", paths: ["docs/STATUS.md"] },
+      ],
+    });
+    const content = (text: string) =>
+      result(
+        JSON.stringify({
+          type: "file",
+          encoding: "base64",
+          content: Buffer.from(text).toString("base64"),
+          sha: "e".repeat(40),
+        }),
+      );
+    const runner = new RoutingRunner(async (request) => {
+      if (request.command === "git") return await f.basicGit(request);
+      const endpoint = request.args?.at(-1) ?? "";
+      if (
+        endpoint ===
+        `repos/owner/repo/contents/.agent-pipeline.yml?ref=${baseSha}`
+      ) {
+        expect(request.env?.GH_TOKEN).toBe(f.environment.ROLE_REVIEWER_TOKEN);
+        return content(configToYaml(config));
+      }
+      if (endpoint === `repos/owner/repo/contents/AGENTS.md?ref=${baseSha}`)
+        return content("Base rules");
+      if (endpoint.startsWith("repos/owner/spec/")) {
+        expect(request.env?.GH_TOKEN).toBe(f.environment.ROLE_OPERATOR_TOKEN);
+        expect(request.githubRepository).toBe("owner/spec");
+        if (endpoint.endsWith("/commits/main"))
+          return result(JSON.stringify({ sha: headSha }));
+        if (
+          endpoint === `repos/owner/spec/contents/docs/STATUS.md?ref=${headSha}`
+        )
+          return content("Specification");
+        throw new Error(`Unexpected external operation ${endpoint}`);
+      }
+      return f.github(request);
+    });
+    let reading: PreparedReading | undefined;
+    vi.spyOn(scheduler, "runAgentStage").mockImplementation(
+      async (_options, dependencies) => {
+        const request: RuntimeWorkerRequest = {
+          runtime: "claude",
+          role: "reviewer",
+          issue: 9,
+          pr: 7,
+          headSha,
+          cwd: f.repo,
+          stageDirectory: stage,
+          laneNonce: nonce,
+          timeoutMs: 5_000,
+        };
+        await dependencies.workerConfig!(request);
+        reading = await dependencies.prepareReading!(request);
+        throw new OutcomeError(
+          "BLOCKED",
+          "Fixture stopped after required reading",
+        );
+      },
+    );
+    try {
+      await expect(
+        f.invoke(["agent", "run", "--role", "reviewer", "--pr", "7"], runner),
+      ).rejects.toMatchObject({
+        outcome: {
+          code: "BLOCKED",
+          message: "Fixture stopped after required reading",
+        },
+      });
+      expect(reading?.readingList.sources).toMatchObject([
+        { kind: "repository", repository: "owner/repo", commitSha: baseSha },
+        { kind: "external", repository: "owner/spec", commitSha: headSha },
+      ]);
+      expect(
+        runner.requests.some(
+          (request) =>
+            request.args?.at(-1) ===
+            `repos/owner/repo/contents/.agent-pipeline.yml?ref=${headSha}`,
+        ),
+      ).toBe(false);
+      expect(
+        runner.requests.some((request) => request.args?.includes("POST")),
+      ).toBe(false);
+      expect(
+        runner.requests.filter(
+          (request) =>
+            request.args?.at(-1) ===
+            `repos/owner/repo/contents/.agent-pipeline.yml?ref=${baseSha}`,
+        ),
+      ).toHaveLength(1);
+    } finally {
+      await chmod(path.join(stage, "reading"), 0o700);
+    }
+  });
+
+  it.each([
+    { role: "builder", repair: false },
+    { role: "builder", repair: true },
+    { role: "reviewer", repair: true },
+  ] as const)(
+    "sizes $role worker waits and reading from trusted policy (PR: $repair)",
+    async ({ role, repair }) => {
+      const f = await fixture();
+      const liveSha = "c".repeat(40);
+      const policySha = role === "builder" ? liveSha : baseSha;
+      const stage = path.join(f.root, "stage");
+      await mkdir(stage);
+      const config = testConfig({
+        readFirst: ["AGENTS.md"],
+        commands: {
+          validate: {
+            run: ["pnpm", "validate"],
+            timeoutSeconds: 1_200,
+            required: true,
+            when: "always",
+            paths: ["**"],
+          },
+        },
+        worktreeSetup: {
+          run: ["pnpm", "install"],
+          paths: ["package.json"],
+          timeoutSeconds: 1_500,
+        },
+      });
+      const recordedConfig = testConfig({
+        readFirst: ["OLD.md"],
+        commands: {
+          validate: {
+            run: ["pnpm", "validate"],
+            timeoutSeconds: 700,
+            required: true,
+            when: "always",
+            paths: ["**"],
+          },
+        },
+        worktreeSetup: {
+          run: ["pnpm", "install"],
+          paths: ["package.json"],
+          timeoutSeconds: 800,
+        },
+      });
+      const content = (text: string) =>
+        result(
+          JSON.stringify({
+            type: "file",
+            encoding: "base64",
+            content: Buffer.from(text).toString("base64"),
+            sha: "e".repeat(40),
+          }),
+        );
+      await writeFile(
+        path.join(f.repo, ".agent-pipeline.yml"),
+        "untrusted: true\n",
+      );
+      const runner = new RoutingRunner(async (request) => {
+        if (request.command === "git") return await f.basicGit(request);
+        const endpoint = request.args?.at(-1) ?? "";
+        if (endpoint === "repos/owner/repo/commits/main")
+          return result(JSON.stringify({ sha: liveSha }));
+        if (
+          endpoint ===
+            `repos/owner/repo/contents/.agent-pipeline.yml?ref=${liveSha}` ||
+          endpoint ===
+            `repos/owner/repo/contents/.agent-pipeline.yml?ref=${baseSha}`
+        ) {
+          expect(request.env?.GH_TOKEN).toBe(
+            f.environment[`ROLE_${role.toUpperCase()}_TOKEN`],
+          );
+          return content(
+            configToYaml(endpoint.endsWith(liveSha) ? config : recordedConfig),
+          );
+        }
+        if (
+          endpoint ===
+          `repos/owner/repo/contents/${role === "builder" ? "AGENTS.md" : "OLD.md"}?ref=${policySha}`
+        )
+          return content("Trusted reading");
+        return f.github(request);
+      });
+      vi.spyOn(scheduler, "runAgentStage").mockImplementation(
+        async (_options, dependencies) => {
+          const request: RuntimeWorkerRequest = {
+            runtime: "copilot",
+            role,
+            issue: 9,
+            ...(repair ? { pr: 7, headSha } : {}),
+            cwd: f.repo,
+            stageDirectory: stage,
+            laneNonce: nonce,
+            timeoutMs: 1_800_000,
+          };
+          const trusted = await dependencies.workerConfig!(request);
+          expect(trusted.commands.validate?.timeoutSeconds).toBe(
+            role === "builder" ? 1_200 : 700,
+          );
+          expect(trusted.worktreeSetup?.timeoutSeconds).toBe(
+            role === "builder" ? 1_500 : 800,
+          );
+          const reading = await dependencies.prepareReading!(request);
+          expect(reading?.readingList.sources).toMatchObject([
+            {
+              kind: "repository",
+              repository: "owner/repo",
+              commitSha: policySha,
+              files: [{ path: role === "builder" ? "AGENTS.md" : "OLD.md" }],
+            },
+          ]);
+          throw new OutcomeError(
+            "BLOCKED",
+            "Fixture inspected worker timeouts",
+          );
+        },
+      );
+      try {
+        await expect(
+          f.invoke(
+            [
+              "agent",
+              "run",
+              "--role",
+              role,
+              ...(repair ? ["--pr", "7"] : ["--issue", "9"]),
+            ],
+            runner,
+          ),
+        ).rejects.toMatchObject({
+          outcome: {
+            code: "BLOCKED",
+            message: "Fixture inspected worker timeouts",
+          },
+        });
+      } finally {
+        await chmod(path.join(stage, "reading"), 0o700);
+      }
+      expect(
+        runner.requests.filter(
+          (request) =>
+            request.args?.at(-1) ===
+            `repos/owner/repo/contents/.agent-pipeline.yml?ref=${policySha}`,
+        ),
+      ).toHaveLength(1);
+      expect(
+        runner.requests.some(
+          (request) =>
+            request.args?.at(-1) ===
+            `repos/owner/repo/contents/.agent-pipeline.yml?ref=${role === "builder" ? baseSha : liveSha}`,
+        ),
+      ).toBe(false);
+      expect(
+        runner.requests.some(
+          (request) =>
+            request.args?.at(-1) ===
+            `repos/owner/repo/contents/.agent-pipeline.yml?ref=${headSha}`,
+        ),
+      ).toBe(false);
+    },
+  );
+
+  it("refuses repair builder policy when the PR no longer targets the live default branch", async () => {
+    const f = await fixture();
+    const runner = new RoutingRunner(async (request) => {
+      if (request.command === "git") return await f.basicGit(request);
+      if (request.args?.at(-1) === "repos/owner/repo/pulls/7") {
+        const pull = JSON.parse(f.github(request).stdout) as {
+          base: { ref: string };
+        };
+        pull.base.ref = "old-main";
+        return result(JSON.stringify(pull));
+      }
+      return f.github(request);
+    });
+    vi.spyOn(scheduler, "runAgentStage").mockImplementation(
+      async (_options, dependencies) => {
+        await dependencies.workerConfig!({
+          runtime: "copilot",
+          role: "builder",
+          issue: 9,
+          pr: 7,
+          headSha,
+          cwd: f.repo,
+          stageDirectory: path.join(f.root, "stage"),
+          laneNonce: nonce,
+          timeoutMs: 1_800_000,
+        });
+        throw new Error("Unexpected worker configuration");
+      },
+    );
+    await expect(
+      f.invoke(["agent", "run", "--role", "builder", "--pr", "7"], runner),
+    ).rejects.toMatchObject({
+      outcome: {
+        code: "MOVED",
+        message: "Pull request does not target the live default branch",
+        data: { expected: "main", actual: "old-main" },
+      },
+    });
+  });
+
   it("refuses a shared profile when trusted policy is strict even if local policy opts in", async () => {
     const f = await fixture();
     await writeFile(
@@ -890,6 +1259,95 @@ describe("registered supervisor and installation commands", () => {
     expect(outcome).toMatchObject({ ok: true, data: { workerCount: 1 } });
     expect(observed).toBe("exact-supervisor-version");
   });
+
+  it.each(["OUTPUT_LIMIT", "TIMEOUT", "CANCELLED"] as const)(
+    "preserves the worker's %s reason in agent run JSON",
+    async (code) => {
+      const f = await fixture(["triager"]);
+      const controller = new AbortController();
+      const runner = new RoutingRunner(async (request) => {
+        if (request.command === "git") return await f.basicGit(request);
+        if (request.command === "gh") return f.github(request);
+        request.onSpawn?.(process.pid);
+        if (code === "OUTPUT_LIMIT") {
+          throw new OutcomeError(
+            "OUTPUT_LIMIT",
+            "Process output exceeded limit",
+            {
+              maxOutputBytes: 1024,
+              outputBytes: 2048,
+            },
+          );
+        }
+        if (code === "CANCELLED") controller.abort();
+        return {
+          ...result("", 1),
+          timedOut: code === "TIMEOUT",
+          signal: "SIGTERM" as const,
+        };
+      });
+      const outcome = await f.invoke(
+        [
+          "agent",
+          "run",
+          "--role",
+          "triager",
+          "--issue",
+          "9",
+          "--timeout-ms",
+          "10000",
+        ],
+        runner,
+        controller.signal,
+      );
+      expect(outcome).toMatchObject({
+        ok: false,
+        code: code === "OUTPUT_LIMIT" ? "OUTPUT_LIMIT" : "COMMAND_FAILED",
+        data: {
+          execution: "failed",
+          delivery: "not-asserted",
+          observation: {
+            error: { code },
+            workers: [{ failure: code, stopReason: { code } }],
+          },
+        },
+      });
+      expect(outcome.message).not.toBe(
+        "Role stage failed; delivery is not asserted",
+      );
+      if (code === "OUTPUT_LIMIT") {
+        expect(outcome).toMatchObject({
+          data: {
+            observation: {
+              error: { data: { maxOutputBytes: 1024, outputBytes: 2048 } },
+              workers: [
+                {
+                  stopReason: {
+                    data: { maxOutputBytes: 1024, outputBytes: 2048 },
+                  },
+                },
+              ],
+            },
+          },
+        });
+      }
+      if (code === "CANCELLED") {
+        expect(outcome).toMatchObject({
+          data: {
+            observation: {
+              error: {
+                data: {
+                  workerStopReason: { code: "CANCELLED" },
+                  followUpError: { code: "COMMAND_FAILED" },
+                },
+              },
+            },
+          },
+        });
+      }
+      expect(JSON.parse(JSON.stringify(outcome))).toEqual(outcome);
+    },
+  );
 
   it("forwards cancellation to lazy identity verification and blocks the subsequent API request", async () => {
     const f = await fixture(["reviewer"]);

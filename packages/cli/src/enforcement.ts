@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { OutcomeError } from "./outcome.js";
 import {
   absent,
@@ -12,7 +13,14 @@ export interface BranchProtection {
   requiredApprovals: number;
   requiresCodeOwnerReview: boolean;
   requiredChecks: string[];
+  requiresUpToDateBranch: boolean;
   enforcesAdmins: boolean;
+}
+
+export interface BranchRules {
+  requiredChecks: string[];
+  requiresUpToDateBranch: boolean;
+  mergeQueue: boolean;
 }
 
 export interface RulesetSummary {
@@ -30,6 +38,7 @@ export interface EnforcementReport {
   /** Whether a code owner's approval is actually required, not merely listed. */
   codeownersEnforced: Reading<boolean>;
   mergeQueue: Reading<boolean>;
+  upToDateBranch: Reading<boolean>;
   summary: string;
 }
 
@@ -80,7 +89,7 @@ export function classifyProbe<T>(
 }
 
 interface RawProtection {
-  required_status_checks?: { contexts?: unknown } | null;
+  required_status_checks?: { contexts?: unknown; strict?: unknown } | null;
   required_pull_request_reviews?: {
     required_approving_review_count?: unknown;
     require_code_owner_reviews?: unknown;
@@ -100,6 +109,18 @@ export function readProtection(raw: unknown): Reading<BranchProtection> {
   }
   const value = raw as RawProtection;
   const reviews = value.required_pull_request_reviews ?? null;
+  if (
+    value.required_status_checks != null &&
+    (typeof value.required_status_checks.strict !== "boolean" ||
+      !Array.isArray(value.required_status_checks.contexts) ||
+      !value.required_status_checks.contexts.every(
+        (context: unknown) => typeof context === "string" && context.length > 0,
+      ))
+  ) {
+    return unreadable(
+      "branch protection did not report a strict status-check requirement",
+    );
+  }
   return present({
     requiresReview: reviews !== null,
     requiredApprovals:
@@ -108,8 +129,76 @@ export function readProtection(raw: unknown): Reading<BranchProtection> {
         : 0,
     requiresCodeOwnerReview: reviews?.require_code_owner_reviews === true,
     requiredChecks: stringList(value.required_status_checks?.contexts),
+    requiresUpToDateBranch:
+      value.required_status_checks?.strict === true &&
+      stringList(value.required_status_checks.contexts).length > 0,
     enforcesAdmins: value.enforce_admins?.enabled === true,
   });
+}
+
+export function readBranchRules(raw: unknown): Reading<BranchRules> {
+  const parsed = z
+    .array(
+      z.object({
+        type: z.string().min(1),
+        parameters: z.unknown().optional(),
+      }),
+    )
+    .safeParse(raw);
+  if (!parsed.success) {
+    return unreadable(
+      "effective branch rules returned a shape we do not recognise",
+    );
+  }
+  if (parsed.data.length === 0)
+    return absent("no active rules apply to this branch");
+  const checks = new Set<string>();
+  let mergeQueue = false;
+  let requiresUpToDateBranch = false;
+  for (const entry of parsed.data) {
+    if (entry.type === "merge_queue") mergeQueue = true;
+    if (entry.type !== "required_status_checks") continue;
+    const parameters = z
+      .object({
+        strict_required_status_checks_policy: z.boolean(),
+        required_status_checks: z.array(
+          z.object({ context: z.string().min(1) }),
+        ),
+      })
+      .safeParse(entry.parameters);
+    if (!parameters.success) {
+      return unreadable(
+        "effective branch rules contain malformed required status checks",
+      );
+    }
+    for (const check of parameters.data.required_status_checks)
+      checks.add(check.context);
+    requiresUpToDateBranch ||=
+      parameters.data.strict_required_status_checks_policy &&
+      parameters.data.required_status_checks.length > 0;
+  }
+  return present({
+    requiredChecks: [...checks].sort(),
+    requiresUpToDateBranch,
+    mergeQueue,
+  });
+}
+
+export function upToDateRequirement(
+  protection: Reading<BranchProtection>,
+  rules: Reading<BranchRules>,
+): Reading<boolean> {
+  if (
+    (protection.state === "present" &&
+      protection.value.requiresUpToDateBranch) ||
+    (rules.state === "present" && rules.value.requiresUpToDateBranch)
+  )
+    return present(true);
+  if (protection.state === "unreadable") return unreadable(protection.reason);
+  if (rules.state === "unreadable") return unreadable(rules.reason);
+  return absent(
+    "no strict required status checks require an up-to-date branch",
+  );
 }
 
 interface RawRuleset {
@@ -170,6 +259,7 @@ export function summariseEnforcement(
         : `${value.requiredChecks.length} via rulesets`,
     )}`,
     `merge queue: ${describe(report.mergeQueue, (value) => (value ? "available" : "not configured"))}`,
+    `up-to-date branch: ${describe(report.upToDateBranch, () => "required")}`,
     `CODEOWNERS: ${describe(report.codeownersEnforced, (value) => (value ? "enforced" : "present, not enforced"))}`,
   ];
   return parts.join(" · ");

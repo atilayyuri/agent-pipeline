@@ -129,6 +129,53 @@ test("builder refreshes setup after commits without retrying stale-setup blocks"
   );
 });
 
+test("builder permits only guarded, scope-preserving base-conflict recovery", async () => {
+  const brief = await readFile(path.join(plugin, "agents/builder.md"), "utf8");
+  assert.match(
+    brief,
+    /Only when `build sync` returns `BLOCKED` with `data.restored: true` and a readable, nonempty `conflicts` list in `data`/,
+  );
+  assert.match(
+    brief,
+    /rerun the same issue, lane nonce, and optional repair PR command once with `--keep-conflicts`/,
+  );
+  assert.match(
+    brief,
+    /Continue only if that command returns `BLOCKED` with `data.kept: true`, `data.restored: false`, and a readable, nonempty `conflicts` list in `data`/,
+  );
+  assert.match(
+    brief,
+    /Resolve only the files the kept `build sync` reports in its `conflicts` list/,
+  );
+  assert.match(
+    brief,
+    /If keeping both sides is not possible without changing the issue's scope or the base change's behaviour, stop and report instead of resolving\./,
+  );
+  assert.match(
+    brief,
+    /Do not edit other files or stage or commit the resolution yourself\./,
+  );
+  assert.match(
+    brief,
+    /run `agent-pipeline build sync --issue <number> --lane-nonce <nonce> \[--pr <repair-pr>\] --continue` once/,
+  );
+  assert.match(brief, /Any nonzero continuation outcome is a stop\./);
+  assert.match(
+    brief,
+    /run `build prepare` and all required `verify commands` again for the new head/,
+  );
+  assert.match(brief, /never reuse pre-sync evidence/);
+  assert.match(
+    brief,
+    /Never use raw Git merge, rebase, staging, commit, abort, or force push to resolve a conflict/,
+  );
+  assert.match(
+    brief,
+    /The only exceptions are .*the guarded base-conflict recovery above/,
+  );
+  assert.doesNotMatch(brief, /a conflict is blocked after a guarded abort/);
+});
+
 for (const skill of [
   "triage",
   "plan-epic",

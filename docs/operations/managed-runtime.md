@@ -448,6 +448,11 @@ Fresh verification evidence is required after the merge.
 `build push` refuses to publish a commit after the trusted base whose author or committer email is not the builder's GitHub noreply address.
 The ship gate removes commit authors from the eligible human approvers, and `build push` never rewrites history, so such a branch could not ship.
 
+If `git push` fails, `build push` reports the push's exit code and credential-redacted stderr without running `ls-remote`.
+A rejection for a missing `workflow` scope explicitly identifies that permission and lists the workflow files changed from the trusted base.
+The pushing credential is not changed or retried automatically.
+A timed-out push reports `UNKNOWN`; a successful push still requires `ls-remote` to confirm the exact remote head.
+
 ### Recovering an unshippable pull request
 
 A human approver can park an in-flight issue with `triage approve --issue <n> --state parked`.

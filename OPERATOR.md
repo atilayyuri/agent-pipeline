@@ -548,7 +548,7 @@ Open an old one only when you disagree with something, or when the pipeline does
 
 **Green CI on an old base is not enough to ship.** `ship check` and `ship enqueue` require the PR head to contain the current base branch head, not merely the PR's recorded base. A stale head is refused with `STALE`, even if its CI and review are green. The supervisor must route a builder through `build sync --issue <number> --lane-nonce <nonce> --pr <number>`, then obtain fresh verification, CI, and independent review on the updated head. Never merge around the refusal or reuse approval from the old head.
 
-The only exception is an active GitHub merge queue on that base branch with required status checks: GitHub tests the merged result before landing it. The pipeline uses the queue path for this exception; declaring `merge.requireQueue` alone is not proof of a queue. An unreadable queue configuration does not grant an exception. The base is checked again before requesting a merge, but only GitHub's strict branch protection or merge queue can enforce freshness atomically against concurrent merges.
+The only exception is an active GitHub merge queue on that base branch with required status checks: GitHub tests the merged result before landing it. The pipeline uses the queue path for this exception; declaring merge.requireQueue alone is not proof of a queue. An unreadable queue configuration does not grant an exception. The base is checked again before requesting a merge, but only GitHub's strict branch protection or merge queue can enforce freshness atomically against concurrent merges.
 
 **An error is never a success.** If an agent reports success on a failed command, it broke the most important rule. Write that down as a decision — don't just correct it.
 
@@ -606,7 +606,7 @@ Read it three ways, not two:
 
 `UNKNOWN` is not `none`. A gate you can't see might still be holding, so never read the third row as the second. Reasoning: [ADR 0007](.decisions/0007-on-an-unprotected-repository-the-pipeline-is-the-only-enforcement.md).
 
-`repository doctor` also reports `enforcement.upToDateBranch` and `enforcement.mergeQueue` as `present`, `absent`, or `unreadable`. The former combines classic strict required status checks with active rules applying to the base branch; the latter reads active branch rules, not merely a repository-wide ruleset listing that may include disabled or unrelated rules. Prefer platform-enforced up-to-date branches or a merge queue so another client cannot bypass the pipeline's freshness check.
+`repository doctor` also reports the enforcement fields `upToDateBranch` and `mergeQueue` as `present`, `absent`, or `unreadable`. The former combines classic strict required status checks with active rules applying to the base branch; the latter reads active branch rules, not merely a repository-wide ruleset listing that may include disabled or unrelated rules. Prefer platform-enforced up-to-date branches or a merge queue so another client cannot bypass the pipeline's freshness check.
 
 ---
 

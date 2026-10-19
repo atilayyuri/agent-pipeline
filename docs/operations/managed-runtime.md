@@ -134,6 +134,16 @@ Include that profile's `credentials.operator` for roleless inspection such as `s
 A global credential entry is never substituted for a missing profile entry.
 No profile token substitutes for Claude or Copilot model-service authentication.
 
+Human-only commands are a separate selection: they use the top-level
+`credentials.operator`, not the selected profile's operator or worker credential.
+Configure its expected human actor and token environment reference as described
+in [the operator instructions](../../OPERATOR.md#run-human-only-verbs-yourself).
+When profiles are configured, a missing human reference or token fails closed
+without consulting the project profile or ambient GitHub authentication.
+The trusted `github.humanApprovers` allowlist and managed-worker command denials
+still apply. Do not supply this human token to the supervisor or workers.
+Legacy unprofiled manual authentication is unchanged.
+
 ### Transient GitHub failures
 
 Safe GitHub reads, including role credential checks, issue and pull request

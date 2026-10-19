@@ -76,12 +76,143 @@ describe("Git authentication purpose", () => {
       result(),
       result(`${sha}\trefs/heads/feature\n`),
     ]);
-    await new GitAdapter(runner, ".").pushBranch("owner/repo", "feature", sha);
+    await new GitAdapter(runner, ".").pushBranch(
+      "owner/repo",
+      "feature",
+      sha,
+      [],
+    );
     expect(runner.requests).toHaveLength(2);
     for (const request of runner.requests) {
       expect(request.githubAuth).toBe(true);
       expect(request.args).toContain("https://github.com/owner/repo.git");
     }
+  });
+
+  it("reports the failed push instead of attempting ls-remote", async () => {
+    const sha = "a".repeat(40);
+    const stderr =
+      "remote: Permission to owner/repo denied.\nfatal: unable to access repository";
+    const runner = new FakeProcessRunner([result("", 128, stderr)]);
+    await expect(
+      new GitAdapter(runner, ".").pushBranch("owner/repo", "feature", sha, []),
+    ).rejects.toMatchObject({
+      outcome: {
+        ok: false,
+        code: "GIT_FAILURE",
+        message: "Git push failed",
+        data: {
+          args: [
+            "push",
+            "--porcelain",
+            "https://github.com/owner/repo.git",
+            `${sha}:refs/heads/feature`,
+          ],
+          exitCode: 128,
+          stderr,
+          timedOut: false,
+          signal: null,
+        },
+      },
+    });
+    expect(runner.requests).toHaveLength(1);
+  });
+
+  it.each([
+    "refusing to allow a Personal Access Token to create or update workflow `.github/workflows/ci.yml` without `workflow` scope",
+    "the token lacks the 'workflow' scope",
+  ])(
+    "explains workflow-scope rejection and names the changed workflows: %s",
+    async (stderr) => {
+      const runner = new FakeProcessRunner([result("", 1, stderr)]);
+      const workflowFiles = [
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yaml",
+      ];
+      await expect(
+        new GitAdapter(runner, ".").pushBranch(
+          "owner/repo",
+          "feature",
+          "a".repeat(40),
+          [...workflowFiles, ".github/README.md", "src/main.ts"],
+        ),
+      ).rejects.toMatchObject({
+        outcome: {
+          code: "GIT_FAILURE",
+          message: `Git push failed: the token lacks the workflow scope required to create or update workflow files: ${workflowFiles.join(", ")}`,
+          data: { exitCode: 1, stderr, workflowFiles },
+        },
+      });
+      expect(runner.requests).toHaveLength(1);
+    },
+  );
+
+  it("does not mistake other workflow failures for a missing token scope", async () => {
+    const runner = new FakeProcessRunner([
+      result("", 1, "remote: workflow validation failed"),
+    ]);
+    await expect(
+      new GitAdapter(runner, ".").pushBranch(
+        "owner/repo",
+        "feature",
+        "a".repeat(40),
+        [".github/workflows/ci.yml"],
+      ),
+    ).rejects.toMatchObject({
+      outcome: { code: "GIT_FAILURE", message: "Git push failed" },
+    });
+    expect(runner.requests).toHaveLength(1);
+  });
+
+  it("reports a timed-out push as unknown without a remote read", async () => {
+    const runner = new FakeProcessRunner([
+      {
+        ...result("", 1, "push interrupted"),
+        timedOut: true,
+        signal: "SIGTERM",
+      },
+    ]);
+    await expect(
+      new GitAdapter(runner, ".").pushBranch(
+        "owner/repo",
+        "feature",
+        "a".repeat(40),
+        [],
+      ),
+    ).rejects.toMatchObject({
+      outcome: {
+        code: "UNKNOWN",
+        data: {
+          exitCode: 1,
+          stderr: "push interrupted",
+          timedOut: true,
+          signal: "SIGTERM",
+        },
+      },
+    });
+    expect(runner.requests).toHaveLength(1);
+  });
+
+  it("rejects a successful push whose remote head does not match", async () => {
+    const runner = new FakeProcessRunner([
+      result(),
+      result(`${"b".repeat(40)}\trefs/heads/feature\n`),
+    ]);
+    await expect(
+      new GitAdapter(runner, ".").pushBranch(
+        "owner/repo",
+        "feature",
+        "a".repeat(40),
+        [],
+      ),
+    ).rejects.toMatchObject({
+      outcome: {
+        code: "GIT_FAILURE",
+        message: "Branch publication could not be confirmed",
+      },
+    });
+    expect(runner.requests).toHaveLength(2);
+    expect(runner.requests[1]?.args?.[0]).toBe("ls-remote");
   });
 
   it("retries a transient ls-remote without replaying its preceding push", async () => {
@@ -92,7 +223,12 @@ describe("Git authentication purpose", () => {
       result("", 1, "TLS handshake timeout"),
       result(`${sha}\trefs/heads/feature\n`),
     ]);
-    await new GitAdapter(runner, ".").pushBranch("owner/repo", "feature", sha);
+    await new GitAdapter(runner, ".").pushBranch(
+      "owner/repo",
+      "feature",
+      sha,
+      [],
+    );
     expect(
       runner.requests.filter((request) => request.args?.[0] === "push"),
     ).toHaveLength(1);

@@ -1582,6 +1582,63 @@ describe("managed dirty builder continuation", () => {
     ).resolves.toMatchObject({ data: { branch } });
   });
 
+  it("returns the push rejection and changed workflow names from build push", async () => {
+    const config = policyConfig({ commands: {} });
+    const fixture = await dirtyLaneFixture("push-workflow-rejection", config);
+    const workflow = ".github/workflows/ci.yml";
+    await mkdir(path.join(fixture.root, ".github", "workflows"), {
+      recursive: true,
+    });
+    await writeFile(path.join(fixture.root, workflow), "name: CI\n");
+    const stderr = `remote: refusing to allow a Personal Access Token to create or update workflow \`${workflow}\` without \`workflow\` scope`;
+    const runner = new RoutingRunner(async (request) =>
+      request.command === "git" && request.args?.[0] === "push"
+        ? result("", 1, stderr)
+        : await fixture.runner.run(request),
+    );
+    const command = async (args: string[]) =>
+      await executeCommand(args, {
+        cwd: fixture.root,
+        runner,
+        clock: { now: () => new Date("2026-09-10T16:10:00.000Z") },
+      });
+    await command([
+      "build",
+      "commit",
+      "--issue",
+      "25",
+      "--lane-nonce",
+      fixture.laneNonce,
+      "--paths",
+      `src/resumed.ts,${workflow}`,
+      "--message",
+      "Add workflow fixture",
+    ]);
+    await expect(
+      command([
+        "build",
+        "push",
+        "--issue",
+        "25",
+        "--lane-nonce",
+        fixture.laneNonce,
+      ]),
+    ).rejects.toMatchObject({
+      outcome: {
+        ok: false,
+        code: "GIT_FAILURE",
+        message: `Git push failed: the token lacks the workflow scope required to create or update workflow files: ${workflow}`,
+        data: { exitCode: 1, stderr, workflowFiles: [workflow] },
+      },
+    });
+    expect(
+      runner.requests.filter((request) => request.args?.[0] === "push"),
+    ).toHaveLength(1);
+    expect(
+      runner.requests.some((request) => request.args?.[0] === "ls-remote"),
+    ).toBe(false);
+  });
+
   function setupConfig(script: string): PipelineConfig {
     return policyConfig({
       commands: {},

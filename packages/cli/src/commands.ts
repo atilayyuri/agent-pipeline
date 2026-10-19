@@ -3260,6 +3260,7 @@ async function commandBuildPush(
     ready.github.repository,
     ready.branch,
     ready.sha,
+    await commandContext.git.changedFiles(ready.policy.commitSha, ready.sha),
   );
   if ((await commandContext.git.headSha()) !== ready.sha) {
     throw new OutcomeError("STALE", "Local head moved during publication");

@@ -966,11 +966,13 @@ export class GitAdapter {
     repository: string,
     branch: string,
     sha: string,
+    files: readonly string[],
   ): Promise<void> {
     const remote = `https://github.com/${repository}.git`;
+    const args = ["push", "--porcelain", remote, `${sha}:refs/heads/${branch}`];
     const result = await this.runner.run({
       command: "git",
-      args: ["push", "--porcelain", remote, `${sha}:refs/heads/${branch}`],
+      args,
       githubAuth: true,
       cwd: this.cwd,
       inheritEnv: [
@@ -985,6 +987,32 @@ export class GitAdapter {
       ],
       timeoutMs: 60_000,
     });
+    if (result.timedOut || result.exitCode !== 0 || result.signal !== null) {
+      const missingWorkflowScope =
+        /\b(?:without|missing|lacks?|requires?)\s+(?:the\s+)?[`'"]?workflow[`'"]?\s+scope\b/i.test(
+          result.stderr,
+        );
+      const workflowFiles = files.filter((file) =>
+        file.startsWith(".github/workflows/"),
+      );
+      const message = result.timedOut
+        ? "Git push timed out; branch publication is unknown"
+        : missingWorkflowScope
+          ? `Git push failed: the token lacks the workflow scope required to create or update workflow files${workflowFiles.length === 0 ? "" : `: ${workflowFiles.join(", ")}`}`
+          : "Git push failed";
+      throw new OutcomeError(
+        result.timedOut ? "UNKNOWN" : "GIT_FAILURE",
+        message,
+        {
+          args,
+          exitCode: result.exitCode,
+          stderr: result.stderr.trim(),
+          timedOut: result.timedOut,
+          signal: result.signal,
+          ...(missingWorkflowScope ? { workflowFiles } : {}),
+        },
+      );
+    }
     const published = await this.execute(
       ["ls-remote", "--exit-code", remote, `refs/heads/${branch}`],
       false,
@@ -992,7 +1020,7 @@ export class GitAdapter {
     );
     if (published.split(/\s+/)[0] !== sha) {
       throw new OutcomeError(
-        result.timedOut ? "UNKNOWN" : "GIT_FAILURE",
+        "GIT_FAILURE",
         "Branch publication could not be confirmed",
       );
     }

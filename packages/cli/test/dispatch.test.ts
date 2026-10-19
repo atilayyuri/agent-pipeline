@@ -639,6 +639,268 @@ describe("credential-aware command dispatch", () => {
     ).toBe(false);
   });
 
+  it.each(["gh-login", "token-env", "strict"] as const)(
+    "approves triage with the human credential independently of the %s project profile",
+    async (source) => {
+      const f = await fixture();
+      await writeFile(
+        f.configFile,
+        JSON.stringify({
+          schemaVersion: 1,
+          orchestrator: "human",
+          credentials: {
+            operator: { actor: "human", tokenEnv: "ROLE_OPERATOR_TOKEN" },
+          },
+          projects: [{ repository: "owner/repo", authProfile: "project" }],
+          authProfiles: {
+            project:
+              source === "strict"
+                ? {
+                    mode: "strict",
+                    credentials: {
+                      operator: {
+                        actor: "builder",
+                        tokenEnv: "ROLE_BUILDER_TOKEN",
+                      },
+                    },
+                  }
+                : {
+                    mode: "shared-login",
+                    actor: "builder",
+                    source,
+                    ...(source === "token-env"
+                      ? { tokenEnv: "ROLE_BUILDER_TOKEN" }
+                      : {}),
+                  },
+          },
+        }),
+      );
+      let labels = ["type:bug", "status:ready-for-human"];
+      const runner = new RoutingRunner(async (request) => {
+        if (request.command === "git") return await f.basicGit(request);
+        const args = request.args ?? [];
+        if (args.includes("repos/owner/repo/issues/9/labels")) {
+          expect(args).toContain("PUT");
+          expect(JSON.parse(request.input!)).toEqual({
+            labels: ["type:bug", "status:ready-for-agent"],
+          });
+          labels = ["type:bug", "status:ready-for-agent"];
+          return result(JSON.stringify(labels));
+        }
+        if (args.includes("repos/owner/repo/issues/9")) {
+          return result(
+            JSON.stringify({
+              number: 9,
+              title: "Fixture issue",
+              body: "Acceptance criteria",
+              state: "open",
+              labels: labels.map((name) => ({ name })),
+            }),
+          );
+        }
+        if (args.some((arg) => arg.includes("/contents/.agent-pipeline.yml"))) {
+          return result(
+            JSON.stringify({
+              type: "file",
+              encoding: "base64",
+              content: Buffer.from(
+                configToYaml(
+                  testConfig({
+                    authentication: {
+                      mode: source === "strict" ? "strict" : "shared-login",
+                    },
+                  }),
+                ),
+              ).toString("base64"),
+              sha: "e".repeat(40),
+            }),
+          );
+        }
+        return f.github(request);
+      });
+      expect(
+        await f.invoke(
+          ["triage", "approve", "--issue", "9", "--state", "ready-for-agent"],
+          runner,
+        ),
+      ).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: {
+          from: "ready-for-human",
+          to: "ready-for-agent",
+          labels: ["type:bug", "status:ready-for-agent"],
+        },
+      });
+      const network = runner.requests.filter(
+        (request) => request.command === "gh",
+      );
+      expect(network.length).toBeGreaterThan(0);
+      for (const request of network) {
+        expect(request.env?.GH_TOKEN).toBe(f.environment.ROLE_OPERATOR_TOKEN);
+        expect(request.env).not.toHaveProperty("ROLE_BUILDER_TOKEN");
+        expect(request.env).not.toHaveProperty("GITHUB_TOKEN");
+        expect(request.args).not.toContain("auth");
+      }
+    },
+  );
+
+  it.each([
+    ["triage", "inspect", "--issue", "9"],
+    ["status", "9"],
+  ])(
+    "keeps the project profile for non-human commands: %j",
+    async (...args) => {
+      const f = await fixture();
+      await writeFile(
+        f.configFile,
+        JSON.stringify({
+          schemaVersion: 1,
+          orchestrator: "human",
+          credentials: {
+            operator: { actor: "human", tokenEnv: "ROLE_OPERATOR_TOKEN" },
+          },
+          projects: [{ repository: "owner/repo", authProfile: "project" }],
+          authProfiles: {
+            project: {
+              mode: "shared-login",
+              actor: "builder",
+              source: "token-env",
+              tokenEnv: "ROLE_BUILDER_TOKEN",
+            },
+          },
+        }),
+      );
+      const runner = new RoutingRunner(async (request) => {
+        if (request.command === "git") return await f.basicGit(request);
+        if (
+          request.args?.some((arg) =>
+            arg.includes("/contents/.agent-pipeline.yml"),
+          )
+        ) {
+          return result(
+            JSON.stringify({
+              type: "file",
+              encoding: "base64",
+              content: Buffer.from(
+                configToYaml(
+                  testConfig({ authentication: { mode: "shared-login" } }),
+                ),
+              ).toString("base64"),
+              sha: "e".repeat(40),
+            }),
+          );
+        }
+        return f.github(request);
+      });
+      expect(await f.invoke(args, runner)).toMatchObject({ ok: true });
+      const network = runner.requests.filter(
+        (request) => request.command === "gh",
+      );
+      expect(network.length).toBeGreaterThan(0);
+      expect(
+        network.every(
+          (request) =>
+            request.env?.GH_TOKEN === f.environment.ROLE_BUILDER_TOKEN &&
+            !Object.hasOwn(request.env ?? {}, "ROLE_OPERATOR_TOKEN"),
+        ),
+      ).toBe(true);
+    },
+  );
+
+  it.each(["missing binding", "missing token", "actor mismatch"] as const)(
+    "refuses human authentication with %s instead of falling back to the project or ambient login",
+    async (failure) => {
+      const f = await fixture();
+      await writeFile(
+        f.configFile,
+        JSON.stringify({
+          schemaVersion: 1,
+          orchestrator: "human",
+          ...(failure === "missing binding"
+            ? {}
+            : {
+                credentials: {
+                  operator: { actor: "human", tokenEnv: "ROLE_OPERATOR_TOKEN" },
+                },
+              }),
+          projects: [{ repository: "owner/repo", authProfile: "project" }],
+          authProfiles: {
+            project: {
+              mode: "shared-login",
+              actor: "builder",
+              source: "gh-login",
+            },
+          },
+        }),
+      );
+      if (failure === "missing token") delete f.environment.ROLE_OPERATOR_TOKEN;
+      const runner = new RoutingRunner((request) => {
+        expect(request.command).toBe("gh");
+        expect(request.args).toEqual(["api", "user"]);
+        expect(request.env?.GH_TOKEN).toBe(f.environment.ROLE_OPERATOR_TOKEN);
+        return result(JSON.stringify({ login: "builder" }));
+      });
+      await expect(
+        f.invoke(
+          ["triage", "approve", "--issue", "9", "--state", "ready-for-agent"],
+          runner,
+        ),
+      ).rejects.toMatchObject({ outcome: { code: "UNAUTHORIZED" } });
+      expect(runner.requests).toHaveLength(
+        failure === "actor mismatch" ? 1 : 0,
+      );
+    },
+  );
+
+  it.each(["builder", "outsider"])(
+    "refuses a correctly authenticated %s who is not a human approver",
+    async (actor) => {
+      const f = await fixture();
+      await writeFile(
+        f.configFile,
+        JSON.stringify({
+          schemaVersion: 1,
+          orchestrator: "human",
+          credentials: {
+            operator: { actor, tokenEnv: "ROLE_OPERATOR_TOKEN" },
+          },
+          projects: [{ repository: "owner/repo", authProfile: "project" }],
+          authProfiles: {
+            project: {
+              mode: "shared-login",
+              actor: "builder",
+              source: "token-env",
+              tokenEnv: "ROLE_BUILDER_TOKEN",
+            },
+          },
+        }),
+      );
+      const runner = new RoutingRunner(async (request) => {
+        if (request.command === "git") return await f.basicGit(request);
+        if (request.args?.join(" ") === "api user")
+          return result(JSON.stringify({ login: actor }));
+        return f.github(request);
+      });
+      await expect(
+        f.invoke(
+          ["triage", "approve", "--issue", "9", "--state", "ready-for-agent"],
+          runner,
+        ),
+      ).rejects.toMatchObject({
+        outcome: {
+          code: "UNAUTHORIZED",
+          message: `${actor} is not configured for the human approver role`,
+        },
+      });
+      expect(
+        runner.requests.some((request) =>
+          request.args?.some((arg) => ["POST", "PUT", "PATCH"].includes(arg)),
+        ),
+      ).toBe(false);
+    },
+  );
+
   it.each([
     ["operate", "run", "--issue", "9"],
     ["agent", "run", "--role", "reviewer", "--pr", "7"],
@@ -954,6 +1216,9 @@ describe("credential-aware command dispatch", () => {
     ],
     ["triage", "approve", "--issue", "9", "--state", "ready-for-agent"],
     ["plan-epic", "approve", "--issue", "9", "--digest", "f".repeat(64)],
+    ["epic", "materialize", "--epic", "9"],
+    ["retry", "reset", "--issue", "9", "--reason", "Human decision"],
+    ["decide", "record"],
     ["release", "authorize", "--pr", "7"],
     ["review", "post", "--pr", "7"],
   ])("denies worker elevation: %j", async (...args) => {

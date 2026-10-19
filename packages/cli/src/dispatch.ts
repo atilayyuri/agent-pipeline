@@ -13,6 +13,7 @@ import {
   createWorkerEnvironment,
   redactCredentialError,
   resolveRepositoryCredential,
+  resolveRoleCredential,
   validateRoleCredential,
   withRoleCredentials,
   type CredentialRole,
@@ -311,6 +312,7 @@ async function dispatchCommandOnce(
 ): Promise<Outcome> {
   const parsed = parseArguments(argv);
   const [group, action] = parsed.positionals;
+  const commandRole = roleFor(parsed);
   const environment = options.environment ?? process.env;
   const managed = environment.AGENT_PIPELINE_ROLE;
   const supervisor =
@@ -331,7 +333,7 @@ async function dispatchCommandOnce(
   ): Promise<RoleCredential | undefined> => {
     const user = (await loaded())?.config;
     const repo =
-      user?.authProfiles === undefined
+      commandRole.human || user?.authProfiles === undefined
         ? ""
         : (targetRepository ?? (await repository(base)));
     const project = user?.projects.find(
@@ -363,14 +365,16 @@ async function dispatchCommandOnce(
     const key = `${repo.toLowerCase()}:${selected}`;
     const existing = credentials.get(key);
     if (existing !== undefined) return existing;
-    const resolved = await resolveRepositoryCredential(
-      selected,
-      user,
-      repo,
-      base,
-      options.cwd,
-      environment,
-    );
+    const resolved = commandRole.human
+      ? resolveRoleCredential(selected, user, environment)
+      : await resolveRepositoryCredential(
+          selected,
+          user,
+          repo,
+          base,
+          options.cwd,
+          environment,
+        );
     credentials.set(key, resolved);
     credentialRepositories.set(resolved, repo);
     return resolved;
@@ -860,7 +864,7 @@ async function dispatchCommandOnce(
       );
     }
 
-    const selected = roleFor(parsed);
+    const selected = commandRole;
     if (managed !== undefined) {
       if (!(pipelineRoles as readonly string[]).includes(managed))
         throw new OutcomeError("UNAUTHORIZED", "Unknown managed worker role");

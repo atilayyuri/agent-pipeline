@@ -856,9 +856,23 @@ describe("real CLI local delivery", () => {
     ).toBe(base);
   }, 90_000);
 
-  it("keeps a conflicting base merge for in-place resolution and completes it as the builder", async () => {
+  it("recovers an aborted base conflict through guarded resolution and verifies both changes", async () => {
     const f = await fixture(
-      {},
+      {
+        commands: {
+          test: {
+            run: [
+              process.execPath,
+              "-e",
+              "require('node:assert/strict').equal(require('node:fs').readFileSync('src/main.txt','utf8'),'remaining lane implementation\\nsibling implementation\\n')",
+            ],
+            required: true,
+            timeoutSeconds: 30,
+            when: "always",
+            paths: ["**"],
+          },
+        },
+      },
       path.resolve("test/fixtures/dispatch-main.mjs"),
     );
     const scope = ["--issue", "9", "--lane-nonce", nonce];
@@ -886,6 +900,23 @@ describe("real CLI local delivery", () => {
       code: "BLOCKED",
       message: "No kept trusted-base merge is in progress",
     });
+    expect(f.cli("build", "sync", ...scope)).toMatchObject({
+      ok: false,
+      code: "BLOCKED",
+      data: {
+        beforeSha: before,
+        baseSha: base,
+        restored: true,
+        conflicts: ["src/main.txt"],
+        remedy:
+          "Run `build sync --keep-conflicts` to resolve the conflict in place, then `build sync --continue`",
+      },
+    });
+    expect(f.git("rev-parse", "HEAD")).toBe(before);
+    expect(f.git("status", "--porcelain")).toBe("");
+    expect(await readFile(path.join(f.repo, "src/main.txt"), "utf8")).toBe(
+      "remaining lane implementation\n",
+    );
     expect(f.cli("build", "sync", ...scope, "--keep-conflicts")).toMatchObject({
       code: "BLOCKED",
       message: "Base merge conflicted; the merge is kept for resolution",
@@ -959,7 +990,15 @@ describe("real CLI local delivery", () => {
     expect(() =>
       f.git("rev-parse", "--verify", "--quiet", "MERGE_HEAD"),
     ).toThrow();
-    expect(f.cli("verify", "commands", ...scope)).toMatchObject({ ok: true });
+    expect(f.cli("build", "prepare", ...scope)).toMatchObject({ ok: true });
+    const verified = f.cli("verify", "commands", ...scope);
+    expect(verified, JSON.stringify(verified)).toMatchObject({
+      ok: true,
+      code: "OK",
+      data: {
+        evidence: { sha: merged, policySha: base },
+      },
+    });
     expect(f.cli("build", "push", ...scope)).toMatchObject({ ok: true });
   }, 90_000);
 

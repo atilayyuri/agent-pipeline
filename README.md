@@ -181,6 +181,8 @@ Suppose issue `#123` requests an API endpoint and React screen.
 
 If another commit is pushed at step 5 or 6, the old evidence and verdicts become stale and cannot authorize the new code.
 
+If `build sync` reports a conflict and confirms a clean restoration, the builder retries once with `--keep-conflicts`, resolves only the reported conflicted files while preserving both changes, and completes the merge with `--continue`. It then prepares the new head and reruns required verification without reusing old evidence. A resolution that would expand the issue's scope or alter the base change's behaviour stops for the operator instead; raw Git merge, rebase, and force push are never permitted.
+
 ## What it does not do
 
 - It does not make an unconfigured repository autonomous.

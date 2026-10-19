@@ -289,14 +289,18 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
       dependencies,
     );
     expect(report.workerCount).toBe(0);
-    expect(report.lanes).toEqual(
+    expect(
+      report.lanes.map(({ elapsedMs, ...lane }) => {
+        expect(elapsedMs).toBeGreaterThanOrEqual(0);
+        return lane;
+      }),
+    ).toEqual(
       [1, 2, 3].map((issue) => ({
         issue,
         status: "parked",
         reason: "cancelled",
         next: null,
         steps: 0,
-        elapsedMs: expect.any(Number),
         workers: [],
         worktrees: [],
       })),

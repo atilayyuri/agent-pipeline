@@ -68,6 +68,7 @@ export const workerEnvironmentNames = [
   "CLAUDE_CODE_OAUTH_TOKEN",
   "CLAUDE_CONFIG_DIR",
   "COPILOT_HOME",
+  "COPILOT_TASK_WAIT_TIMEOUT_SECONDS",
 ] as const;
 
 const ambientTokenNames = [

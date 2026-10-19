@@ -11,6 +11,7 @@ import type { ProcessRequest } from "../src/process.js";
 import { NodeProcessRunner } from "../src/process.js";
 import * as scheduler from "../src/scheduler.js";
 import type { PreparedReading } from "../src/required-reading.js";
+import type { RuntimeWorkerRequest } from "../src/runtime.js";
 import {
   parseUserConfigText,
   type CredentialRole,
@@ -278,7 +279,7 @@ describe("credential-aware command dispatch", () => {
     let reading: PreparedReading | undefined;
     vi.spyOn(scheduler, "runAgentStage").mockImplementation(
       async (_options, dependencies) => {
-        reading = await dependencies.prepareReading!({
+        const request: RuntimeWorkerRequest = {
           runtime: "claude",
           role: "reviewer",
           issue: 9,
@@ -288,7 +289,9 @@ describe("credential-aware command dispatch", () => {
           stageDirectory: stage,
           laneNonce: nonce,
           timeoutMs: 5_000,
-        });
+        };
+        await dependencies.workerConfig!(request);
+        reading = await dependencies.prepareReading!(request);
         throw new OutcomeError(
           "BLOCKED",
           "Fixture stopped after required reading",
@@ -318,10 +321,109 @@ describe("credential-aware command dispatch", () => {
       expect(
         runner.requests.some((request) => request.args?.includes("POST")),
       ).toBe(false);
+      expect(
+        runner.requests.filter(
+          (request) =>
+            request.args?.at(-1) ===
+            `repos/owner/repo/contents/.agent-pipeline.yml?ref=${baseSha}`,
+        ),
+      ).toHaveLength(1);
     } finally {
       await chmod(path.join(stage, "reading"), 0o700);
     }
   });
+
+  it.each(["builder", "reviewer"] as const)(
+    "sizes %s worker waits from trusted policy, not the working adapter",
+    async (role) => {
+      const f = await fixture();
+      const config = testConfig({
+        commands: {
+          validate: {
+            run: ["pnpm", "validate"],
+            timeoutSeconds: 1_200,
+            required: true,
+            when: "always",
+            paths: ["**"],
+          },
+        },
+        worktreeSetup: {
+          run: ["pnpm", "install"],
+          paths: ["package.json"],
+          timeoutSeconds: 1_500,
+        },
+      });
+      await writeFile(
+        path.join(f.repo, ".agent-pipeline.yml"),
+        "untrusted: true\n",
+      );
+      const runner = new RoutingRunner(async (request) => {
+        if (request.command === "git") return await f.basicGit(request);
+        const endpoint = request.args?.at(-1) ?? "";
+        if (
+          endpoint ===
+          `repos/owner/repo/contents/.agent-pipeline.yml?ref=${baseSha}`
+        ) {
+          expect(request.env?.GH_TOKEN).toBe(
+            f.environment[`ROLE_${role.toUpperCase()}_TOKEN`],
+          );
+          return result(
+            JSON.stringify({
+              type: "file",
+              encoding: "base64",
+              content: Buffer.from(configToYaml(config)).toString("base64"),
+              sha: "e".repeat(40),
+            }),
+          );
+        }
+        return f.github(request);
+      });
+      vi.spyOn(scheduler, "runAgentStage").mockImplementation(
+        async (_options, dependencies) => {
+          const trusted = await dependencies.workerConfig!({
+            runtime: "copilot",
+            role,
+            issue: 9,
+            ...(role === "reviewer" ? { pr: 7, headSha } : {}),
+            cwd: f.repo,
+            stageDirectory: path.join(f.root, "stage"),
+            laneNonce: nonce,
+            timeoutMs: 1_800_000,
+          });
+          expect(trusted.commands.validate?.timeoutSeconds).toBe(1_200);
+          expect(trusted.worktreeSetup?.timeoutSeconds).toBe(1_500);
+          throw new OutcomeError(
+            "BLOCKED",
+            "Fixture inspected worker timeouts",
+          );
+        },
+      );
+      await expect(
+        f.invoke(
+          [
+            "agent",
+            "run",
+            "--role",
+            role,
+            ...(role === "reviewer" ? ["--pr", "7"] : ["--issue", "9"]),
+          ],
+          runner,
+        ),
+      ).rejects.toMatchObject({
+        outcome: {
+          code: "BLOCKED",
+          message: "Fixture inspected worker timeouts",
+        },
+      });
+      expect(
+        runner.requests.some(
+          (request) =>
+            request.args?.at(-1) ===
+            `repos/owner/repo/contents/.agent-pipeline.yml?ref=${headSha}`,
+        ),
+      ).toBe(false);
+    },
+  );
 
   it("refuses a shared profile when trusted policy is strict even if local policy opts in", async () => {
     const f = await fixture();

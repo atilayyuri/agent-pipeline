@@ -286,6 +286,7 @@ Now there's a real GitHub issue with acceptance criteria someone could actually 
 The launcher delegates to the CLI supervisor.
 It derives the next role from GitHub state, starts the appropriate credential-scoped worker, renews active claims, and reports each lane as completed or parked.
 Independent lanes can run concurrently within an explicit bound; a stalled lane does not cancel the others.
+Copilot workers automatically set `COPILOT_TASK_WAIT_TIMEOUT_SECONDS` to at least the longest trusted verification/setup timeout plus 60 seconds (with a 600-second floor), capped by the worker timeout. An operator-provided larger value is preserved only within that cap. Builders must wait for the final verification outcome; a background-task wait timeout fails execution even if the worker exits zero after committing.
 
 Each lane also has two GitHub-backed retry budgets: **3 repair rounds** (one
 per trusted reviewer `request-changes` verdict, including epic child ranges)

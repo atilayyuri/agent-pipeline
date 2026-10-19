@@ -1439,7 +1439,10 @@ async function runLane(
         report.workers.push(worker);
         report.steps += 1;
         const failed =
-          worker.cancelled || worker.timedOut || worker.exitCode !== 0;
+          worker.cancelled ||
+          worker.timedOut ||
+          worker.exitCode !== 0 ||
+          worker.stopReason !== undefined;
         const machineryFailure =
           deadline.signal.aborted ||
           (renewalFailure !== undefined && machineryOutcome(renewalFailure)) ||
@@ -1483,7 +1486,7 @@ async function runLane(
           };
           return report;
         }
-        if (worker.cancelled || worker.timedOut || worker.exitCode !== 0) {
+        if (failed) {
           if (worker.stopReason !== undefined) report.error = worker.stopReason;
           report.reason = deadline.signal.aborted
             ? "lane-timeout"

@@ -8,7 +8,10 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import type { PipelineConfig } from "./config.js";
 import { discoverBundledRoot, moduleDirectory } from "./bundled.js";
 import { OutcomeError, type OutcomeCode } from "./outcome.js";
 import {
@@ -132,6 +135,9 @@ function epicStageInstructions(request: RuntimeWorkerRequest): string[] {
 
 export interface RuntimeDependencies {
   runner: ProcessRunner;
+  workerConfig?: (
+    request: RuntimeWorkerRequest,
+  ) => Promise<Pick<PipelineConfig, "commands" | "worktreeSetup">>;
   prepareReading?: (
     request: RuntimeWorkerRequest,
   ) => Promise<PreparedReading | undefined>;
@@ -425,6 +431,57 @@ function usageFromOutput(text: string): WorkerUsage | undefined {
   return undefined;
 }
 
+async function hasPendingBackgroundTask(
+  file: string,
+  tail: string,
+): Promise<boolean> {
+  const pending = (line: string) => {
+    let event: unknown;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      return (
+        /\bwarn(?:ing)?\b.*background_task_wait_timeout/i.test(line) ||
+        line.includes("giving up on the wait with work still pending")
+      );
+    }
+    return (
+      record(event) &&
+      event.type === "session.warning" &&
+      (line.includes("background_task_wait_timeout") ||
+        line.includes("giving up on the wait with work still pending"))
+    );
+  };
+  const truncated = Buffer.byteLength(tail) >= 64 * 1024;
+  const tailLines = tail.split("\n");
+  // A retained tail can start inside a JSON string rather than at an event.
+  if (truncated) tailLines.shift();
+  if (tailLines.some(pending)) return true;
+  if (!truncated) return false;
+  try {
+    const input = createReadStream(file);
+    const lines = createInterface({
+      input,
+      crlfDelay: Infinity,
+    });
+    try {
+      for await (const line of lines) {
+        if (pending(line)) return true;
+      }
+    } finally {
+      lines.close();
+      input.destroy();
+    }
+  } catch (error) {
+    throw new OutcomeError(
+      "COMMAND_FAILED",
+      "Managed runtime output could not be inspected for pending background tasks",
+      { file, error: error instanceof Error ? error.message : String(error) },
+    );
+  }
+  return false;
+}
+
 export async function runRuntimeWorker(
   request: RuntimeWorkerRequest,
   dependencies: RuntimeDependencies,
@@ -518,6 +575,27 @@ export async function runRuntimeWorker(
       }),
   ]);
   const environment = await dependencies.workerEnvironment(request.role);
+  const config = await dependencies.workerConfig?.(request);
+  const verificationTimeoutSeconds = Math.max(
+    0,
+    ...Object.values(config?.commands ?? {}).map(
+      (command) => command.timeoutSeconds,
+    ),
+  );
+  const commandTimeoutSeconds = Math.max(
+    verificationTimeoutSeconds,
+    config?.worktreeSetup?.timeoutSeconds ?? 0,
+  );
+  const backgroundWaitSeconds = Math.min(
+    Math.floor(request.timeoutMs / 1_000),
+    Math.max(
+      600,
+      commandTimeoutSeconds + 60,
+      /^\d+$/.test(environment.COPILOT_TASK_WAIT_TIMEOUT_SECONDS ?? "")
+        ? Number(environment.COPILOT_TASK_WAIT_TIMEOUT_SECONDS)
+        : 0,
+    ),
+  );
   if (
     environment.GH_TOKEN !== undefined ||
     environment.GITHUB_TOKEN !== undefined
@@ -547,6 +625,11 @@ export async function runRuntimeWorker(
           `Exact review objects and evidence are isolated at ${request.review.directory}. The worktree starts at the trusted base and is not the builder's checkout.`,
         ]),
     ...epicStageInstructions(request),
+    ...(request.role !== "builder"
+      ? []
+      : [
+          `The adapter's longest verification command timeout is ${verificationTimeoutSeconds} seconds. Wait for verify commands with a shell wait of at least ${verificationTimeoutSeconds} seconds where supported; if the shell tool caps that wait, continue waiting on the same running command until its final outcome. Never end your turn while verification is still running.`,
+        ]),
     `Managed lane nonce: ${request.laneNonce}.`,
     ...(request.namespace === undefined
       ? []
@@ -760,6 +843,9 @@ export async function runRuntimeWorker(
       COPILOT_ALLOW_ALL_PATHS: undefined,
       COPILOT_ALLOW_ALL_URLS: undefined,
       COPILOT_ASSISTED_APPROVAL: undefined,
+      ...(request.runtime === "copilot"
+        ? { COPILOT_TASK_WAIT_TIMEOUT_SECONDS: String(backgroundWaitSeconds) }
+        : {}),
       CI: "1",
     },
     inheritEnv: [],
@@ -847,6 +933,23 @@ export async function runRuntimeWorker(
         code: "COMMAND_FAILED",
         message: "Managed worker exited with a nonzero status",
         data: { exitCode: result?.exitCode },
+      };
+    } else if (
+      request.runtime === "copilot" &&
+      (
+        await Promise.all([
+          hasPendingBackgroundTask(stdoutFile, result.stdout),
+          hasPendingBackgroundTask(stderrFile, result.stderr),
+        ])
+      ).some(Boolean)
+    ) {
+      stopReason = {
+        code: "COMMAND_FAILED",
+        message: "Managed worker ended with a background task still pending",
+        data: {
+          reason: "BACKGROUND_TASK_PENDING",
+          warning: "background_task_wait_timeout",
+        },
       };
     }
   }

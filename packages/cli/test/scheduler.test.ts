@@ -36,6 +36,7 @@ async function fixture(
     push?: boolean;
     barrier?: number;
     cancelDelay?: number;
+    backgroundPending?: number;
   } = {},
 ) {
   const root = await workspace("scheduler");
@@ -86,6 +87,9 @@ const begin = () => setTimeout(() => {
     .filter(event => event.event === 'start' && event.issue === issue).length;
   if(issue!==${options.noProgress ?? -1} || attempts > ${options.progressAfter ?? Number.MAX_SAFE_INTEGER}) writeFileSync(${JSON.stringify(path.join(root, ".git"))}+'/'+issue+'-'+role, 'done');
   record('end');
+  if (issue === ${options.backgroundPending ?? -1}) console.log(JSON.stringify({
+    type:'session.warning', data:{warningType:'background_task_wait_timeout'}
+  }));
   process.exit(issue===${options.fail ?? -1}?1:0);
 },${options.delay ?? 120});
 if (${options.barrier ?? 0} > 1) {
@@ -1542,6 +1546,34 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     expect(result.observation.workers[0]?.outputFile).toMatch(
       /runtime-output\.json$/,
     );
+  });
+
+  it("fails a committed Copilot stage that leaves a background task pending", async () => {
+    const { dependencies } = await fixture({ commit: 1, backgroundPending: 1 });
+    const stages: RetryStageUpdate[] = [];
+    dependencies.retryStage = async (stage) => {
+      stages.push(stage);
+    };
+    const report = await runAgentStage(
+      { role: "builder", issue: 1, runtime: "copilot" },
+      dependencies,
+    );
+    expect(report).toMatchObject({
+      execution: "failed",
+      delivery: "not-asserted",
+      observation: {
+        reason: "worker-failed",
+        error: {
+          code: "COMMAND_FAILED",
+          data: { reason: "BACKGROUND_TASK_PENDING" },
+        },
+        workers: [{ exitCode: 0, failure: "COMMAND_FAILED" }],
+      },
+    });
+    expect(stages.at(-1)).toMatchObject({
+      status: "machinery-failed",
+      code: "COMMAND_FAILED",
+    });
   });
 
   it("records an observed pull request as isolated-stage delivery without a local commit", async () => {

@@ -704,6 +704,7 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
       AGENT_PIPELINE_CONFIG_HOME: "/fixture/pipeline-config",
       CLAUDE_CODE_OAUTH_TOKEN: "dummy-claude-service-auth",
       COPILOT_GITHUB_TOKEN: "dummy-human-copilot-token",
+      COPILOT_TASK_WAIT_TIMEOUT_SECONDS: "960",
       NODE_OPTIONS: "--require /untrusted/hook.js",
       GIT_CONFIG_GLOBAL: "/human/gitconfig",
       SSH_AUTH_SOCK: "/human/ssh",
@@ -713,6 +714,7 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
       AGENT_PIPELINE_CONFIG_HOME: "/fixture/pipeline-config",
       PIPELINE_BUILDER_TOKEN: environment.PIPELINE_BUILDER_TOKEN,
       CLAUDE_CODE_OAUTH_TOKEN: "dummy-claude-service-auth",
+      COPILOT_TASK_WAIT_TIMEOUT_SECONDS: "960",
       HOME: "/fixture/home",
     });
     expect(
@@ -755,6 +757,7 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
         AGENT_PIPELINE_LANE_NONCE: "lane-nonce",
         AGENT_PIPELINE_WORKTREE: "/worktrees/lane",
         AGENT_PIPELINE_BUNDLE_ROOT: "/bundle",
+        COPILOT_TASK_WAIT_TIMEOUT_SECONDS: "1260",
       },
       inheritEnv: ["GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN"],
     });
@@ -764,6 +767,7 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
       AGENT_PIPELINE_LANE_NONCE: "lane-nonce",
       AGENT_PIPELINE_WORKTREE: "/worktrees/lane",
       AGENT_PIPELINE_BUNDLE_ROOT: "/bundle",
+      COPILOT_TASK_WAIT_TIMEOUT_SECONDS: "1260",
       PIPELINE_BUILDER_TOKEN: environment.PIPELINE_BUILDER_TOKEN,
     });
     expect(base.requests[0]?.env?.GH_TOKEN).toBeUndefined();

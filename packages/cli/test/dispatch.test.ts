@@ -835,7 +835,8 @@ describe("credential-aware command dispatch", () => {
         }),
       );
       if (failure === "missing token") delete f.environment.ROLE_OPERATOR_TOKEN;
-      const runner = new RoutingRunner((request) => {
+      const runner = new RoutingRunner(async (request) => {
+        if (request.command === "git") return await f.basicGit(request);
         expect(request.command).toBe("gh");
         expect(request.args).toEqual(["api", "user"]);
         expect(request.env?.GH_TOKEN).toBe(f.environment.ROLE_OPERATOR_TOKEN);
@@ -847,9 +848,10 @@ describe("credential-aware command dispatch", () => {
           runner,
         ),
       ).rejects.toMatchObject({ outcome: { code: "UNAUTHORIZED" } });
-      expect(runner.requests).toHaveLength(
-        failure === "actor mismatch" ? 1 : 0,
-      );
+      expect(
+        runner.requests.filter((request) => request.command === "gh"),
+      ).toHaveLength(failure === "actor mismatch" ? 1 : 0);
+      if (failure !== "actor mismatch") expect(runner.requests).toEqual([]);
     },
   );
 

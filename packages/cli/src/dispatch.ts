@@ -798,13 +798,15 @@ async function dispatchCommandOnce(
             "UNAUTHORIZED",
             "Managed workers cannot recover supervisor locks",
           );
-        await recoverManagedLane(
+        const recovery = await recoverManagedLane(
           issue,
           await schedulerDependencies(undefined, "recover"),
         );
         return success(
-          "Abandoned local lane lock recovered; no worker was launched",
-          { issue },
+          recovery.lock === "recovered"
+            ? "Abandoned local lane lock recovered; no worker was launched"
+            : "No local lane lock is held; no worker was launched",
+          { issue, ...recovery },
         );
       }
       rejectUnknownOptions(parsed, [
@@ -851,6 +853,23 @@ async function dispatchCommandOnce(
       const parked = report.lanes.filter(
         (lane) => lane.status === "parked",
       ).length;
+      const missingWorktree = report.lanes.find((lane) => {
+        const error = lane.error;
+        return (
+          error?.code === "NOT_FOUND" &&
+          error.data !== null &&
+          typeof error.data === "object" &&
+          "kind" in error.data &&
+          error.data.kind === "missing-lane-worktree"
+        );
+      });
+      if (missingWorktree?.error !== undefined) {
+        return new OutcomeError(
+          "NOT_FOUND",
+          missingWorktree.error.message,
+          report,
+        ).outcome;
+      }
       return success(
         `Supervisor scan completed: ${failures} lane failures, ${parked} parked; inspect individual lane outcomes`,
         {

@@ -158,6 +158,10 @@ has started, re-reading routing and retaining the overall lane deadline. It does
 not restart a stage once a worker started, when claim release is unconfirmed,
 or when an operator gate blocks the lane. Stage retries appear in the same JSON
 retry report and do not bypass durable retry budgets or human gates.
+Operator cancellation before a lane starts or during retry backoff returns a
+`cancelled` lane report rather than discarding the supervisor's reports. Reports
+retain any previous failure and claim-release diagnostics, including for active
+lanes when additional issues are queued.
 
 ### Legacy strict configuration
 

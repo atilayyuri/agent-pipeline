@@ -280,6 +280,174 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     },
   );
 
+  it("returns cancelled reports for every lane when already aborted", async () => {
+    const { dependencies, calls } = await fixture();
+    const operator = new AbortController();
+    operator.abort();
+    const report = await operateRun(
+      { issues: [1, 2, 3], runtime: "claude", signal: operator.signal },
+      dependencies,
+    );
+    expect(report.workerCount).toBe(0);
+    expect(report.lanes).toEqual(
+      [1, 2, 3].map((issue) => ({
+        issue,
+        status: "parked",
+        reason: "cancelled",
+        next: null,
+        steps: 0,
+        elapsedMs: expect.any(Number),
+        workers: [],
+        worktrees: [],
+      })),
+    );
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each(["OK", "UNAUTHORIZED"] as const)(
+    "keeps active and queued lane reports on cancellation, including %s claim release",
+    async (claimRelease) => {
+      const { dependencies, log, calls } = await fixture({ delay: 30_000 });
+      const operator = new AbortController();
+      const execute = dependencies.execute;
+      dependencies.execute = async (argv, scope) => {
+        if (
+          argv[0] === "claim" &&
+          argv[1] === "renew" &&
+          existsSync(log) &&
+          readFileSync(log, "utf8").includes('"event":"start"')
+        )
+          operator.abort();
+        const outcome = await execute(argv, scope);
+        return argv[0] === "claim" &&
+          argv[1] === "release" &&
+          claimRelease !== "OK"
+          ? new OutcomeError(claimRelease, "release denied").outcome
+          : outcome;
+      };
+      const report = await operateRun(
+        {
+          issues: [1, 2, 3],
+          concurrency: 1,
+          runtime: "claude",
+          signal: operator.signal,
+        },
+        dependencies,
+      );
+      expect(report.workerCount).toBe(1);
+      expect(report.lanes.map((lane) => [lane.issue, lane.reason])).toEqual([
+        [1, "cancelled"],
+        [2, "cancelled"],
+        [3, "cancelled"],
+      ]);
+      expect(report.lanes[0]).toMatchObject({
+        status: "parked",
+        claimRelease,
+        steps: 1,
+        workers: [
+          {
+            started: true,
+            cancelled: true,
+            stopReason: { code: "CANCELLED" },
+          },
+        ],
+        error: { code: "CANCELLED" },
+      });
+      for (const lane of report.lanes.slice(1)) {
+        expect(lane).toMatchObject({
+          status: "parked",
+          steps: 0,
+          workers: [],
+          worktrees: [],
+        });
+        expect(lane.claimRelease).toBeUndefined();
+      }
+      expect(
+        calls.filter(
+          (call) => call.argv[0] === "claim" && call.argv[1] === "release",
+        ),
+      ).toHaveLength(1);
+      expect(
+        calls.every(
+          (call) => !call.argv.includes("2") && !call.argv.includes("3"),
+        ),
+      ).toBe(true);
+    },
+  );
+
+  it("cancels retry backoff without losing the failed lane's diagnostics", async () => {
+    const { dependencies, calls } = await fixture();
+    const operator = new AbortController();
+    const execute = dependencies.execute;
+    let acquired = false;
+    let failures = 0;
+    dependencies.execute = (argv, scope) => {
+      if (argv[0] === "claim" && argv[1] === "acquire") acquired = true;
+      if (argv[0] === "operate" && acquired) {
+        failures += 1;
+        return Promise.resolve(
+          new OutcomeError("TRANSIENT", "offline before worker", {
+            diagnostic: "connection reset",
+          }).outcome,
+        );
+      }
+      return execute(argv, scope);
+    };
+    const listen = operator.signal.addEventListener.bind(operator.signal);
+    const backoff = vi
+      .spyOn(operator.signal, "addEventListener")
+      .mockImplementationOnce((...args) => {
+        listen(...args);
+        operator.abort();
+      });
+    try {
+      const outcome = await withRetryReporting(async () =>
+        success(
+          "scheduled",
+          await operateRun(
+            { issues: [1, 2], runtime: "claude", signal: operator.signal },
+            dependencies,
+          ),
+        ),
+      );
+      expect(backoff).toHaveBeenCalledOnce();
+      expect(failures).toBe(1);
+      expect(outcome.data?.workerCount).toBe(0);
+      expect(outcome.data?.lanes[0]).toMatchObject({
+        issue: 1,
+        status: "parked",
+        reason: "cancelled",
+        next: "builder",
+        workers: [],
+        claimRelease: "OK",
+        error: {
+          code: "TRANSIENT",
+          message: "offline before worker",
+          data: { diagnostic: "connection reset" },
+        },
+      });
+      expect(outcome.data?.lanes[0]?.worktrees).toHaveLength(1);
+      expect(outcome.data?.lanes[1]).toMatchObject({
+        issue: 2,
+        status: "parked",
+        reason: "cancelled",
+        workers: [],
+        worktrees: [],
+      });
+      expect(outcome.retries).toMatchObject({
+        count: 1,
+        attempts: [{ operation: "Supervisor pre-worker stage", attempt: 2 }],
+      });
+      expect(
+        calls.filter(
+          (call) => call.argv[0] === "claim" && call.argv[1] === "release",
+        ),
+      ).toHaveLength(1);
+    } finally {
+      backoff.mockRestore();
+    }
+  });
+
   it("does not restart a stage after a worker has started", async () => {
     const { dependencies, log } = await fixture();
     const execute = dependencies.execute;

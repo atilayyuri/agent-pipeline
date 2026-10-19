@@ -1750,6 +1750,24 @@ async function runLaneWithRetries(
       options.signal,
     );
   } catch (error) {
+    if (
+      options.signal?.aborted &&
+      error instanceof OutcomeError &&
+      error.outcome.code === "COMMAND_FAILED"
+    ) {
+      return {
+        ...(lastReport ?? {
+          issue,
+          status: "parked" as const,
+          next: null,
+          steps: 0,
+          workers: [],
+          worktrees: [],
+        }),
+        reason: "cancelled",
+        elapsedMs: Math.round(performance.now() - started),
+      };
+    }
     if (error !== lastFailure || lastReport === undefined) throw error;
     return {
       ...lastReport,

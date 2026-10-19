@@ -128,7 +128,7 @@ describe("bounded transient retries", () => {
         );
         return success("retried");
       }),
-      withRetryReporting(async () => success("clean")),
+      withRetryReporting(() => Promise.resolve(success("clean"))),
     ]);
     expect(retried.retries?.count).toBe(1);
     expect(clean.retries?.count).toBe(0);

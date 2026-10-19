@@ -1348,6 +1348,57 @@ describe("registered supervisor and installation commands", () => {
     });
   });
 
+  it.each([
+    {
+      argv: ["operate", "run", "--issue", "9"],
+      code: "NOT_FOUND",
+    },
+    {
+      argv: ["agent", "run", "--role", "builder", "--issue", "9"],
+      code: "COMMAND_FAILED",
+    },
+  ])(
+    "reports a missing lane checkout through $argv",
+    async ({ argv, code }) => {
+      const f = await fixture(["builder"]);
+      const state = path.join(f.repo, ".git/agent-pipeline");
+      const worktree = path.join(state, "worktrees/issue-9");
+      await mkdir(path.join(state, "lanes"), { recursive: true });
+      await writeFile(
+        path.join(state, "lanes/9.json"),
+        JSON.stringify({
+          version: 1,
+          repository: "owner/repo",
+          issue: 9,
+          nonce,
+          branch: `agent-pipeline/issue-9-${nonce.slice(0, 8)}`,
+          worktree,
+          baseSha,
+        }),
+      );
+      const runner = new RoutingRunner(async (request) => {
+        expect(["git", "gh"]).toContain(request.command);
+        return request.command === "git"
+          ? await f.basicGit(request)
+          : f.github(request);
+      });
+      expect(await f.invoke(argv, runner)).toMatchObject({
+        ok: false,
+        code,
+        message: expect.stringContaining(worktree) as unknown,
+        data: { workerCount: 0 },
+      });
+      await expect(
+        f.invoke(["operate", "recover", "--issue", "9"], runner),
+      ).rejects.toMatchObject({
+        outcome: {
+          code: "NOT_FOUND",
+          message: expect.stringContaining(worktree) as unknown,
+        },
+      });
+    },
+  );
+
   it("reports Copilot credit limits explicitly as per-worker rather than aggregate", async () => {
     const f = await fixture(["builder"]);
     const runner = new RoutingRunner(async (request) =>
@@ -1739,6 +1790,22 @@ describe("registered supervisor and installation commands", () => {
       await f.invoke(["operate", "recover", "--issue", "9"], runner),
     ).toMatchObject({ ok: true, data: { issue: 9 } });
     expect(await readdir(path.dirname(lock))).toEqual([]);
+  });
+
+  it("reports an absent local lock without claiming it was recovered", async () => {
+    const f = await fixture([]);
+    const runner = new RoutingRunner(async (request) => {
+      expect(request.command).toBe("git");
+      return await f.basicGit(request);
+    });
+    expect(
+      await f.invoke(["operate", "recover", "--issue", "9"], runner),
+    ).toMatchObject({
+      ok: true,
+      message: "No local lane lock is held; no worker was launched",
+      data: { issue: 9, lock: "not-held" },
+    });
+    expect(await readdir(path.join(f.repo, ".git"))).toEqual([]);
   });
 
   it("preserves an abandoned lock when the authenticated claim check cannot run", async () => {

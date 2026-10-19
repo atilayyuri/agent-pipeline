@@ -673,6 +673,74 @@ async function releaseLock(directory: string, lock: LaneLock): Promise<void> {
   await rmdir(directory);
 }
 
+async function readLaneMetadata(
+  dependencies: SchedulerDependencies,
+  context: RepositoryContext,
+  issue: number,
+): Promise<LaneMetadata | undefined> {
+  const directory = path.join(context.directory, "lanes");
+  let existing: unknown;
+  try {
+    const info = await lstat(directory);
+    if (!info.isDirectory() || info.isSymbolicLink()) {
+      throw new OutcomeError(
+        "CONFLICT",
+        "Managed lane state directory is not a real directory",
+      );
+    }
+    existing = await readJson(path.join(directory, `${issue}.json`));
+  } catch (error) {
+    if (missing(error)) return undefined;
+    throw error;
+  }
+  const worktree = path.join(context.directory, "worktrees", `issue-${issue}`);
+  if (!matchesLaneMetadata(existing, dependencies.repo, issue, worktree)) {
+    throw new OutcomeError(
+      "CONFLICT",
+      "Existing lane metadata does not match this managed issue",
+    );
+  }
+  return existing;
+}
+
+async function checkLaneWorktree(
+  context: RepositoryContext,
+  metadata: LaneMetadata,
+): Promise<void> {
+  const worktree = metadata.worktree;
+  try {
+    for (const directory of [path.dirname(worktree), worktree]) {
+      const info = await lstat(directory);
+      if (!info.isDirectory() || info.isSymbolicLink()) {
+        throw new OutcomeError(
+          "CONFLICT",
+          "Existing managed worktree is linked elsewhere or is not a directory",
+        );
+      }
+    }
+    if ((await realpath(worktree)) !== worktree) {
+      throw new OutcomeError(
+        "CONFLICT",
+        "Existing managed worktree is linked elsewhere",
+      );
+    }
+  } catch (error) {
+    if (!missing(error)) throw error;
+    const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+    const argv = ["git", "worktree", "add", "--", worktree, metadata.branch];
+    throw new OutcomeError(
+      "NOT_FOUND",
+      `Managed lane worktree is missing: ${worktree}. Recovery does not recreate checkouts automatically. With the supervisor stopped and no live claim, restore the existing lane branch from ${context.cwd}: ${argv.map(quote).join(" ")}. If Git reports a stale worktree registration, follow OPERATOR.md before retrying; do not force checkout or delete the lane branch.`,
+      {
+        kind: "missing-lane-worktree",
+        worktree,
+        branch: metadata.branch,
+        recovery: { cwd: context.cwd, argv },
+      },
+    );
+  }
+}
+
 async function laneWorktree(
   dependencies: SchedulerDependencies,
   context: RepositoryContext,
@@ -683,27 +751,13 @@ async function laneWorktree(
     role === "reviewer" || role === "shipper" || role === "ci-healer";
   await ensureDirectory(path.join(context.directory, "lanes"));
   await ensureDirectory(path.join(context.directory, "worktrees"));
-  const file = path.join(context.directory, "lanes", `${route.issue}.json`);
   const worktree = path.join(
     context.directory,
     "worktrees",
     `issue-${route.issue}`,
   );
-  let existing: unknown;
-  try {
-    existing = await readJson(file);
-  } catch (error) {
-    if (!missing(error)) throw error;
-  }
+  const existing = await readLaneMetadata(dependencies, context, route.issue);
   if (existing !== undefined) {
-    if (
-      !matchesLaneMetadata(existing, dependencies.repo, route.issue, worktree)
-    ) {
-      throw new OutcomeError(
-        "CONFLICT",
-        "Existing lane metadata does not match this managed issue",
-      );
-    }
     const metadata = existing;
     if (readOnly) return metadata;
     if (metadata.mode === "read-only") {
@@ -712,12 +766,7 @@ async function laneWorktree(
         "This lane has only review metadata, not an owned builder checkout",
       );
     }
-    if ((await realpath(worktree)) !== worktree) {
-      throw new OutcomeError(
-        "CONFLICT",
-        "Existing managed worktree is linked elsewhere",
-      );
-    }
+    await checkLaneWorktree(context, metadata);
     const branch = await git(
       dependencies,
       worktree,
@@ -774,7 +823,11 @@ async function laneWorktree(
     mode: readOnly ? "read-only" : "build",
   };
   if (!readOnly) await ensureCommit(dependencies, context.cwd, baseSha, role);
-  await writeFile(file, JSON.stringify(metadata), { flag: "wx", mode: 0o600 });
+  await writeFile(
+    path.join(context.directory, "lanes", `${route.issue}.json`),
+    JSON.stringify(metadata),
+    { flag: "wx", mode: 0o600 },
+  );
   if (readOnly) return metadata;
   await git(
     dependencies,
@@ -2140,7 +2193,7 @@ async function inspectWorker(
 export async function recoverManagedLane(
   issue: number,
   dependencies: SchedulerDependencies,
-): Promise<void> {
+): Promise<{ lock: "recovered" | "not-held" }> {
   if (!positive(issue))
     throw new OutcomeError(
       "INVALID_INPUT",
@@ -2148,20 +2201,42 @@ export async function recoverManagedLane(
     );
   const context = await repositoryContext(dependencies);
   const directory = path.join(context.directory, "locks", String(issue));
+  let locked = true;
   for (const component of [
     context.directory,
     path.join(context.directory, "locks"),
     directory,
   ]) {
-    const info = await lstat(component);
-    if (!info.isDirectory() || info.isSymbolicLink()) {
-      throw new OutcomeError(
-        "CONFLICT",
-        "Recovery refuses linked state directories",
-      );
+    try {
+      const info = await lstat(component);
+      if (!info.isDirectory() || info.isSymbolicLink()) {
+        throw new OutcomeError(
+          "CONFLICT",
+          "Recovery refuses linked state directories",
+        );
+      }
+    } catch (error) {
+      if (!missing(error)) throw error;
+      locked = false;
+      break;
     }
   }
-  const owner = await readJson(path.join(directory, "owner.json"));
+  const metadata = await readLaneMetadata(dependencies, context, issue);
+  if (metadata !== undefined && metadata.mode !== "read-only") {
+    await checkLaneWorktree(context, metadata);
+  }
+  if (!locked) return { lock: "not-held" };
+  let owner: unknown;
+  const ownerFile = path.join(directory, "owner.json");
+  try {
+    owner = await readJson(ownerFile);
+  } catch (error) {
+    if (!missing(error)) throw error;
+    throw new OutcomeError(
+      "CONFLICT",
+      `Managed lane lock owner is missing: ${ownerFile}; inspect the lock directory before recovery`,
+    );
+  }
   if (
     !object(owner) ||
     owner.version !== 1 ||
@@ -2215,4 +2290,5 @@ export async function recoverManagedLane(
     directory,
     path.join(context.directory, "recovered", `${issue}-${owner.id}`),
   );
+  return { lock: "recovered" };
 }

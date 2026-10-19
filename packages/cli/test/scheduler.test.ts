@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import path from "node:path";
@@ -224,7 +224,7 @@ if (role === 'builder' && issue === ${options.commit ?? -1}) {
       return success("checked");
     },
   };
-  return { root, dependencies, calls, log, baseSha };
+  return { root, dependencies, calls, log, baseSha, command };
 }
 
 describe("bounded managed scheduling with real git worktrees and workers", () => {
@@ -1466,6 +1466,112 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
       },
     });
     expect(calls.filter((call) => call.argv[1] === "release")).toHaveLength(0);
+  });
+
+  it.each(["removed", "deleted"] as const)(
+    "reports a missing %s worktree and preserves commits through the documented restore",
+    async (removal) => {
+      const { root, dependencies, calls, command, baseSha } = await fixture({
+        commit: 1,
+        noProgress: 1,
+      });
+      const built = await runAgentStage(
+        { role: "builder", issue: 1, runtime: "claude" },
+        dependencies,
+      );
+      expect(built.delivery).toBe("committed");
+      const record = path.join(root, ".git/agent-pipeline/lanes/1.json");
+      const original = await readFile(record, "utf8");
+      const metadata = JSON.parse(original) as {
+        worktree: string;
+        branch: string;
+      };
+      const head = await command(["rev-parse", metadata.branch]);
+      expect(head).not.toBe(baseSha);
+      if (removal === "removed") {
+        await command(["worktree", "remove", "--", metadata.worktree]);
+      } else {
+        await rm(metadata.worktree, { recursive: true });
+      }
+      const before = calls.length;
+      const scheduled = await operateRun(
+        { issues: [1], runtime: "claude" },
+        dependencies,
+      );
+      const restore = [
+        "worktree",
+        "add",
+        "--",
+        metadata.worktree,
+        metadata.branch,
+      ];
+      const failure = {
+        code: "NOT_FOUND",
+        message: expect.stringContaining(metadata.worktree) as unknown,
+        data: {
+          kind: "missing-lane-worktree",
+          worktree: metadata.worktree,
+          branch: metadata.branch,
+          recovery: { cwd: root, argv: ["git", ...restore] },
+        },
+      };
+      expect(scheduled).toMatchObject({
+        workerCount: 0,
+        lanes: [{ reason: "NOT_FOUND", error: failure }],
+      });
+      await expect(recoverManagedLane(1, dependencies)).rejects.toMatchObject({
+        outcome: failure,
+      });
+      expect(
+        calls.slice(before).filter((call) => call.argv[0] === "claim"),
+      ).toEqual([]);
+      expect(await readFile(record, "utf8")).toBe(original);
+      expect(await command(["rev-parse", metadata.branch])).toBe(head);
+      if (removal === "deleted") {
+        await command(["worktree", "remove", "--", metadata.worktree]);
+      }
+      await command(restore);
+      expect(
+        await command(["-C", metadata.worktree, "rev-parse", "HEAD"]),
+      ).toBe(head);
+      expect(await recoverManagedLane(1, dependencies)).toEqual({
+        lock: "not-held",
+      });
+    },
+  );
+
+  it.each(["state", "locks", "issue"] as const)(
+    "treats a missing %s lock directory as no lock held",
+    async (missingDirectory) => {
+      const { root, dependencies, calls } = await fixture();
+      const state = path.join(root, ".git/agent-pipeline");
+      if (missingDirectory !== "state") {
+        await mkdir(
+          missingDirectory === "locks" ? state : path.join(state, "locks"),
+          { recursive: true },
+        );
+      }
+      await expect(recoverManagedLane(1, dependencies)).resolves.toEqual({
+        lock: "not-held",
+      });
+      expect(calls).toEqual([]);
+    },
+  );
+
+  it("refuses a lock directory with missing ownership rather than assuming no lock", async () => {
+    const { root, dependencies, calls } = await fixture();
+    const directory = path.join(root, ".git/agent-pipeline/locks/1");
+    await mkdir(directory, { recursive: true });
+    await expect(recoverManagedLane(1, dependencies)).rejects.toMatchObject({
+      outcome: {
+        code: "CONFLICT",
+        message: expect.stringContaining(
+          path.join(directory, "owner.json"),
+        ) as unknown,
+      },
+    });
+    expect(existsSync(directory)).toBe(true);
+    expect(calls).toEqual([]);
   });
 
   it("inspects and explicitly recovers only dead local lanes without live claims", async () => {

@@ -710,6 +710,18 @@ Builders fix applicable findings within the issue contract. If a finding is demo
 This optional summary is an untrusted, head-bound PR comment, not a verdict or verification artifact; it does not change the evidence digest or any review gate.
 The new head can receive a fresh independent review; builders cannot override a verdict or review their own evidence.
 
+### Restoring or restarting a lane
+
+Stop the lane's supervisor first. Use `agent-pipeline claim status --issue <number>` and its `live` and `remainingSeconds` fields to establish that no live claim remains; do not change a checkout while a manager or worker is still running.
+`agent-pipeline operate recover --issue <number>` archives only a stopped, abandoned local lock after checking the GitHub claim. An absent lock means no local lock is held, not a recovery failure. An existing lock directory without readable ownership still requires inspection.
+
+If the lane record names a missing builder worktree, both `operate run` and `operate recover` report `NOT_FOUND` with the missing path and the exact restore command (`data.recovery.argv` on recovery, or the lane error's recovery data in a supervisor report).
+Recovery does not recreate or reset the checkout automatically. From the reported repository root, run the reported `git worktree add -- <worktree> <lane-branch>` command to restore the existing branch and all its committed work.
+If the directory was deleted without `git worktree remove`, first inspect `git worktree list --porcelain`. For the exact recorded path only, once you have confirmed its directory is absent and its registration is not locked, use `git worktree remove -- <worktree>` to remove that stale registration, then run the restore command. Do not use `--force`, delete the lane branch, or prune unrelated worktrees. If the branch is missing, locked, or checked out elsewhere, inspect that state and restore the branch or checkout from known commits before retrying; do not substitute the current base for lost lane commits.
+
+To restart an existing lane from the current base, restore its checkout if needed, recover any abandoned local lock, and resume the same issue through the supervisor. The builder's guarded `build sync --issue <number> --lane-nonce <nonce>` merges the exact current trusted base into the existing lane branch before preparation; it does not rewrite history or discard lane commits.
+Removing a worktree alone does not restart its lane: the lane record and branch remain. Do not delete those records or reset the branch to make a restart appear clean. A sync conflict is a blocked lane for operator resolution, not permission to force a reset.
+
 ---
 
 ## When something goes wrong

@@ -616,20 +616,19 @@ describe("shipping against the current base", () => {
     "refuses green CI and review when live base %s is not an ancestor, even with a recorded PR base",
     async (liveBase) => {
       const f = await fixture({ liveBase, mergeBase: "e".repeat(40) });
-      await expect(
-        executeCommand(["ship", "check", "--pr", "7"], {
-          cwd: f.root,
-          runner: f.runner,
-        }),
-      ).rejects.toMatchObject({
+      const check = executeCommand(["ship", "check", "--pr", "7"], {
+        cwd: f.root,
+        runner: f.runner,
+      });
+      await expect(check).rejects.toMatchObject({
         outcome: {
           code: "STALE",
-          message: expect.stringMatching(
-            /build sync.*CI and independent review/,
-          ),
           data: { sha: headSha, baseSha: liveBase },
         },
       });
+      await expect(check).rejects.toThrow(
+        /build sync.*CI and independent review/,
+      );
     },
   );
 

@@ -184,6 +184,7 @@ describe("managed runtime processes", () => {
           executableArgs: [
             "-e",
             `const {writeSync} = require('node:fs'); writeSync(${stream === "stdout" ? 1 : 2}, ${JSON.stringify(warning + "\n")} + 'x'.repeat(128 * 1024) + '\\n');`,
+            "--",
           ],
         },
       );
@@ -230,6 +231,7 @@ describe("managed runtime processes", () => {
           executableArgs: [
             "-e",
             `require('node:fs').writeSync(1, JSON.stringify({type:'assistant.message',data:{content:'x'.repeat(${padding}) + 'background_task_wait_timeout: giving up on the wait with work still pending'}}));`,
+            "--",
           ],
         },
       );

@@ -232,6 +232,67 @@ async function fixture(bindings: CredentialRole[] = roles) {
 }
 
 describe("credential-aware command dispatch", () => {
+  it("retries the first two network failures inside a verb and reports its attempts", async () => {
+    const f = await fixture();
+    let issueCalls = 0;
+    const runner = new RoutingRunner(async (request) => {
+      if (request.command === "git") return await f.basicGit(request);
+      if (request.args?.join(" ") === "api repos/owner/repo/issues/9") {
+        issueCalls += 1;
+        if (issueCalls <= 2) return result("", 1, "TLS handshake timeout");
+      }
+      return f.github(request);
+    });
+    const outcome = await f.invoke(
+      ["triage", "inspect", "--issue", "9"],
+      runner,
+    );
+    expect(outcome).toMatchObject({
+      ok: true,
+      code: "OK",
+      retries: {
+        count: 2,
+        attempts: [
+          {
+            operation: "GitHub read",
+            attempt: 2,
+            delayMs: 250,
+            code: "TRANSIENT",
+          },
+          {
+            operation: "GitHub read",
+            attempt: 3,
+            delayMs: 500,
+            code: "TRANSIENT",
+          },
+        ],
+      },
+    });
+    expect(issueCalls).toBe(3);
+    expect(JSON.stringify(outcome.retries)).not.toContain(
+      f.environment.ROLE_TRIAGER_TOKEN,
+    );
+  });
+
+  it("does not retry a rejected request even when its diagnostic mentions a timeout", async () => {
+    const f = await fixture();
+    let issueCalls = 0;
+    const runner = new RoutingRunner(async (request) => {
+      if (request.command === "git") return await f.basicGit(request);
+      if (request.args?.join(" ") === "api repos/owner/repo/issues/9") {
+        issueCalls += 1;
+        return result("", 1, "HTTP 401: bad credentials; timeout information");
+      }
+      return f.github(request);
+    });
+    await expect(
+      f.invoke(["triage", "inspect", "--issue", "9"], runner),
+    ).rejects.toMatchObject({
+      outcome: { code: "UNAUTHORIZED", retries: { count: 0, attempts: [] } },
+    });
+    expect(issueCalls).toBe(1);
+  });
+
   it("prepares reviewer reading from base policy and fetches external files with the existing operator credential", async () => {
     const f = await fixture();
     const stage = path.join(f.root, "reading-stage");

@@ -52,6 +52,7 @@ import {
 } from "./scheduler.js";
 import { loadUserConfig, pipelineRoles } from "./user-config.js";
 import { recordRetryStage } from "./retry-budget.js";
+import { withRetryReporting } from "./transient-retry.js";
 import {
   COPILOT_MIN_AI_CREDITS,
   parseWorkerModelOverride,
@@ -298,6 +299,13 @@ function laneFailed(
 }
 
 export async function dispatchCommand(
+  argv: readonly string[],
+  options: DispatchEnvironment,
+): Promise<Outcome> {
+  return await withRetryReporting(() => dispatchCommandOnce(argv, options));
+}
+
+async function dispatchCommandOnce(
   argv: readonly string[],
   options: DispatchEnvironment,
 ): Promise<Outcome> {

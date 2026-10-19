@@ -3,6 +3,8 @@ import type { ProcessRunner } from "./process.js";
 import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
+import { isTransientGitHubFailure } from "./github.js";
+import { retryTransient } from "./transient-retry.js";
 
 export const RANGE_DIFF_FORMAT = "agent-pipeline-range-diff:v1\n";
 
@@ -140,6 +142,22 @@ export class GitAdapter {
     githubAuth = false,
     timeoutMs = 30_000,
   ): Promise<string> {
+    const repeatable =
+      githubAuth && ["fetch", "ls-remote"].includes(args[0] ?? "");
+    const action = () =>
+      this.executeOnce(args, allowFailure, githubAuth, timeoutMs, repeatable);
+    return repeatable
+      ? await retryTransient(`GitHub git ${args[0]!}`, action)
+      : await action();
+  }
+
+  private async executeOnce(
+    args: readonly string[],
+    allowFailure: boolean,
+    githubAuth: boolean,
+    timeoutMs: number,
+    repeatable: boolean,
+  ): Promise<string> {
     const result = await this.runner.run({
       command: "git",
       args,
@@ -148,6 +166,18 @@ export class GitAdapter {
       inheritEnv: ["PATH", "HOME", "LANG", "LC_ALL", "GIT_CONFIG_GLOBAL"],
       timeoutMs,
     });
+    if (
+      repeatable &&
+      (result.timedOut ||
+        (result.exitCode !== 0 &&
+          result.signal === null &&
+          isTransientGitHubFailure(result.stderr)))
+    ) {
+      throw new OutcomeError("TRANSIENT", "GitHub Git read failed", {
+        operation: args[0],
+        detail: result.stderr.trim().slice(0, 2_000),
+      });
+    }
     if (result.timedOut)
       throw new OutcomeError("GIT_FAILURE", "Git command timed out", { args });
     if (result.exitCode !== 0 && !allowFailure) {
@@ -1218,7 +1248,7 @@ export class GitAdapter {
     );
     await mkdir(directory, { recursive: true });
     const objects = path.join(directory, "objects.git");
-    const run = async (args: string[], githubAuth = false) => {
+    const runOnce = async (args: string[], githubAuth: boolean) => {
       const result = await this.runner.run({
         command: "git",
         args,
@@ -1238,6 +1268,15 @@ export class GitAdapter {
         maxOutputBytes: 32 * 1024 * 1024,
       });
       if (result.exitCode !== 0 || result.timedOut) {
+        if (
+          githubAuth &&
+          (result.timedOut ||
+            (result.signal === null && isTransientGitHubFailure(result.stderr)))
+        ) {
+          throw new OutcomeError("TRANSIENT", "Immutable review fetch failed", {
+            detail: result.stderr.trim().slice(0, 2_000),
+          });
+        }
         throw new OutcomeError(
           "GIT_FAILURE",
           "Immutable review acquisition failed",
@@ -1245,6 +1284,10 @@ export class GitAdapter {
       }
       return result.stdout;
     };
+    const run = (args: string[], githubAuth = false) =>
+      githubAuth
+        ? retryTransient("GitHub review fetch", () => runOnce(args, true))
+        : runOnce(args, false);
     await run(["init", "--bare", "--quiet", objects]);
     // A range is reviewed before it is pushed, so its objects come from the
     // local object store the builder and reviewer worktrees share.

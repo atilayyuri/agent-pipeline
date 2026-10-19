@@ -605,7 +605,9 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
     const credential = resolveRoleCredential("builder", config, environment);
     const failure = async (stderr: string) => {
       const error: unknown = await validateRoleCredential(
-        new FakeProcessRunner([result("", 1, stderr)]),
+        new FakeProcessRunner(
+          Array.from({ length: 3 }, () => result("", 1, stderr)),
+        ),
         credential,
         "/repo",
       ).catch((caught: unknown) => caught);
@@ -637,7 +639,9 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
     "reports the network failure %j during identity verification as retryable",
     async (stderr) => {
       const error: unknown = await validateRoleCredential(
-        new FakeProcessRunner([result("", 1, stderr)]),
+        new FakeProcessRunner(
+          Array.from({ length: 3 }, () => result("", 1, stderr)),
+        ),
         resolveRoleCredential("builder", config, environment),
         "/repo",
       ).catch((caught: unknown) => caught);
@@ -669,6 +673,28 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
       },
     });
     expect(runner.requests[0]?.env?.GITHUB_TOKEN).toBeUndefined();
+  });
+
+  it("retries transient credential checks without changing the selected token", async () => {
+    const runner = new FakeProcessRunner([
+      result("", 1, "TLS handshake timeout"),
+      result("", 1, "connection reset"),
+      result('{"login":"builder"}'),
+    ]);
+    await expect(
+      validateRoleCredential(
+        runner,
+        resolveRoleCredential("builder", config, environment),
+        "/repo",
+      ),
+    ).resolves.toBe("builder");
+    expect(runner.requests).toHaveLength(3);
+    expect(
+      runner.requests.every(
+        (request) =>
+          request.env?.GH_TOKEN === environment.PIPELINE_BUILDER_TOKEN,
+      ),
+    ).toBe(true);
   });
 
   it("rejects an actor mismatch before trusting the role identity", async () => {

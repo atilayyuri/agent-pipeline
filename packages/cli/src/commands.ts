@@ -130,6 +130,7 @@ import {
   type Outcome,
 } from "./outcome.js";
 import type { ProcessRunner } from "./process.js";
+import { withRetryReporting } from "./transient-retry.js";
 import { authorizeManagedDirtyResume } from "./managed-dirty-resume.js";
 import { retireMergedLane, type LaneRetirement } from "./lane-retirement.js";
 import {
@@ -6617,6 +6618,13 @@ function setOption(
 }
 
 export async function executeCommand(
+  argv: readonly string[],
+  environment: CommandEnvironment,
+): Promise<Outcome> {
+  return await withRetryReporting(() => executeCommandOnce(argv, environment));
+}
+
+async function executeCommandOnce(
   argv: readonly string[],
   environment: CommandEnvironment,
 ): Promise<Outcome> {

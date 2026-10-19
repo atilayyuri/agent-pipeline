@@ -1,9 +1,17 @@
 import { z } from "zod";
 import { OutcomeError } from "./outcome.js";
 import type { ProcessRunner } from "./process.js";
+import { retryTransient } from "./transient-retry.js";
 
 export function isTransientGitHubFailure(detail: string): boolean {
-  return /timeout|temporar|rate limit|502|503|504|connection reset|connection refused|no such host|network is unreachable|unexpected EOF|broken pipe|error connecting to/i.test(
+  if (
+    /\b401\b|\b404\b|bad credentials|authentication failed|permission denied|unauthorized/i.test(
+      detail,
+    ) ||
+    (/\b403\b|forbidden/i.test(detail) && !/rate limit/i.test(detail))
+  )
+    return false;
+  return /timeout|timed out|temporar|rate limit|502|503|504|connection reset|connection refused|no such host|network is unreachable|unexpected EOF|broken pipe|error connecting to/i.test(
     detail,
   );
 }
@@ -243,6 +251,13 @@ export class GitHubAdapter {
   }
 
   private async gh(args: readonly string[], input?: unknown): Promise<string> {
+    return await retryTransient("GitHub read", () => this.ghOnce(args, input));
+  }
+
+  private async ghOnce(
+    args: readonly string[],
+    input?: unknown,
+  ): Promise<string> {
     const result = await this.runner.run({
       command: "gh",
       githubAuth: true,
@@ -274,11 +289,12 @@ export class GitHubAdapter {
     }
     if (result.exitCode !== 0) {
       const detail = result.stderr.trim().slice(0, 2_000);
-      const transient = isTransientGitHubFailure(detail);
       const unauthorized = /\b401\b|\b403\b|unauthorized|forbidden/i.test(
         detail,
       );
       const notFound = /\b404\b|not found/i.test(detail);
+      const transient =
+        result.signal === null && isTransientGitHubFailure(detail);
       throw new OutcomeError(
         transient
           ? "TRANSIENT"
@@ -300,7 +316,7 @@ export class GitHubAdapter {
     input?: unknown,
   ): Promise<string> {
     try {
-      return await this.gh(args, input);
+      return await this.ghOnce(args, input);
     } catch (error) {
       if (error instanceof OutcomeError) {
         throw new OutcomeError(

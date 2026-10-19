@@ -134,6 +134,31 @@ Include that profile's `credentials.operator` for roleless inspection such as `s
 A global credential entry is never substituted for a missing profile entry.
 No profile token substitutes for Claude or Copilot model-service authentication.
 
+### Transient GitHub failures
+
+Safe GitHub reads, including role credential checks, issue and pull request
+reads, exact-commit fetches, and `ls-remote` publication read-back, make at most
+three attempts. Transient network failures, request timeouts, rate limits, and
+temporary server failures use 250 ms then 500 ms backoff inside the verb.
+Rejected credentials, forbidden access other than rate limits, missing resources,
+malformed responses, and local Git failures are not retried. Nested read helpers
+do not multiply the per-request attempt bound.
+
+Every verb's JSON outcome includes `retries.count` and `retries.attempts`.
+The count is the number of retries, excluding initial calls; each attempt records
+the operation, next attempt number, backoff in milliseconds, and `TRANSIENT` code.
+Retry diagnostics never contain request bodies, arguments, or credentials.
+Exhausted reads still return `TRANSIENT`; they never become successful or empty
+readings.
+
+Mutations are not blindly replayed. Existing mutation read-back and `UNKNOWN`
+outcomes remain in force, and retrying a publication read never replays its push.
+The supervisor also retries a transient stage at most twice before any worker
+has started, re-reading routing and retaining the overall lane deadline. It does
+not restart a stage once a worker started, when claim release is unconfirmed,
+or when an operator gate blocks the lane. Stage retries appear in the same JSON
+retry report and do not bypass durable retry budgets or human gates.
+
 ### Legacy strict configuration
 
 Existing configurations without `authProfiles` remain supported:

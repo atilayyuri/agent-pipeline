@@ -13,6 +13,7 @@ import {
   type SchedulerDependencies,
 } from "../src/scheduler.js";
 import { OutcomeError, success } from "../src/outcome.js";
+import { withRetryReporting } from "../src/transient-retry.js";
 import type { RetryStageUpdate } from "../src/retry-budget.js";
 import { cleanup, workspace } from "./helpers.js";
 
@@ -227,6 +228,100 @@ if (role === 'builder' && issue === ${options.commit ?? -1}) {
 }
 
 describe("bounded managed scheduling with real git worktrees and workers", () => {
+  it("retries pre-worker transient stages, re-reads routing, and starts only one worker", async () => {
+    const { dependencies, log } = await fixture();
+    const execute = dependencies.execute;
+    let failures = 0;
+    dependencies.execute = (argv, scope) => {
+      if (argv[0] === "operate" && failures++ < 2)
+        return Promise.resolve(
+          new OutcomeError("TRANSIENT", "offline").outcome,
+        );
+      return execute(argv, scope);
+    };
+    const outcome = await withRetryReporting(async () =>
+      success(
+        "scheduled",
+        await operateRun({ issues: [1], runtime: "claude" }, dependencies),
+      ),
+    );
+    expect(outcome.data?.workerCount).toBe(1);
+    expect(outcome.data?.lanes[0]?.reason).toBe("done");
+    expect(outcome.retries).toMatchObject({
+      count: 2,
+      attempts: [
+        { operation: "Supervisor pre-worker stage", attempt: 2 },
+        { operation: "Supervisor pre-worker stage", attempt: 3 },
+      ],
+    });
+    const events = (await readFile(log, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { event: string });
+    expect(events.filter((event) => event.event === "start")).toHaveLength(1);
+  });
+
+  it.each(["TRANSIENT", "UNAUTHORIZED"] as const)(
+    "bounds pre-worker %s failures without starting a worker",
+    async (code) => {
+      const { dependencies } = await fixture();
+      let calls = 0;
+      dependencies.execute = () => {
+        calls += 1;
+        return Promise.resolve(new OutcomeError(code, "unavailable").outcome);
+      };
+      const report = await operateRun(
+        { issues: [1], runtime: "claude" },
+        dependencies,
+      );
+      expect(report.workerCount).toBe(0);
+      expect(report.lanes[0]?.error?.code).toBe(code);
+      expect(calls).toBe(code === "TRANSIENT" ? 3 : 1);
+    },
+  );
+
+  it("does not restart a stage after a worker has started", async () => {
+    const { dependencies, log } = await fixture();
+    const execute = dependencies.execute;
+    dependencies.execute = (argv, scope) => {
+      if (argv[0] === "operate" && existsSync(log))
+        return Promise.resolve(
+          new OutcomeError("TRANSIENT", "offline after worker").outcome,
+        );
+      return execute(argv, scope);
+    };
+    const report = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    expect(report.workerCount).toBe(1);
+    expect(report.lanes[0]?.error?.code).toBe("TRANSIENT");
+    const events = (await readFile(log, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { event: string });
+    expect(events.filter((event) => event.event === "start")).toHaveLength(1);
+  });
+
+  it("retries agent-stage initial routing before launching a worker", async () => {
+    const { dependencies } = await fixture();
+    const execute = dependencies.execute;
+    let failures = 0;
+    dependencies.execute = (argv, scope) => {
+      if (argv[0] === "operate" && failures++ < 2)
+        return Promise.resolve(
+          new OutcomeError("TRANSIENT", "offline").outcome,
+        );
+      return execute(argv, scope);
+    };
+    const report = await runAgentStage(
+      { issue: 1, role: "builder", runtime: "claude" },
+      dependencies,
+    );
+    expect(report.execution).toBe("completed");
+    expect(report.workerCount).toBe(1);
+  });
+
   it.each([
     "repair-budget-spent",
     "machinery-budget-spent",

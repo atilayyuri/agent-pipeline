@@ -1,6 +1,7 @@
 import path from "node:path";
 import { isTransientGitHubFailure } from "./github.js";
 import { OutcomeError } from "./outcome.js";
+import { retryTransient } from "./transient-retry.js";
 import type {
   ProcessRequest,
   ProcessResult,
@@ -808,6 +809,16 @@ export function withRoleCredentials(
 }
 
 export async function validateRoleCredential(
+  runner: ProcessRunner,
+  credential: RoleCredential,
+  cwd?: string,
+): Promise<string> {
+  return await retryTransient("GitHub credential check", () =>
+    validateRoleCredentialOnce(runner, credential, cwd),
+  );
+}
+
+async function validateRoleCredentialOnce(
   runner: ProcessRunner,
   credential: RoleCredential,
   cwd?: string,

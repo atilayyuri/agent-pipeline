@@ -105,7 +105,9 @@ describe("GitHub adapter contracts", () => {
     "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com",
   ])("classifies the transient gh failure %j", async (stderr) => {
     const github = new GitHubAdapter(
-      new FakeProcessRunner([result("", 1, stderr)]),
+      new FakeProcessRunner(
+        Array.from({ length: 3 }, () => result("", 1, stderr)),
+      ),
       "owner/repo",
       ".",
     );

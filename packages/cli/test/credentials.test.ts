@@ -672,29 +672,29 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
         HOME: "/fixture/home",
       },
     });
-
-    it("retries transient credential checks without changing the selected token", async () => {
-      const runner = new FakeProcessRunner([
-        result("", 1, "TLS handshake timeout"),
-        result("", 1, "connection reset"),
-        result('{"login":"builder"}'),
-      ]);
-      await expect(
-        validateRoleCredential(
-          runner,
-          resolveRoleCredential("builder", config, environment),
-          "/repo",
-        ),
-      ).resolves.toBe("builder");
-      expect(runner.requests).toHaveLength(3);
-      expect(
-        runner.requests.every(
-          (request) =>
-            request.env?.GH_TOKEN === environment.PIPELINE_BUILDER_TOKEN,
-        ),
-      ).toBe(true);
-    });
     expect(runner.requests[0]?.env?.GITHUB_TOKEN).toBeUndefined();
+  });
+
+  it("retries transient credential checks without changing the selected token", async () => {
+    const runner = new FakeProcessRunner([
+      result("", 1, "TLS handshake timeout"),
+      result("", 1, "connection reset"),
+      result('{"login":"builder"}'),
+    ]);
+    await expect(
+      validateRoleCredential(
+        runner,
+        resolveRoleCredential("builder", config, environment),
+        "/repo",
+      ),
+    ).resolves.toBe("builder");
+    expect(runner.requests).toHaveLength(3);
+    expect(
+      runner.requests.every(
+        (request) =>
+          request.env?.GH_TOKEN === environment.PIPELINE_BUILDER_TOKEN,
+      ),
+    ).toBe(true);
   });
 
   it("rejects an actor mismatch before trusting the role identity", async () => {

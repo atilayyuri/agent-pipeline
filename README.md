@@ -301,6 +301,7 @@ The plugin record must report version `0.3.9` and `enabled: true`.
 The CLI package includes its own documents, decision corpus, plugin, and integration resources, including when installed from a release tarball.
 For role credential setup, bounded execution, and opt-in Copilot/Claude hooks, see [managed runtime operations](docs/operations/managed-runtime.md).
 Installing without those credentials leaves managed execution blocked.
+Managed Copilot workers size background-task waiting from trusted adapter command/setup timeouts, capped by the worker deadline; unfinished background work fails the stage instead of claiming successful delivery.
 
 ## Set up a target repository
 

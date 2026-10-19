@@ -19,10 +19,12 @@ import {
   type RoleCredential,
 } from "./credentials.js";
 import { GitAdapter } from "./git.js";
-import { GitHubAdapter } from "./github.js";
+import { GitHubAdapter, type GitHubPullRequest } from "./github.js";
 import {
+  resolveBuilderPolicy,
   resolveDefaultPolicy,
   resolvePullRequestBasePolicy,
+  type TrustedPolicy,
 } from "./policy.js";
 import {
   hasRequiredReading,
@@ -33,7 +35,12 @@ import { installIntegration } from "./integrations.js";
 import { enforceManagedPolicy } from "./managed-policy.js";
 import { OutcomeError, success, type Outcome } from "./outcome.js";
 import type { ProcessRequest, ProcessRunner } from "./process.js";
-import { workerRoles, type RuntimeName, type WorkerRole } from "./runtime.js";
+import {
+  workerRoles,
+  type RuntimeName,
+  type RuntimeWorkerRequest,
+  type WorkerRole,
+} from "./runtime.js";
 import {
   inspectManagedLanes,
   maximumConcurrency,
@@ -453,6 +460,45 @@ export async function dispatchCommand(
     const runner = localOnly ? base : roleRunner(readRole ?? "builder", true);
     const repo = await repository(runner);
     const runtimePolicy = (await loaded())?.config.runtimePolicy;
+    const workerPolicies = new WeakMap<
+      RuntimeWorkerRequest,
+      Promise<{
+        adapter: GitHubAdapter;
+        pull: GitHubPullRequest | undefined;
+        policy: TrustedPolicy;
+      }>
+    >();
+    const workerPolicy = (request: RuntimeWorkerRequest) => {
+      let prepared = workerPolicies.get(request);
+      if (prepared === undefined) {
+        prepared = (async () => {
+          if (localOnly) {
+            throw new OutcomeError(
+              "UNAUTHORIZED",
+              "Local lane inspection cannot prepare workers",
+            );
+          }
+          const adapter = new GitHubAdapter(
+            roleRunner(request.role, true, request.signal),
+            repo,
+            request.cwd,
+          );
+          const pull =
+            request.pr === undefined || request.role === "builder"
+              ? undefined
+              : await adapter.getPullRequest(request.pr);
+          const policy =
+            request.role === "builder"
+              ? await resolveBuilderPolicy(adapter, request.pr)
+              : pull === undefined
+                ? await resolveDefaultPolicy(adapter)
+                : await resolvePullRequestBasePolicy(adapter, pull);
+          return { adapter, pull, policy };
+        })();
+        workerPolicies.set(request, prepared);
+      }
+      return prepared;
+    };
     return {
       cwd: options.cwd,
       repo,
@@ -482,31 +528,16 @@ export async function dispatchCommand(
           return await base.run(request);
         },
       },
+      workerConfig: async (request) => {
+        return (await workerPolicy(request)).policy.config;
+      },
       prepareReading: async (request) => {
         if (request.role !== "builder" && request.role !== "reviewer")
           return undefined;
-        if (localOnly) {
-          throw new OutcomeError(
-            "UNAUTHORIZED",
-            "Local lane inspection cannot prepare required reading",
-          );
-        }
-        const adapter = new GitHubAdapter(
-          roleRunner(request.role, true, request.signal),
-          repo,
-          request.cwd,
-        );
-        const pull =
-          request.role === "reviewer" && request.pr !== undefined
-            ? await adapter.getPullRequest(request.pr)
-            : undefined;
-        const policy =
-          pull === undefined
-            ? await resolveDefaultPolicy(adapter)
-            : await resolvePullRequestBasePolicy(adapter, pull);
+        const { adapter, pull, policy } = await workerPolicy(request);
         if (!hasRequiredReading(policy.config)) return undefined;
         const issueNumber =
-          pull === undefined
+          pull === undefined || request.role === "builder"
             ? request.issue
             : decodeArtifact(pull.body, "build-record")?.issue;
         if (issueNumber === undefined) {

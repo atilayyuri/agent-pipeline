@@ -76,7 +76,13 @@ if (args[0] === "api" && args[1] === "graphql") {
   emit(args.includes("--paginate") ? [response] : response);
 } else if (endpoint === "user") emit({ login: state.actor, id: 12345 });
 else if (endpoint === "repos/owner/repo") emit({ default_branch: "main" });
-else if (endpoint?.startsWith("repos/owner/repo/commits/")) {
+else if (endpoint?.startsWith("repos/owner/repo/compare/")) {
+  const [base, head] = endpoint
+    .split("/compare/")[1]
+    .split("?")[0]
+    .split("...");
+  emit({ merge_base_commit: { sha: git("merge-base", base, head) } });
+} else if (endpoint?.startsWith("repos/owner/repo/commits/")) {
   if (endpoint.includes("/check-runs"))
     emit([
       {

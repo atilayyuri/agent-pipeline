@@ -100,9 +100,12 @@ import { bundledDocs, readBundledDoc, type BundledDoc } from "./bundled.js";
 import { mergeProjectAgents, renderProjectAgents } from "./project-agents.js";
 import {
   classifyProbe,
+  readBranchRules,
   readProtection,
   readRulesets,
   summariseEnforcement,
+  upToDateRequirement,
+  type BranchRules,
   type BranchProtection,
   type EnforcementReport,
   type RulesetSummary,
@@ -1266,12 +1269,13 @@ async function enforcementReport(
           ? absent("no branch protection requires a code owner's review")
           : present(branchProtection.value.requiresCodeOwnerReview);
 
+  const branchRules = await effectiveBranchRules(githubAdapter, defaultBranch);
   const mergeQueue: Reading<boolean> =
-    rulesets.state === "present"
-      ? present(rulesets.value.mergeQueue)
-      : rulesets.state === "absent"
-        ? absent(rulesets.reason)
-        : unreadable(rulesets.reason);
+    branchRules.state === "present"
+      ? branchRules.value.mergeQueue
+        ? present(true)
+        : absent("no active merge queue rule applies to this branch")
+      : branchRules;
 
   const partial = {
     repository: githubAdapter.repository,
@@ -1281,8 +1285,53 @@ async function enforcementReport(
     codeownersFile,
     codeownersEnforced,
     mergeQueue,
+    upToDateBranch: upToDateRequirement(branchProtection, branchRules),
   };
   return { ...partial, summary: summariseEnforcement(partial) };
+}
+
+async function effectiveBranchRules(
+  githubAdapter: GitHubAdapter,
+  branch: string,
+): Promise<Reading<BranchRules>> {
+  try {
+    return readBranchRules(await githubAdapter.branchRulesRaw(branch));
+  } catch (error) {
+    return classifyProbe(
+      error,
+      "effective branch rules",
+      "no active branch rules are configured",
+    );
+  }
+}
+
+async function requireCurrentBase(
+  githubAdapter: GitHubAdapter,
+  pr: GitHubPullRequest,
+): Promise<{ baseSha: string; viaMergeQueue: boolean }> {
+  const baseSha = await githubAdapter.resolveCommitSha(pr.baseRef);
+  if (await githubAdapter.isCommitAncestor(baseSha, pr.headSha)) {
+    return { baseSha, viaMergeQueue: false };
+  }
+  const rules = await effectiveBranchRules(githubAdapter, pr.baseRef);
+  if (
+    rules.state === "present" &&
+    rules.value.mergeQueue &&
+    rules.value.requiredChecks.length > 0
+  ) {
+    return { baseSha, viaMergeQueue: true };
+  }
+  throw new OutcomeError(
+    "STALE",
+    "Pull request head does not contain the current base. Run a builder build sync stage, then CI and independent review on the new head before shipping",
+    {
+      pr: pr.number,
+      sha: pr.headSha,
+      base: pr.baseRef,
+      baseSha,
+      branchRules: rules,
+    },
+  );
 }
 
 async function commandDoctor(
@@ -5443,6 +5492,7 @@ async function verifyShip(
       "Pull request must be open and non-draft",
     );
   }
+  const currentBase = await requireCurrentBase(githubAdapter, scope.pr);
   const verified = await verifiedBuild(githubAdapter, scope);
   await requireActiveIssue(githubAdapter, verified.build.issue);
   const checks = latestChecks(await githubAdapter.listChecks(scope.pr.headSha));
@@ -5552,6 +5602,7 @@ async function verifyShip(
     data: {
       pr: prNumber,
       sha: scope.pr.headSha,
+      ...currentBase,
       policySha: scope.policy.commitSha,
       configDigest: scope.policy.configDigest,
       checks: requiredChecks,
@@ -5710,6 +5761,13 @@ async function commandShipEnqueue(
     );
   }
   await requireActiveIssue(githubAdapter, verified.verified.build.issue);
+  const currentBase = await requireCurrentBase(
+    githubAdapter,
+    verified.scope.pr,
+  );
+  const requireQueue =
+    verified.scope.policy.config.merge.requireQueue ||
+    currentBase.viaMergeQueue;
   const immediatelyLive = await githubAdapter.getPullRequest(prNumber);
   if (immediatelyLive.headSha !== verified.scope.pr.headSha) {
     throw new OutcomeError(
@@ -5722,14 +5780,14 @@ async function commandShipEnqueue(
       ...verified.data,
       actor,
       strategy: verified.scope.policy.config.merge.strategy,
-      requireQueue: verified.scope.policy.config.merge.requireQueue,
+      requireQueue,
     });
   }
   const after = await githubAdapter.mergeWithExpectedHead(
     prNumber,
     verified.scope.policy.config.merge.strategy,
     verified.scope.pr.headSha,
-    verified.scope.policy.config.merge.requireQueue,
+    requireQueue,
   );
   const merged =
     after.state.toLowerCase() === "closed" &&
@@ -5740,10 +5798,7 @@ async function commandShipEnqueue(
     ? { queued: false as const }
     : await githubAdapter.mergeQueueState(prNumber);
   const accepted =
-    merged ||
-    queue.queued ||
-    (!verified.scope.policy.config.merge.requireQueue &&
-      after.autoMergeEnabled);
+    merged || queue.queued || (!requireQueue && after.autoMergeEnabled);
   if (!accepted) {
     throw new OutcomeError(
       "UNKNOWN",

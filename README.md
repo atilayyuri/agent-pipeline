@@ -576,7 +576,7 @@ Managed workers require explicit repository authentication configuration.
 An existing expected GitHub CLI login can serve a shared-login profile only when trusted repository policy explicitly permits it.
 Strict role profiles remain the safe default.
 See [repository-bound profiles](docs/operations/managed-runtime.md#repository-bound-profiles) for setup and security limitations.
-Human-only commands select the top-level `credentials.operator` independently
+Human-only commands select the `operator` entry in top-level `credentials` independently
 of project profiles and still require the authenticated actor to be a trusted
 human approver. Supply that credential only to your own invocation, never to
 managed workers. See [human-only commands](OPERATOR.md#run-human-only-verbs-yourself)

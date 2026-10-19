@@ -92,7 +92,7 @@ The CLI has an independent managed-role command ACL, but executing untrusted rep
 
 ### Run human-only verbs yourself
 
-Human-only commands use the top-level `credentials.operator` reference in your
+Human-only commands use the `operator` entry in top-level `credentials` in your
 user configuration, independently of the project's authentication profile.
 This lets you keep a bot's shared-login profile for workers and ordinary
 inspection while authenticating approvals as yourself. Add this reference to
@@ -108,7 +108,7 @@ credentials:
 Supply `PIPELINE_HUMAN_TOKEN` only to your own CLI invocation through your
 approved secret provider, not to the supervisor or a worker. Do not put its
 value in YAML, prompts, or command arguments. The CLI verifies the authenticated
-actor; the trusted repository adapter's `github.humanApprovers` must include
+actor; the trusted repository adapter's `humanApprovers` list must include
 that actor. A bot outside that list is refused, and managed workers cannot run
 human-only verbs even if a human credential is available.
 

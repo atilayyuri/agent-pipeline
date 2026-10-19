@@ -1378,6 +1378,20 @@ describe("registered supervisor and installation commands", () => {
       );
       const runner = new RoutingRunner(async (request) => {
         expect(["git", "gh"]).toContain(request.command);
+        if (request.args?.includes("repos/owner/repo/issues/9")) {
+          return result(
+            JSON.stringify({
+              number: 9,
+              title: "Fixture issue",
+              body: "Acceptance criteria",
+              state: "open",
+              labels: [
+                { name: "type:bug" },
+                { name: "status:ready-for-agent" },
+              ],
+            }),
+          );
+        }
         return request.command === "git"
           ? await f.basicGit(request)
           : f.github(request);

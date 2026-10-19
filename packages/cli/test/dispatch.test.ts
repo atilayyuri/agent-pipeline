@@ -501,9 +501,9 @@ describe("credential-aware command dispatch", () => {
     const runner = new RoutingRunner(async (request) => {
       if (request.command === "git") return await f.basicGit(request);
       if (request.args?.at(-1) === "repos/owner/repo/pulls/7") {
-        const pull: { base: { ref: string } } = JSON.parse(
-          f.github(request).stdout,
-        );
+        const pull = JSON.parse(f.github(request).stdout) as {
+          base: { ref: string };
+        };
         pull.base.ref = "old-main";
         return result(JSON.stringify(pull));
       }

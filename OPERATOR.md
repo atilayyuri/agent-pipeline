@@ -687,9 +687,12 @@ fails rather than guessing a Git base.
 
 For CLI source and test changes, Vitest runs related tests using its import
 graph. Source changes also run every built-CLI integration suite because those
-tests load compiled code and fixtures dynamically. Documentation-only changes
-skip CLI tests. Deleted code, shared fixtures, dependency manifests, configuration,
-and other unmapped inputs conservatively run all CLI tests. Large or cross-cutting
+tests load compiled code and fixtures dynamically. Changes limited to existing
+top-level Markdown documents skip CLI tests. Nested Markdown, including plugin
+agents, skills and review rubrics, runs all CLI tests because it can be loaded
+as runtime assets or fixtures outside Vitest's import graph. Deleted files, shared
+fixtures, dependency manifests, configuration, and other unmapped inputs
+conservatively run all CLI tests. Large or cross-cutting
 changes can therefore take longer than the typical local path; the adapter keeps
 its existing 900-second safety timeout rather than dropping required checks.
 

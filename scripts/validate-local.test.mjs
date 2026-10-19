@@ -62,6 +62,10 @@ test("selects related source and test inputs plus dynamically loaded integration
   assert.deepEqual(testPlan([unit], options).argv.slice(-1), [
     "test/outcome.test.ts",
   ]);
+  assert.deepEqual(
+    testPlan(["OPERATOR.md", source, unit], options),
+    testPlan([source, unit], options),
+  );
 });
 
 test("fails closed when integration inventory is missing or unreadable", () => {
@@ -105,12 +109,41 @@ test("falls back to all CLI tests for deleted, global, fixture and unmapped inpu
       argv: ["pnpm", "test"],
     });
   }
-  for (const file of [unit, source]) {
+  for (const file of [unit, source, "OPERATOR.md"]) {
     assert.equal(testPlan([file], { exists: () => false }).mode, "full");
   }
 });
 
-test("documentation changes skip only CLI tests, not required static or plugin checks", () => {
+test("runs all CLI tests for Markdown fixtures, alone or mixed with documentation or source", () => {
+  for (const file of [
+    "plugin/skills/review/SKILL.md",
+    "plugin/agents/reviewer.md",
+    "plugin/skills/review/references/full.md",
+    "integrations/copilot/agents/agent-pipeline-orchestrator.agent.md",
+    "packages/cli/test/fixtures/example.md",
+    ".decisions/0003-rule-and-record-never-argue-with-the-agent.md",
+    "new-surface/fixture.md",
+  ]) {
+    for (const files of [[file], ["OPERATOR.md", file], [source, file]]) {
+      assert.deepEqual(testPlan(files, options), {
+        mode: "full",
+        argv: ["pnpm", "test"],
+      });
+    }
+  }
+  const commands = [];
+  const report = validateLocal(["plugin/skills/review/SKILL.md"], {
+    run: (argv) => commands.push(argv),
+  });
+  assert.equal(report.mode, "full");
+  assert.deepEqual(commands.at(-2), ["pnpm", "test"]);
+});
+
+test("existing top-level documentation skips only CLI tests, not required static or plugin checks", () => {
+  assert.deepEqual(testPlan(["README.md", "OPERATOR.md"], options), {
+    mode: "documentation",
+    argv: undefined,
+  });
   const commands = [];
   const report = validateLocal(["OPERATOR.md"], {
     run: (argv) => commands.push(argv),

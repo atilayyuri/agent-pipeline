@@ -44,10 +44,13 @@ export function testPlan(
         .map((file) => `test/${file}`),
   } = {},
 ) {
-  const code = files.filter((file) => !file.endsWith(".md"));
-  if (code.length === 0) return { mode: "documentation", argv: undefined };
+  // Nested Markdown can be runtime assets or fixtures outside Vitest's import graph.
+  const inputs = files.filter(
+    (file) => !file.endsWith(".md") || file.includes("/") || !exists(file),
+  );
+  if (inputs.length === 0) return { mode: "documentation", argv: undefined };
   if (
-    code.some(
+    inputs.some(
       (file) =>
         !exists(file) ||
         !/^packages\/cli\/(?:src\/.+\.ts|test\/.+\.test\.ts)$/.test(file),
@@ -55,8 +58,8 @@ export function testPlan(
   ) {
     return { mode: "full", argv: ["pnpm", "test"] };
   }
-  const related = code.map((file) => file.slice("packages/cli/".length));
-  if (code.some((file) => file.startsWith("packages/cli/src/"))) {
+  const related = inputs.map((file) => file.slice("packages/cli/".length));
+  if (inputs.some((file) => file.startsWith("packages/cli/src/"))) {
     // Built-CLI tests load dist and on-disk fixtures, outside Vitest's import graph.
     const integrations = integrationFiles();
     if (integrations.length === 0) {

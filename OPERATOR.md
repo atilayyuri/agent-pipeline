@@ -676,6 +676,40 @@ The limits are guesses. Change them once you've seen your real changes — it's 
 
 ---
 
+## Local verification and required CI
+
+This repository's builder adapter runs `pnpm validate:local` through
+`agent-pipeline verify commands`. It always checks documentation, formatting,
+lint, types, validation-selector regressions and plugin scripts. The CLI supplies
+the exact policy-base-to-head changed-file inventory (or the child's verified
+range) in `AGENT_PIPELINE_CHANGED_FILES`; a missing, malformed or empty inventory
+fails rather than guessing a Git base.
+
+For CLI source and test changes, Vitest runs related tests using its import
+graph. Source changes also run every built-CLI integration suite because those
+tests load compiled code and fixtures dynamically. Documentation-only changes
+skip CLI tests. Deleted code, shared fixtures, dependency manifests, configuration,
+and other unmapped inputs conservatively run all CLI tests. Large or cross-cutting
+changes can therefore take longer than the typical local path; the adapter keeps
+its existing 900-second safety timeout rather than dropping required checks.
+
+Only CI requires the complete `pnpm validate`: documentation, format, lint,
+typecheck, validation-selector tests, every CLI test, plugin tests and a build.
+The existing `Validate / Validate plugin and contracts` and
+`Required CI / Aggregate required checks` checks remain required, and
+`ship check` still requires them on the current PR head. Local evidence never
+substitutes for those CI checks. Until this adapter change reaches the trusted
+default branch, builders (including this change's builder) still run the old
+full-suite verification policy.
+
+CLI test files run with at most four workers. The independent delivery suites
+share fixture definitions but retain fresh repositories, remotes, homes and
+credentials for each test; no test coverage or process-boundary checks are
+removed. Full and local timing reports are written under the ignored CLI test
+workspace as `validation-timings.json` and `local-validation-timings.json`.
+
+---
+
 ## Preparing fresh worktrees
 
 Every builder starts in a fresh Git worktree, which has your tracked code but none of your ignored dependency state, such as `node_modules`.

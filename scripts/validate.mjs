@@ -15,6 +15,7 @@ const steps = [
   "format:check",
   "lint",
   "typecheck",
+  "test:validation",
   "test",
   "test:plugin",
   "build",
@@ -62,6 +63,12 @@ for (const step of steps) {
       }))
       .sort((left, right) => right.durationMs - left.durationMs)
       .slice(0, 10);
+    report.tests = {
+      total: results.numTotalTests,
+      passed: results.numPassedTests,
+      pending: results.numPendingTests,
+      files: results.testResults.length,
+    };
   }
 }
 

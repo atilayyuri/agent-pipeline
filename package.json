@@ -12,6 +12,8 @@
     "test": "pnpm --recursive test",
     "typecheck": "pnpm --recursive typecheck",
     "validate": "node scripts/validate.mjs",
+    "validate:local": "node scripts/validate-local.mjs",
+    "test:validation": "node --test scripts/validate-local*.test.mjs",
     "docs:check": "node --test scripts/check-docs.test.mjs && node scripts/check-docs.mjs",
     "test:plugin": "node --test plugin/scripts/*.test.mjs"
   },

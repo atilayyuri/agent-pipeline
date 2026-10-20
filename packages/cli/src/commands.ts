@@ -3319,24 +3319,10 @@ async function commandBuildSync(
       "Base synchronization must run from the owned worktree root",
     );
   }
-  if (pr !== undefined) {
-    const pull = await ready.github.getPullRequest(pr);
-    const build = decodeArtifact(pull.body, "build-record");
-    if (
-      pull.state.toLowerCase() !== "open" ||
-      pull.author !== ready.actor ||
-      pull.headRef !== ready.branch ||
-      pull.baseRef !== ready.policy.refName ||
-      build?.issue !== issue ||
-      build.builder !== ready.actor ||
-      build.laneNonce !== laneNonce
-    ) {
-      throw new OutcomeError(
-        "BLOCKED",
-        "PR identity does not match the claimed issue branch",
-      );
-    }
-  }
+  const repair =
+    pr === undefined
+      ? undefined
+      : await repairBuildState(commandContext, ready, pr, true);
   if (resume) {
     const identity = await ready.github.currentActorIdentity();
     if (identity.login !== ready.actor) {
@@ -3358,11 +3344,17 @@ async function commandBuildSync(
       pr,
       "sync",
     );
+    const observedRepair =
+      repair === undefined
+        ? undefined
+        : await repairBuildState(commandContext, observed, repair.pr);
     if (
       observed.sha !== completed.sha ||
       observed.branch !== ready.branch ||
       observed.claim.tokenNonce !== ready.claim.tokenNonce ||
-      observed.policy.commitSha !== ready.policy.commitSha
+      observed.policy.commitSha !== ready.policy.commitSha ||
+      (repair !== undefined &&
+        observedRepair?.publishedHeadSha !== repair.publishedHeadSha)
     ) {
       throw new OutcomeError(
         "STALE",
@@ -3379,6 +3371,7 @@ async function commandBuildSync(
         resolved: completed.resolved,
         policySha: ready.policy.commitSha,
         configDigest: ready.policy.configDigest,
+        ...(observedRepair === undefined ? {} : { repair: observedRepair }),
       },
     );
   }
@@ -3394,11 +3387,17 @@ async function commandBuildSync(
     pr,
     "sync",
   );
+  const checkedRepair =
+    repair === undefined
+      ? undefined
+      : await repairBuildState(commandContext, checked, repair.pr);
   if (
     checked.sha !== ready.sha ||
     checked.branch !== ready.branch ||
     checked.claim.tokenNonce !== ready.claim.tokenNonce ||
-    checked.policy.commitSha !== ready.policy.commitSha
+    checked.policy.commitSha !== ready.policy.commitSha ||
+    (repair !== undefined &&
+      checkedRepair?.publishedHeadSha !== repair.publishedHeadSha)
   ) {
     throw new OutcomeError(
       "STALE",
@@ -3438,11 +3437,17 @@ async function commandBuildSync(
     pr,
     "sync",
   );
+  const observedRepair =
+    repair === undefined
+      ? undefined
+      : await repairBuildState(commandContext, observed, repair.pr);
   if (
     observed.sha !== merged.sha ||
     observed.branch !== ready.branch ||
     observed.claim.tokenNonce !== ready.claim.tokenNonce ||
-    observed.policy.commitSha !== ready.policy.commitSha
+    observed.policy.commitSha !== ready.policy.commitSha ||
+    (repair !== undefined &&
+      observedRepair?.publishedHeadSha !== repair.publishedHeadSha)
   ) {
     throw new OutcomeError(
       "STALE",
@@ -3461,32 +3466,93 @@ async function commandBuildSync(
       policySha: ready.policy.commitSha,
       configDigest: ready.policy.configDigest,
       idempotent: merged.idempotent,
+      ...(observedRepair === undefined ? {} : { repair: observedRepair }),
     },
   );
 }
 
-async function buildReviewVerdicts(
+async function repairBuildState(
+  commandContext: CommandContext,
   ready: Awaited<ReturnType<typeof assertBuildReady>>,
-  prNumber: number | undefined,
-): Promise<BuildReviewVerdict[]> {
-  const reviewVerdicts: BuildReviewVerdict[] = [];
-  if (prNumber !== undefined) {
-    const pull = await ready.github.getPullRequest(prNumber);
-    const build = decodeArtifact(pull.body, "build-record");
-    if (
-      pull.state.toLowerCase() !== "open" ||
-      pull.author !== ready.actor ||
-      pull.headRef !== ready.branch ||
-      pull.baseRef !== ready.policy.refName ||
-      build?.issue !== ready.issue.number ||
-      build.builder !== ready.actor ||
-      build.laneNonce !== ready.claim.laneNonce
-    ) {
+  prNumber: number,
+  fetchMissing = false,
+  pull?: GitHubPullRequest,
+) {
+  pull ??= await ready.github.getPullRequest(prNumber);
+  const build = decodeArtifact(pull.body, "build-record");
+  if (
+    pull.state.toLowerCase() !== "open" ||
+    pull.author !== ready.actor ||
+    pull.headRef !== ready.branch ||
+    pull.baseRef !== ready.policy.refName ||
+    build?.issue !== ready.issue.number ||
+    build.builder !== ready.actor ||
+    build.laneNonce !== ready.claim.laneNonce
+  ) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "PR identity does not match the claimed issue branch",
+    );
+  }
+  if (!(await commandContext.git.hasCommit(pull.headSha))) {
+    if (!fetchMissing) {
       throw new OutcomeError(
-        "BLOCKED",
-        "PR identity does not match the claimed issue branch",
+        "STALE",
+        "Published PR head is missing locally; run build sync before preparation",
       );
     }
+    await commandContext.git.fetchCommit(ready.github.repository, pull.headSha);
+  }
+  if (!(await commandContext.git.isAncestor(pull.headSha, ready.sha))) {
+    throw new OutcomeError(
+      "OPERATE_RECOVER_REQUIRED",
+      "Local lane head does not descend from the published PR head. Stop the supervisor and run operate recover to check lane ownership before operator reconciliation; recovery never resets diverged history",
+      {
+        issue: ready.issue.number,
+        pr: prNumber,
+        branch: ready.branch,
+        localHeadSha: ready.sha,
+        publishedHeadSha: pull.headSha,
+        recovery: {
+          argv: [
+            "agent-pipeline",
+            "operate",
+            "recover",
+            "--issue",
+            String(ready.issue.number),
+          ],
+        },
+      },
+    );
+  }
+  return {
+    pr: prNumber,
+    publishedHeadSha: pull.headSha,
+    localHeadSha: ready.sha,
+    state:
+      ready.sha === pull.headSha
+        ? ("at-pr-head" as const)
+        : ("committed-unpushed" as const),
+    commits: await commandContext.git.commitsAfter(pull.headSha),
+  };
+}
+
+async function buildRepairContext(
+  commandContext: CommandContext,
+  ready: Awaited<ReturnType<typeof assertBuildReady>>,
+  prNumber: number | undefined,
+) {
+  const reviewVerdicts: BuildReviewVerdict[] = [];
+  let repair: Awaited<ReturnType<typeof repairBuildState>> | undefined;
+  if (prNumber !== undefined) {
+    const pull = await ready.github.getPullRequest(prNumber);
+    repair = await repairBuildState(
+      commandContext,
+      ready,
+      prNumber,
+      false,
+      pull,
+    );
     // Reviewers judged the PR under its recorded base policy, so their verdicts
     // are read under that policy even when the builder's live policy moved.
     const latest = latestReviewVerdicts(
@@ -3521,7 +3587,7 @@ async function buildReviewVerdicts(
       );
     }
   }
-  return reviewVerdicts;
+  return { reviewVerdicts, ...(repair === undefined ? {} : { repair }) };
 }
 
 async function commandBuildPrepare(
@@ -3549,7 +3615,7 @@ async function commandBuildPrepare(
       sha: ready.sha,
       policySha: ready.policy.commitSha,
       configDigest: ready.policy.configDigest,
-      reviewVerdicts: await buildReviewVerdicts(ready, prNumber),
+      ...(await buildRepairContext(commandContext, ready, prNumber)),
       setup: { state: "not-configured" },
       untrustedContract: {
         title: ready.issue.title,
@@ -3618,7 +3684,7 @@ async function commandBuildPrepare(
     sha: ready.sha,
     policySha: ready.policy.commitSha,
     configDigest: ready.policy.configDigest,
-    reviewVerdicts: await buildReviewVerdicts(ready, prNumber),
+    ...(await buildRepairContext(commandContext, ready, prNumber)),
     setup: {
       state: state.prepared ? "reused" : "completed",
       argv: setup.run,

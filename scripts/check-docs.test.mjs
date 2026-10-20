@@ -192,6 +192,16 @@ test("API-field exclusions do not hide similarly named missing files", async (t)
   );
 });
 
+test("repair response metadata is an API field, not a repository pointer", async (t) => {
+  const root = fixture(t, { "README.md": "`data.repair`" });
+  assert.equal((await checkDocumentation(root, ["README.md"])).pointers, 0);
+  writeFileSync(path.join(root, "README.md"), "`data.repair.md`");
+  await assert.rejects(
+    checkDocumentation(root, ["README.md"]),
+    /pointer data\.repair\.md does not exist/,
+  );
+});
+
 test("fails closed on zero Markdown files and zero pointer scope", async (t) => {
   const root = fixture(t, { "other.md": "# Other" });
   await assert.rejects(checkDocumentation(root, []), /zero .md files/);

@@ -183,6 +183,8 @@ If another commit is pushed at step 5 or 6, the old evidence and verdicts become
 
 If `build sync` reports a conflict and confirms a clean restoration, the builder retries once with `--keep-conflicts`, resolves only the reported conflicted files while preserving both changes, and completes the merge with `--continue`. It then prepares the new head and reruns required verification without reusing old evidence. A resolution that would expand the issue's scope or alter the base change's behaviour stops for the operator instead; raw Git merge, rebase, and force push are never permitted.
 
+A repair worker may resume local commits that descend from the published PR head. Guarded `build sync` and `build prepare` report the validated heads and inherited commits in `data.repair`; the next builder freshly verifies and pushes that local head without needing another commit. A repair stage that commits without publishing reports `delivery: "committed-unpushed"` and `BUILD_PUSH_REQUIRED` (exit 21), not delivery success. Resume it through the supervisor. A non-descendant stops with `OPERATE_RECOVER_REQUIRED` (exit 22) and an `operate recover` argv for checking stopped lane ownership before operator reconciliation; recovery does not reset or discard diverged history.
+
 Local validation uses the CLI's explicit changed-file inventory, preserved by
 credential-scoped verification. If an older installed CLI omits
 `AGENT_PIPELINE_CHANGED_FILES`, `pnpm validate:local` reports the fallback and runs

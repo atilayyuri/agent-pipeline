@@ -132,7 +132,8 @@ export interface AgentStageReport {
   pr?: number;
   namespace?: string;
   execution: "completed" | "failed" | "parked" | "dry-run";
-  delivery: "not-asserted" | "committed" | "pull-request";
+  delivery:
+    "not-asserted" | "committed" | "committed-unpushed" | "pull-request";
   elapsedMs: number;
   workerCount: number;
   observation: Omit<LaneReport, "status">;
@@ -1524,6 +1525,30 @@ async function runLane(
         );
         observe(after);
         if (lease !== undefined) lease = after;
+        if (beforeCommit !== undefined) {
+          const afterCommit = await git(
+            dependencies,
+            cwd,
+            ["rev-parse", "HEAD"],
+            workerRole,
+          );
+          if (afterCommit !== beforeCommit)
+            report.commit = { before: beforeCommit, after: afterCommit };
+          if (
+            after.pr !== undefined &&
+            after.headSha !== undefined &&
+            (route.pr === undefined ||
+              (route.pr === after.pr &&
+                route.headSha !== undefined &&
+                after.headSha !== route.headSha))
+          ) {
+            report.pullRequest = {
+              number: after.pr,
+              ...(route.pr === undefined ? {} : { before: route.headSha }),
+              after: after.headSha,
+            };
+          }
+        }
         if (report.phase === "needs-operator") {
           report.reason = after.stop!;
           if (renewalFailure !== undefined) report.error = renewalFailure;
@@ -1550,30 +1575,6 @@ async function runLane(
                 ? "cancelled"
                 : "worker-failed";
           return report;
-        }
-        if (beforeCommit !== undefined) {
-          const afterCommit = await git(
-            dependencies,
-            cwd,
-            ["rev-parse", "HEAD"],
-            workerRole,
-          );
-          if (afterCommit !== beforeCommit)
-            report.commit = { before: beforeCommit, after: afterCommit };
-          if (
-            after.pr !== undefined &&
-            after.headSha !== undefined &&
-            (route.pr === undefined ||
-              (route.pr === after.pr &&
-                route.headSha !== undefined &&
-                after.headSha !== route.headSha))
-          ) {
-            report.pullRequest = {
-              number: after.pr,
-              ...(route.pr === undefined ? {} : { before: route.headSha }),
-              after: after.headSha,
-            };
-          }
         }
         if (options.singleStage) {
           report.reason = "stage-executed";
@@ -1948,13 +1949,18 @@ export async function runAgentStage(
       : { namespace: options.namespace }),
     execution,
     delivery:
-      options.role !== "builder" || execution !== "completed"
-        ? "not-asserted"
-        : lane.pullRequest !== undefined
-          ? "pull-request"
-          : lane.commit !== undefined
-            ? "committed"
-            : "not-asserted",
+      options.role === "builder" &&
+      initialRoute.pr !== undefined &&
+      lane.commit !== undefined &&
+      lane.pullRequest === undefined
+        ? "committed-unpushed"
+        : options.role !== "builder" || execution !== "completed"
+          ? "not-asserted"
+          : lane.pullRequest !== undefined
+            ? "pull-request"
+            : lane.commit !== undefined
+              ? "committed"
+              : "not-asserted",
     elapsedMs: Math.round(performance.now() - started),
     workerCount: lane.workers.filter((worker) => worker.started).length,
     observation,

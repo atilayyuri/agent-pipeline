@@ -2009,29 +2009,40 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     expect(result.observation.commit).toBeUndefined();
   });
 
-  it("preserves commit-only repair delivery when the PR head is unchanged", async () => {
-    const { dependencies } = await fixture({ repair: true, commit: 1 });
-    const initial = await runAgentStage(
-      { role: "builder", issue: 1, runtime: "claude" },
-      dependencies,
-    );
-    const result = await runAgentStage(
-      { role: "builder", pr: 101, runtime: "claude" },
-      dependencies,
-    );
-    expect(result).toMatchObject({
-      execution: "completed",
-      delivery: "committed",
-      observation: {
-        commit: { before: initial.observation.commit?.after },
-        observed: { headSha: initial.observation.observed?.headSha },
-      },
-    });
-    expect(result.observation.commit?.after).not.toBe(
-      result.observation.commit?.before,
-    );
-    expect(result.observation.pullRequest).toBeUndefined();
-  });
+  it.each([false, true])(
+    "names committed-unpushed repair state even when the worker fails (%s)",
+    async (fail) => {
+      const { dependencies } = await fixture({ repair: true, commit: 1 });
+      const initial = await runAgentStage(
+        { role: "builder", issue: 1, runtime: "claude" },
+        dependencies,
+      );
+      if (fail) {
+        const executable = dependencies.executableArgs?.[0];
+        expect(executable).toBeTypeOf("string");
+        await writeFile(
+          executable!,
+          `${await readFile(executable!, "utf8")}\nprocess.exit(1);\n`,
+        );
+      }
+      const result = await runAgentStage(
+        { role: "builder", pr: 101, runtime: "claude" },
+        dependencies,
+      );
+      expect(result).toMatchObject({
+        execution: fail ? "failed" : "completed",
+        delivery: "committed-unpushed",
+        observation: {
+          commit: { before: initial.observation.commit?.after },
+          observed: { headSha: initial.observation.observed?.headSha },
+        },
+      });
+      expect(result.observation.commit?.after).not.toBe(
+        result.observation.commit?.before,
+      );
+      expect(result.observation.pullRequest).toBeUndefined();
+    },
+  );
 
   it("does not credit a PR head change observed before the repair worker starts", async () => {
     const { dependencies } = await fixture({ repair: true });

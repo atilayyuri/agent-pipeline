@@ -97,6 +97,8 @@ describe("managed runtime processes", () => {
           runtime: "copilot",
           role: "builder",
           issue: 42,
+          pr: 55,
+          headSha: "a".repeat(40),
           cwd: root,
           laneNonce: "test-lane",
           stageDirectory: path.join(root, "stage"),
@@ -147,6 +149,11 @@ describe("managed runtime processes", () => {
       expect(expected * 1_000).toBeLessThanOrEqual(worker);
       const args = runner.requests[0]!.args!;
       const prompt = args[args.indexOf("-p") + 1]!;
+      expect(prompt).toContain(`assigned published head is ${"a".repeat(40)}`);
+      expect(prompt).toContain(
+        "not a requirement that the local lane head equal it",
+      );
+      expect(prompt).toContain("local descendant commits may continue");
       expect(prompt).toContain(
         `longest verification command timeout is ${verification} seconds`,
       );

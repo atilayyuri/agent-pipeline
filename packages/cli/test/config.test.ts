@@ -100,6 +100,56 @@ describe("configuration", () => {
     ).toEqual({ repairRounds: 5, machineryLaps: 3 });
   });
 
+  it("defaults the lane cap and accepts independent repository worker limits", () => {
+    expect(testConfig().spendLimits).toEqual({ laneAiCredits: 2_000 });
+    expect(
+      PipelineConfigSchema.parse({
+        ...testConfig(),
+        spendLimits: {
+          laneAiCredits: 10_000,
+          builderAiCredits: 2_000,
+          reviewerAiCredits: 300,
+        },
+      }).spendLimits,
+    ).toEqual({
+      laneAiCredits: 10_000,
+      builderAiCredits: 2_000,
+      reviewerAiCredits: 300,
+    });
+    expect(
+      PipelineConfigSchema.parse({
+        ...testConfig(),
+        spendLimits: { builderAiCredits: 30 },
+      }).spendLimits.laneAiCredits,
+    ).toBe(2_000);
+  });
+
+  it.each([0, -1, "2000", null, Infinity, NaN])(
+    "rejects invalid lane spend caps: %j",
+    (limit) => {
+      expect(() =>
+        PipelineConfigSchema.parse({
+          ...testConfig(),
+          spendLimits: { laneAiCredits: limit },
+        }),
+      ).toThrow();
+    },
+  );
+
+  it.each([0, -1, 29, "30", null, Infinity])(
+    "rejects unsupported worker credit limits: %j",
+    (limit) => {
+      for (const key of ["builderAiCredits", "reviewerAiCredits"]) {
+        expect(() =>
+          PipelineConfigSchema.parse({
+            ...testConfig(),
+            spendLimits: { [key]: limit },
+          }),
+        ).toThrow();
+      }
+    },
+  );
+
   it.each([0, -1, 1.5, "3", null, Number.MAX_SAFE_INTEGER + 1])(
     "rejects invalid retry limits: %j",
     (limit) => {

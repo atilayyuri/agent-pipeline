@@ -21,10 +21,10 @@ export interface RetryBudget {
 
 export type RetryStageUpdate = Pick<
   RetryStage,
-  "issue" | "stageId" | "role" | "status" | "code"
+  "issue" | "stageId" | "role" | "status" | "code" | "usage"
 >;
 
-const roleKeys = {
+export const retryRoleKeys = {
   triager: "triagers",
   planner: "planners",
   "plan-checker": "planCheckers",
@@ -136,7 +136,7 @@ export async function readRetryBudget(
       if (
         stage.actor !== comment.author ||
         stage.issue !== root ||
-        !config.roles[roleKeys[stage.role]].includes(stage.actor)
+        !config.roles[retryRoleKeys[stage.role]].includes(stage.actor)
       ) {
         throw new OutcomeError("MALFORMED", "Retry stage identity is invalid");
       }
@@ -247,7 +247,7 @@ export async function recordRetryStage(
   now: Date,
 ): Promise<void> {
   const actor = await adapter.currentActor();
-  if (!config.roles[roleKeys[update.role]].includes(actor)) {
+  if (!config.roles[retryRoleKeys[update.role]].includes(actor)) {
     throw new OutcomeError(
       "UNAUTHORIZED",
       "Actor cannot record this retry stage",

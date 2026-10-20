@@ -39,6 +39,8 @@ import {
 } from "./artifacts.js";
 import { GitAdapter } from "./git.js";
 import type { RetryStageUpdate } from "./retry-budget.js";
+import type { WorkerUsage } from "./usage.js";
+import { absent, unreadable } from "./reading.js";
 import { retryTransient } from "./transient-retry.js";
 
 export const maximumConcurrency = 8;
@@ -954,6 +956,7 @@ async function runLane(
   let activeStage:
     Pick<RetryStageUpdate, "issue" | "stageId" | "role"> | undefined;
   let settlingStage = false;
+  let stageUsage: WorkerUsage | undefined;
   const settleStage = async (
     status: RetryStageUpdate["status"],
     code?: string,
@@ -963,6 +966,10 @@ async function runLane(
     await dependencies.retryStage({
       ...activeStage,
       status,
+      usage: stageUsage ?? {
+        source: "runtime",
+        aiCredits: absent("Stage has no runtime usage record"),
+      },
       ...(code === undefined ? {} : { code }),
     });
     activeStage = undefined;
@@ -982,6 +989,7 @@ async function runLane(
         "repair-budget-spent",
         "machinery-budget-spent",
         "retry-budget-unreadable",
+        "spend-cap-reached",
       ].includes(route.stop ?? "")
     ) {
       report.phase = "needs-operator";
@@ -1032,6 +1040,7 @@ async function runLane(
         return report;
       }
       activeStage = { issue, stageId: randomUUID(), role: route.next };
+      stageUsage = undefined;
       metadata ??= await laneWorktree(dependencies, context, route);
       if (route.branch !== undefined && route.branch !== metadata.branch) {
         throw new OutcomeError(
@@ -1415,6 +1424,10 @@ async function runLane(
           workerRole === "builder"
             ? await git(dependencies, cwd, ["rev-parse", "HEAD"], workerRole)
             : undefined;
+        stageUsage = {
+          source: "runtime",
+          aiCredits: unreadable("Runtime usage collection did not complete"),
+        };
         const worker = await runRuntimeWorker(
           {
             ...(options.modelSelection === undefined
@@ -1487,6 +1500,7 @@ async function runLane(
           },
           dependencies,
         );
+        stageUsage = worker.usage;
         renewalStopped = true;
         if (timer !== undefined) clearInterval(timer);
         if (renewalExpiryTimer !== undefined) clearTimeout(renewalExpiryTimer);
@@ -1655,6 +1669,7 @@ async function runLane(
         "repair-budget-spent",
         "machinery-budget-spent",
         "retry-budget-unreadable",
+        "spend-cap-reached",
       ].includes(error.outcome.message)
     ) {
       report.reason = error.outcome.message;

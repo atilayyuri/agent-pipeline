@@ -146,6 +146,7 @@ import {
   retryLaneIssue,
   type RetryBudget,
 } from "./retry-budget.js";
+import { readLaneSpend, spendCapReached, type LaneSpend } from "./spend.js";
 
 export interface CommandEnvironment {
   cwd: string;
@@ -6248,6 +6249,11 @@ async function commandStatus(
               build.issue,
               policy.config,
             ),
+            spend: await readLaneSpend(
+              githubAdapter,
+              build.issue,
+              policy.config,
+            ),
           }),
     });
   }
@@ -6257,6 +6263,7 @@ async function commandStatus(
     number: resource.number,
     state,
     allowed: allowedTransitions(state),
+    spend: await readLaneSpend(githubAdapter, resource.number, policy.config),
     retryBudget: await readRetryBudget(
       githubAdapter,
       resource.number,
@@ -6507,6 +6514,7 @@ async function commandOperate(
         issue: resource.number,
       };
       let retryBudget: Reading<RetryBudget> | undefined;
+      let spend: Reading<LaneSpend> | undefined;
       const answer = (
         next: NextOperation["next"],
         stop: string | null,
@@ -6521,6 +6529,7 @@ async function commandOperate(
           baseSha: policy.commitSha,
           configDigest: policy.configDigest,
           ...(retryBudget === undefined ? {} : { retryBudget }),
+          ...(spend === undefined ? {} : { spend }),
         });
       if (resource.state.toLowerCase() !== "open")
         return answer(null, "issue is closed");
@@ -6539,6 +6548,13 @@ async function commandOperate(
           `child of epic #${link.epic}; it lands inside the epic lane`,
         );
       }
+      spend = await readLaneSpend(
+        githubAdapter,
+        resource.number,
+        policy.config,
+        comments,
+      );
+      if (spendCapReached(spend)) return answer(null, "spend-cap-reached");
       let prs: GitHubPullRequest[];
       try {
         prs = await githubAdapter.listPullRequests("all");
@@ -6663,6 +6679,7 @@ async function commandOperate(
     sha: live.headSha,
     ...(linkedIssue === undefined ? {} : { issue: linkedIssue }),
   };
+  let spend: Reading<LaneSpend> | undefined;
   const answer = (
     next: NextOperation["next"],
     stop: string | null,
@@ -6674,6 +6691,7 @@ async function commandOperate(
       stop,
       baseSha: live.baseSha,
       policySha: live.baseSha,
+      ...(spend === undefined ? {} : { spend }),
       ...extra,
     });
   if (live.state.toLowerCase() !== "open") {
@@ -6690,6 +6708,8 @@ async function commandOperate(
     );
     if (reason !== undefined) return answer(null, reason);
     const policy = await resolvePullRequestBasePolicy(githubAdapter, live);
+    spend = await readLaneSpend(githubAdapter, linkedIssue, policy.config);
+    if (spendCapReached(spend)) return answer(null, "spend-cap-reached");
     const retryBudget = await readRetryBudget(
       githubAdapter,
       linkedIssue,

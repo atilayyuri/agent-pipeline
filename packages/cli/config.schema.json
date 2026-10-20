@@ -368,6 +368,28 @@
       },
       "additionalProperties": false
     },
+    "spendLimits": {
+      "default": {
+        "laneAiCredits": 2000
+      },
+      "type": "object",
+      "properties": {
+        "laneAiCredits": {
+          "default": 2000,
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "builderAiCredits": {
+          "type": "number",
+          "minimum": 30
+        },
+        "reviewerAiCredits": {
+          "type": "number",
+          "minimum": 30
+        }
+      },
+      "additionalProperties": false
+    },
     "retryBudgets": {
       "default": {
         "repairRounds": 3,

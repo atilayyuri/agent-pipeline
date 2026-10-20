@@ -1,4 +1,6 @@
 import { lifecycleStates, type LifecycleState } from "./lifecycle.js";
+import type { Reading } from "./reading.js";
+import type { LaneSpend } from "./spend.js";
 
 /**
  * How a lane is read off its labels. Classification is TOLERANT by design: the
@@ -110,6 +112,7 @@ export interface BoardLane {
    */
   claim?: "live" | "abandoned" | "none";
   claimant?: string;
+  spend?: Reading<LaneSpend>;
 }
 
 export interface BoardProject {
@@ -195,6 +198,14 @@ export function headline(board: Board): string {
     .flatMap((project) => project.lanes)
     .filter((lane) => lane.claim === "abandoned").length;
   if (abandoned > 0) parts.push(`${abandoned} abandoned`);
+  const spendWarnings = board.projects
+    .flatMap((project) => project.lanes)
+    .filter(
+      (lane) =>
+        lane.spend?.state === "present" &&
+        ["warning", "cap-reached"].includes(lane.spend.value.budget),
+    ).length;
+  if (spendWarnings > 0) parts.push(`${spendWarnings} spend warnings`);
   parts.push(`${board.summary["in-flight"]} in flight`);
   parts.push(`${board.summary.available} available`);
   if (!board.claimsRead) parts.push("claims not read");

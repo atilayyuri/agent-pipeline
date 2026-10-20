@@ -11,6 +11,7 @@ import {
   type RetryStageUpdate,
 } from "../src/retry-budget.js";
 import { result, RoutingRunner, testConfig } from "./helpers.js";
+import { readLaneSpend, spendCapReached } from "../src/spend.js";
 
 const sha = "a".repeat(40);
 const policySha = "b".repeat(40);
@@ -172,6 +173,169 @@ function fixture() {
 }
 
 describe("GitHub-backed lane retry budgets", () => {
+  it("persists stage credits on GitHub across readers and never clears spend on a retry reset", async () => {
+    const f = fixture();
+    await recordRetryStage(
+      f.adapter,
+      f.config,
+      f.stage(1, "running"),
+      new Date(),
+    );
+    await recordRetryStage(
+      f.adapter,
+      f.config,
+      {
+        ...f.stage(1, "completed"),
+        usage: {
+          source: "runtime",
+          aiCredits: { state: "present", value: 1_500 },
+        },
+      },
+      new Date(),
+    );
+    await recordRetryStage(
+      f.adapter,
+      f.config,
+      {
+        ...f.stage(2, "stopped"),
+        usage: {
+          source: "runtime",
+          aiCredits: { state: "present", value: 100 },
+        },
+      },
+      new Date(),
+    );
+    await recordRetryStage(
+      f.adapter,
+      f.config,
+      {
+        ...f.stage(3, "completed"),
+        usage: {
+          source: "runtime",
+          aiCredits: {
+            state: "absent",
+            reason: "Runtime has no credit accounting",
+          },
+        },
+      },
+      new Date(),
+    );
+    await recordRetryStage(
+      f.adapter,
+      f.config,
+      {
+        ...f.stage(4, "completed"),
+        usage: {
+          source: "runtime",
+          aiCredits: { state: "unreadable", reason: "Malformed report" },
+        },
+      },
+      new Date(),
+    );
+    await recordRetryStage(
+      f.adapter,
+      f.config,
+      f.stage(5, "completed"),
+      new Date(),
+    );
+    f.reset();
+    const spend = await readLaneSpend({ ...f.adapter }, 9, f.config);
+    expect(spend).toEqual({
+      state: "present",
+      value: {
+        issue: 9,
+        knownAiCredits: 1_600,
+        capAiCredits: 2_000,
+        unknownStages: 3,
+        complete: false,
+        budget: "warning",
+      },
+    });
+    expect(spendCapReached(spend)).toBe(false);
+    expect(await readRetryBudget(f.adapter, 9, f.config)).toMatchObject({
+      state: "present",
+      value: { machineryLaps: { used: 0, limit: 3 } },
+    });
+  });
+
+  it("counts epic child stages on the root lane and ignores untrusted spend", async () => {
+    const f = fixture();
+    f.add(
+      10,
+      encodeArtifact("epic-child", {
+        version: 1,
+        kind: "epic-child",
+        epic: 9,
+        planDigest: "e".repeat(64),
+        actor: "human",
+        taskId: "child",
+        createdAt: new Date().toISOString(),
+      }),
+      "human",
+    );
+    await recordRetryStage(
+      f.adapter,
+      f.config,
+      {
+        ...f.stage(1, "completed"),
+        usage: {
+          source: "runtime",
+          aiCredits: { state: "present", value: 2_000 },
+        },
+      },
+      new Date(),
+    );
+    f.add(9, "<!-- agent-pipeline:retry-stage:v1\n{}\n-->", "outsider");
+    const spend = await readLaneSpend(f.adapter, 10, f.config);
+    expect(spend).toMatchObject({
+      state: "present",
+      value: { issue: 9, knownAiCredits: 2_000, budget: "cap-reached" },
+    });
+    expect(spendCapReached(spend)).toBe(true);
+  });
+
+  it("marks unavailable spend history as unreadable, not a zero total or a spend stop", async () => {
+    const f = fixture();
+    const spend = await readLaneSpend(
+      {
+        listIssueComments: () =>
+          Promise.reject(new OutcomeError("TRANSIENT", "Offline")),
+      },
+      9,
+      f.config,
+    );
+    expect(spend).toEqual({
+      state: "unreadable",
+      reason: "TRANSIENT: Offline",
+    });
+    expect(spendCapReached(spend)).toBe(false);
+  });
+
+  it("does not turn malformed cost into a retry-history failure or an under-budget claim", async () => {
+    const f = fixture();
+    f.add(
+      9,
+      `<!-- agent-pipeline:retry-stage:v1\n${JSON.stringify({
+        version: 1,
+        kind: "retry-stage",
+        actor: "builder",
+        createdAt: new Date().toISOString(),
+        ...f.stage(1, "completed"),
+        usage: {
+          source: "runtime",
+          aiCredits: { state: "present", value: -1 },
+        },
+      })}\n-->`,
+    );
+    expect(await readRetryBudget(f.adapter, 9, f.config)).toMatchObject({
+      state: "present",
+    });
+    expect(await readLaneSpend(f.adapter, 9, f.config)).toMatchObject({
+      state: "present",
+      value: { unknownStages: 1, complete: false, budget: "incomplete" },
+    });
+  });
+
   it("reads proven zero with independently configurable limits", async () => {
     const f = fixture();
     f.config.retryBudgets = { repairRounds: 4, machineryLaps: 2 };
@@ -466,6 +630,120 @@ describe("retry routing, status and human-only reset", () => {
     return (args: string[]) =>
       executeCommand(args, { cwd: process.cwd(), runner });
   }
+
+  it.each([
+    { credits: 1_599.999999999, budget: "under-budget", stop: null },
+    { credits: 1_600, budget: "warning", stop: null },
+    { credits: 1_999.999999999, budget: "warning", stop: null },
+    { credits: 2_000, budget: "cap-reached", stop: "spend-cap-reached" },
+    { credits: 2_001, budget: "cap-reached", stop: "spend-cap-reached" },
+  ])(
+    "routes at the exact $credits AI credit threshold",
+    async ({ credits, budget, stop }) => {
+      const f = fixture();
+      await recordRetryStage(
+        f.adapter,
+        f.config,
+        {
+          ...f.stage(1, "completed"),
+          usage: {
+            source: "runtime",
+            aiCredits: { state: "present", value: credits },
+          },
+        },
+        new Date(),
+      );
+      const invoke = commands(f);
+      expect(
+        await invoke(["operate", "next-state", "--issue", "9"]),
+      ).toMatchObject({
+        code: "OK",
+        data: { next: stop === null ? "builder" : null, stop },
+      });
+      expect(await invoke(["status", "9"])).toMatchObject({
+        data: {
+          spend: {
+            state: "present",
+            value: {
+              knownAiCredits: credits,
+              capAiCredits: 2_000,
+              complete: true,
+              unknownStages: 0,
+              budget,
+            },
+          },
+        },
+      });
+    },
+  );
+
+  it("keeps absent/unreadable costs running, reports the unknown-stage count, and gates PRs at the same known cap", async () => {
+    const f = fixture();
+    for (const [id, state] of [
+      [1, "absent"],
+      [2, "unreadable"],
+    ] as const) {
+      await recordRetryStage(
+        f.adapter,
+        f.config,
+        {
+          ...f.stage(id, "completed"),
+          usage: {
+            source: "runtime",
+            aiCredits: { state, reason: "No billed accounting" },
+          },
+        },
+        new Date(),
+      );
+    }
+    const invoke = commands(f);
+    expect(
+      await invoke(["operate", "next-state", "--issue", "9"]),
+    ).toMatchObject({
+      data: {
+        next: "builder",
+        stop: null,
+        spend: {
+          state: "present",
+          value: { complete: false, unknownStages: 2, budget: "incomplete" },
+        },
+      },
+    });
+    expect(await invoke(["status", "9"])).toMatchObject({
+      data: {
+        spend: {
+          value: {
+            knownAiCredits: 0,
+            capAiCredits: 2_000,
+            unknownStages: 2,
+            budget: "incomplete",
+          },
+        },
+      },
+    });
+    await recordRetryStage(
+      f.adapter,
+      f.config,
+      {
+        ...f.stage(3, "completed"),
+        usage: {
+          source: "runtime",
+          aiCredits: { state: "present", value: 2_000 },
+        },
+      },
+      new Date(),
+    );
+    f.pr();
+    expect(await invoke(["operate", "next-state", "--pr", "7"])).toMatchObject({
+      data: {
+        next: null,
+        stop: "spend-cap-reached",
+        spend: {
+          value: { knownAiCredits: 2_000, complete: false, unknownStages: 2 },
+        },
+      },
+    });
+  });
 
   it.each(["repair-budget-spent", "machinery-budget-spent"] as const)(
     "stops at the exact %s threshold and reports both limits",

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { OutcomeError } from "./outcome.js";
+import { WorkerUsageSchema } from "./usage.js";
 
 const shaSchema = z.string().regex(/^[0-9a-f]{40}$/);
 const digestSchema = z.string().regex(/^[0-9a-f]{64}$/);
@@ -431,6 +432,13 @@ export const RetryStageSchema = z
     ]),
     status: z.enum(["running", "completed", "machinery-failed", "stopped"]),
     code: z.string().min(1).max(100).optional(),
+    usage: WorkerUsageSchema.catch(() => ({
+      source: "runtime" as const,
+      aiCredits: {
+        state: "unreadable" as const,
+        reason: "Stored stage usage is malformed",
+      },
+    })).optional(),
     createdAt: timestampSchema,
   })
   .strict();

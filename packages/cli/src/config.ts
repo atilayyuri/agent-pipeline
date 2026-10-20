@@ -5,6 +5,7 @@ import YAML from "yaml";
 import { z } from "zod";
 import { OutcomeError } from "./outcome.js";
 import { CLI_VERSION } from "./version.js";
+import { COPILOT_MIN_AI_CREDITS } from "./runtime-policy.js";
 
 const commandSchema = z
   .object({
@@ -147,6 +148,14 @@ export const PipelineConfigSchema = z
         claimTtlSeconds: 900,
         maxClockSkewSeconds: 30,
       }),
+    spendLimits: z
+      .object({
+        laneAiCredits: z.number().positive().default(2_000),
+        builderAiCredits: z.number().min(COPILOT_MIN_AI_CREDITS).optional(),
+        reviewerAiCredits: z.number().min(COPILOT_MIN_AI_CREDITS).optional(),
+      })
+      .strict()
+      .default({ laneAiCredits: 2_000 }),
     retryBudgets: z
       .object({
         repairRounds: z

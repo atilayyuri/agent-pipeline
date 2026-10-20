@@ -237,7 +237,7 @@ describe("board command", () => {
     const outcome = await commandBoard(
       context(),
       parseArguments(["--project", "owner/repo"]),
-      async () => access,
+      () => Promise.resolve(access),
     );
     const board = outcome.data as Board;
     expect(board.unreachable).toEqual([]);

@@ -6514,7 +6514,7 @@ async function commandOperate(
         issue: resource.number,
       };
       let retryBudget: Reading<RetryBudget> | undefined;
-      let spend: Reading<LaneSpend> | undefined;
+      let spend: Reading<LaneSpend> | undefined = undefined;
       const answer = (
         next: NextOperation["next"],
         stop: string | null,

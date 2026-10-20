@@ -651,13 +651,15 @@ writeFileSync(${JSON.stringify(path.join(f.root, ".git", "credits-args.json"))},
 console.log(JSON.stringify({type:'session.usage_record',data:{totalNanoAiu:2000000000000}}));`,
       );
       f.dependencies.executableArgs = [script];
-      f.dependencies.workerConfig = async () => ({
-        commands: {},
-        spendLimits: { laneAiCredits: 2_000, builderAiCredits: 1_200 },
-      });
+      f.dependencies.workerConfig = () =>
+        Promise.resolve({
+          commands: {},
+          spendLimits: { laneAiCredits: 2_000, builderAiCredits: 1_200 },
+        });
       const stages: RetryStageUpdate[] = [];
-      f.dependencies.retryStage = async (update) => {
+      f.dependencies.retryStage = (update) => {
         stages.push(update);
+        return Promise.resolve();
       };
       const execute = f.dependencies.execute;
       f.dependencies.execute = (argv, scope) => {

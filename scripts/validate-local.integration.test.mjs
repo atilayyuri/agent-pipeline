@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -16,8 +17,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 test("local validation without the inventory invokes the full validator and reports the fallback", () => {
-  const root = mkdtempSync(
-    path.join(tmpdir(), "pipeline-validation-fallback-"),
+  const root = realpathSync(
+    mkdtempSync(path.join(tmpdir(), "pipeline-validation-fallback-")),
   );
   try {
     mkdirSync(path.join(root, "scripts"));

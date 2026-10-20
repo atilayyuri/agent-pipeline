@@ -17,7 +17,7 @@ Write the five asserted sections to a file, in this order and no others: `## Est
 
 Seal with `agent-pipeline handoff seal --issue $ARGUMENTS --asserted-file PATH [--dry-run]`.
 
-Seal from a named branch with readable git state. A detached HEAD returns `BLOCKED`; unreadable branch, head, working-tree state, or remote-branch presence also fails before posting, including with `--dry-run`. Check out the issue branch first. The branch may be unpushed; its remote presence is recorded when sealing. Uncommitted work is allowed and recorded.
+Seal from a named branch with readable git state. A detached HEAD returns `BLOCKED`; unreadable branch, head, or working-tree state also fails before posting, including with `--dry-run`. Check out the issue branch first. The branch may be unpushed. Uncommitted work is allowed and recorded. The sealed artifact keeps its existing schema so older CLIs can decode new packs; remote-branch presence is checked only when reading.
 
 Establish only what an artifact supports. Everything else belongs under `In flight` or `Open questions`, because the successor spends its first minutes on whatever `Established` claims.
 
@@ -27,11 +27,11 @@ Read with `agent-pipeline handoff read --issue $ARGUMENTS`.
 
 The CLI re-derives the ground before returning. `proven` stays the sealed snapshot; `current` contains the live issue, linked pull request (including a sealed PR that has since closed or merged), and local git fields.
 
-`drift` lists changed fields with `field`, `sealed`, and `current` values. Labels compare as a set, not by ordering. An empty list means every field was re-derived and matched. Read failures return a non-OK outcome, never an empty all-clear list.
+`drift` lists changed fields with `field`, `sealed`, and `current` values. Labels compare as a set, not by ordering. An empty list means every field was re-derived and matched. Failures to re-derive recorded fields return a non-OK outcome, never an empty all-clear list.
 
 On a different or detached checkout, `branch`, `headSha`, and `treeClean` appear in `notComparable`, not as drift. In that case `drift` is `null` and `comparableDrift` lists changes in the remaining fields; switch to the sealed branch for a complete comparison. Older packs remain readable, including their asserted half: a missing sealed branch makes all three local fields not comparable, while a missing sealed head makes `headSha` not comparable even on the same branch.
 
-`nextActStale: true` means the sealed PR closed or merged after sealing, or a branch recorded as present on the remote at sealing is now absent. A never-pushed branch is not newly stale. `remoteBranch` reports `sealed` and `current` presence; `null` means unknown. Older packs lack a sealed remote baseline, and a missing sealed branch prevents the current lookup, so a false stale flag is not an all-clear for those packs. Reconsider the asserted `Next act` against the current state rather than executing it. `stalePolicy: true` separately means the policy moved since sealing. Reading posts nothing.
+`nextActStale: true` means the sealed PR closed or merged after sealing, or the sealed branch is absent from the remote, including a never-pushed branch. `remoteBranch.current` reports current presence; `null` means the pack lacks a branch, preventing the lookup, so a false stale flag is not an all-clear in that case. There is no sealed remote baseline: all new state is computed at read time and appears only in the read output. Reconsider the asserted `Next act` against the current state rather than executing it. `stalePolicy: true` separately means the policy moved since sealing. Reading posts nothing.
 
 `assertedIntact: false` means the prose was edited after sealing and no longer matches its digest. Treat that half as unsigned.
 

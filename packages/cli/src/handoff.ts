@@ -189,7 +189,6 @@ function renderProven(pack: HandoffPack): string {
   );
   rows.push(
     `| working tree | ${pack.proven.treeClean ? "clean" : "carries uncommitted changes"} |`,
-    `| remote branch | ${pack.remoteBranchExists === undefined ? "not recorded" : pack.remoteBranchExists ? "present" : "absent"} |`,
   );
   return ["| fact | value |", "| --- | --- |", ...rows].join("\n");
 }

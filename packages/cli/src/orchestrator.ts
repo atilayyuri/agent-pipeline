@@ -332,7 +332,7 @@ async function provenGround(
   issueState: string,
   issueLabels: string[],
   pr: GitHubPullRequest | undefined,
-  strict = false,
+  requiredLocal = { branch: false, headSha: false },
 ) {
   let branch: string | undefined;
   let headSha: string | undefined;
@@ -340,13 +340,13 @@ async function provenGround(
     const current = await commandContext.git.branch();
     branch = current === "" ? undefined : current;
   } catch (error) {
-    if (strict) throw error;
+    if (requiredLocal.branch) throw error;
     branch = undefined;
   }
   try {
     headSha = await commandContext.git.headSha();
   } catch (error) {
-    if (strict) throw error;
+    if (requiredLocal.headSha) throw error;
     headSha = undefined;
   }
   return {
@@ -737,7 +737,7 @@ export async function commandHandoff(
       issue.state,
       issue.labels,
       pr,
-      true,
+      { branch: true, headSha: true },
     );
     if (proven.branch === undefined || proven.headSha === undefined) {
       throw new OutcomeError(
@@ -757,10 +757,6 @@ export async function commandHandoff(
       actor,
       createdAt: commandContext.clock.now().toISOString(),
       proven,
-      remoteBranchExists: await commandContext.git.remoteBranchExists(
-        policy.repository,
-        proven.branch,
-      ),
       assertedDigest: assertedDigest(asserted),
       policySha: policy.commitSha,
       configDigest: policy.configDigest,
@@ -832,7 +828,10 @@ export async function commandHandoff(
       issue.state,
       issue.labels,
       pr,
-      true,
+      {
+        branch: sealed.branch !== undefined,
+        headSha: sealed.headSha !== undefined,
+      },
     );
     const branchExists =
       sealed.branch === undefined
@@ -856,12 +855,9 @@ export async function commandHandoff(
       current,
       ...compareGround(sealed, current),
       remoteBranch: {
-        sealed: selected.pack.remoteBranchExists ?? null,
         current: branchExists ?? null,
       },
-      nextActStale:
-        prFinished ||
-        (selected.pack.remoteBranchExists === true && branchExists === false),
+      nextActStale: prFinished || branchExists === false,
       provenPolicySha: selected.pack.policySha,
       stalePolicy: selected.pack.policySha !== policy.commitSha,
       assertedIntact: selected.assertedIntact,

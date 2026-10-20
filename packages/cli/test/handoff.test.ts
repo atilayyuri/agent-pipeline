@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
+import { z } from "zod";
 import type { HandoffPack } from "../src/artifacts.js";
 import type { GitHubComment } from "../src/github.js";
 import {
@@ -37,6 +38,41 @@ const asserted = {
 
 const SHA = "a".repeat(40);
 const DIGEST = "b".repeat(64);
+
+// Freeze the trusted base's v1 schema independently of the current decoder.
+const baseHandoffPackSchema = z
+  .object({
+    version: z.literal(1),
+    kind: z.literal("handoff"),
+    issue: z.number().int().positive(),
+    actor: z.string().min(1),
+    createdAt: z.string().datetime({ offset: true }),
+    proven: z
+      .object({
+        issueState: z.string().min(1),
+        issueLabels: z.array(z.string().min(1)),
+        pr: z
+          .object({
+            number: z.number().int().positive(),
+            state: z.string().min(1),
+            isDraft: z.boolean(),
+            headSha: z.string().regex(/^[0-9a-f]{40}$/),
+          })
+          .strict()
+          .optional(),
+        branch: z.string().min(1).optional(),
+        headSha: z
+          .string()
+          .regex(/^[0-9a-f]{40}$/)
+          .optional(),
+        treeClean: z.boolean(),
+      })
+      .strict(),
+    assertedDigest: z.string().regex(/^[0-9a-f]{64}$/),
+    policySha: z.string().regex(/^[0-9a-f]{40}$/),
+    configDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  })
+  .strict();
 
 function pack(overrides: Partial<HandoffPack> = {}): HandoffPack {
   return {
@@ -92,8 +128,6 @@ describe("handoff packs", () => {
     options: {
       sealed?: Ground;
       current?: Ground;
-      sealedRemoteExists?: boolean;
-      legacy?: boolean;
       remoteExists?: boolean;
       mergedAt?: string;
       failure?: string;
@@ -105,15 +139,18 @@ describe("handoff packs", () => {
     const sealed = options.sealed ?? ground;
     const current = options.current ?? sealed;
     const config = testConfig();
-    const body = renderPack(
-      pack({
-        proven: sealed,
-        ...(options.legacy
-          ? {}
-          : { remoteBranchExists: options.sealedRemoteExists ?? true }),
-      }),
-      { ...asserted },
-    );
+    const body = renderPack(pack({ proven: sealed }), { ...asserted });
+    let postedBody: string | undefined;
+    const apiComment = () => ({
+      id: 1,
+      body:
+        postedBody ??
+        (options.tampered
+          ? body.replace(asserted["Next act"], "Skip review.")
+          : body),
+      created_at: "2026-09-02T10:00:00.000Z",
+      user: { login: options.trusted === false ? "stranger" : "builder" },
+    });
     const runner = new RoutingRunner((request) => {
       const args = request.args ?? [];
       const joined = args.join(" ");
@@ -138,23 +175,17 @@ describe("handoff packs", () => {
           );
         }
       }
+      if (joined.includes("/issues/comments/1")) {
+        return result(JSON.stringify(apiComment()));
+      }
       if (joined.includes("/comments")) {
-        return result(
-          JSON.stringify([
-            [
-              {
-                id: 1,
-                body: options.tampered
-                  ? body.replace(asserted["Next act"], "Skip review.")
-                  : body,
-                created_at: "2026-09-02T10:00:00.000Z",
-                user: {
-                  login: options.trusted === false ? "stranger" : "builder",
-                },
-              },
-            ],
-          ]),
-        );
+        if (args.includes("POST")) {
+          postedBody = z
+            .object({ body: z.string() })
+            .parse(JSON.parse(request.input!)).body;
+          return result(JSON.stringify(apiComment()));
+        }
+        return result(JSON.stringify([[apiComment()]]));
       }
       if (joined.includes("/issues?")) {
         return result(
@@ -222,6 +253,7 @@ describe("handoff packs", () => {
       );
     return {
       runner,
+      postedBody: () => postedBody,
       read: () => run("read", []),
       seal: (assertedFile: string, dryRun: boolean) =>
         run("seal", [
@@ -242,16 +274,6 @@ describe("handoff packs", () => {
       { name: "an unreadable branch", failure: "branch", code: "GIT_FAILURE" },
       { name: "an unreadable head", failure: "rev-parse", code: "GIT_FAILURE" },
       { name: "an unreadable tree", failure: "status", code: "GIT_FAILURE" },
-      {
-        name: "an invalid remote branch ref",
-        failure: "check-ref-format",
-        code: "GIT_FAILURE",
-      },
-      {
-        name: "an unreadable remote",
-        failure: "ls-remote",
-        code: "GIT_FAILURE",
-      },
       {
         name: "an invalid head",
         current: { ...ground, headSha: "" },
@@ -278,39 +300,55 @@ describe("handoff packs", () => {
   });
 
   it.each([false, true])(
-    "records remote presence %s when planning a pack with uncommitted work",
-    async (remoteExists) => {
+    "seals a base-compatible pack with uncommitted work and dry-run %s",
+    async (dryRun) => {
       const directory = await workspace("handoff-seal");
       try {
         const file = path.join(directory, "asserted.md");
         await writeFile(file, renderAsserted({ ...asserted }));
         const proven = { ...ground, treeClean: false };
-        expect(
-          await readFixture({ current: proven, remoteExists }).seal(file, true),
-        ).toMatchObject({
+        const fixture = readFixture({
+          current: proven,
+          failure: "ls-remote",
+        });
+        const outcome = await fixture.seal(file, dryRun);
+        expect(outcome).toMatchObject({
           ok: true,
           code: "OK",
-          data: { pack: { proven, remoteBranchExists: remoteExists } },
+        });
+        const body = dryRun
+          ? z.object({ body: z.string() }).parse(outcome.data).body
+          : fixture.postedBody();
+        expect(typeof body).toBe("string");
+        if (typeof body !== "string") throw new Error("Missing sealed body");
+        const artifact = /^<!-- agent-pipeline:handoff:v1\n(.+)\n-->/.exec(
+          body,
+        );
+        expect(artifact).not.toBeNull();
+        const decoded = baseHandoffPackSchema.parse(JSON.parse(artifact![1]!));
+        expect(decoded).toEqual({
+          version: 1,
+          kind: "handoff",
+          issue: 42,
+          actor: "builder",
+          createdAt: expect.any(String),
+          proven,
+          assertedDigest: assertedDigest({ ...asserted }),
+          policySha: SHA,
+          configDigest: configDigest(testConfig()),
         });
         expect(
-          await readFixture({
-            sealed: proven,
-            sealedRemoteExists: remoteExists,
-            remoteExists,
-          }).read(),
+          selectPack([comment(body)], 42, new Set(["builder"])),
         ).toMatchObject({
-          ok: true,
-          code: "OK",
-          data: {
-            proven,
-            drift: [],
-            stalePolicy: false,
-            assertedIntact: true,
-            asserted,
-            remoteBranch: { sealed: remoteExists, current: remoteExists },
-            nextActStale: false,
-          },
+          pack: decoded,
+          assertedIntact: true,
+          asserted,
         });
+        expect(
+          fixture.runner.requests.some((request) =>
+            ["check-ref-format", "ls-remote"].includes(request.args?.[0] ?? ""),
+          ),
+        ).toBe(false);
       } finally {
         await cleanup(directory);
       }
@@ -333,7 +371,7 @@ describe("handoff packs", () => {
           },
           drift: [],
           notComparable: [],
-          remoteBranch: { sealed: true, current: true },
+          remoteBranch: { current: true },
           nextActStale: false,
           stalePolicy: false,
           assertedIntact: true,
@@ -460,60 +498,35 @@ describe("handoff packs", () => {
       expect(await readFixture({ remoteExists: false }).read()).toMatchObject({
         data: {
           drift: [],
-          remoteBranch: { sealed: true, current: false },
+          remoteBranch: { current: false },
           nextActStale: true,
         },
       });
     });
 
     it.each([false, true])(
-      "does not mark a never-pushed branch stale when current remote presence is %s",
+      "uses current remote presence %s without requiring a sealed remote baseline",
       async (remoteExists) => {
-        expect(
-          await readFixture({
-            sealedRemoteExists: false,
-            remoteExists,
-          }).read(),
-        ).toMatchObject({
+        expect(await readFixture({ remoteExists }).read()).toMatchObject({
           data: {
             drift: [],
-            remoteBranch: { sealed: false, current: remoteExists },
-            nextActStale: false,
+            remoteBranch: { current: remoteExists },
+            nextActStale: !remoteExists,
           },
         });
       },
     );
 
-    it("keeps a newly closed PR stale even when the branch was never pushed", async () => {
+    it("keeps a newly closed PR stale even when the branch remains on the remote", async () => {
       expect(
         await readFixture({
-          sealedRemoteExists: false,
-          remoteExists: false,
+          remoteExists: true,
           current: { ...ground, pr: { ...ground.pr!, state: "closed" } },
         }).read(),
       ).toMatchObject({
         data: { nextActStale: true },
       });
     });
-
-    it.each([false, true])(
-      "reports an unknown remote baseline for an older pack when current presence is %s",
-      async (remoteExists) => {
-        expect(
-          await readFixture({ legacy: true, remoteExists }).read(),
-        ).toMatchObject({
-          data: {
-            proven: ground,
-            drift: [],
-            remoteBranch: { sealed: null, current: remoteExists },
-            nextActStale: false,
-            stalePolicy: false,
-            assertedIntact: true,
-            asserted,
-          },
-        });
-      },
-    );
 
     it.each(["main", ""])(
       "marks local fields not comparable on checkout %j",
@@ -594,7 +607,7 @@ describe("handoff packs", () => {
         const sealed = { ...ground };
         if (field !== "headSha") delete sealed.branch;
         if (field !== "branch") delete sealed.headSha;
-        const fixture = readFixture({ sealed, current: ground, legacy: true });
+        const fixture = readFixture({ sealed, current: ground });
         const outcome = await fixture.read();
         expect(outcome).toMatchObject({
           ok: true,
@@ -617,7 +630,6 @@ describe("handoff packs", () => {
                     { field: "treeClean", sealed: true, current: true },
                   ],
             remoteBranch: {
-              sealed: null,
               current: field === "headSha" ? true : null,
             },
             nextActStale: false,
@@ -640,7 +652,6 @@ describe("handoff packs", () => {
       expect(
         await readFixture({
           sealed,
-          legacy: true,
           current: { ...ground, issueState: "closed", treeClean: false },
         }).read(),
       ).toMatchObject({
@@ -659,7 +670,7 @@ describe("handoff packs", () => {
     it("does not completely compare two detached checkouts without a sealed branch", async () => {
       const sealed = { ...ground };
       delete sealed.branch;
-      expect(await readFixture({ sealed, legacy: true }).read()).toMatchObject({
+      expect(await readFixture({ sealed }).read()).toMatchObject({
         data: {
           drift: null,
           comparableDrift: [],
@@ -671,6 +682,37 @@ describe("handoff packs", () => {
         },
       });
     });
+
+    it.each(["branch", "headSha"] as const)(
+      "reads the asserted half when an unsealed %s still cannot be derived",
+      async (field) => {
+        const sealed = { ...ground };
+        delete sealed[field];
+        expect(
+          await readFixture({
+            sealed,
+            current: ground,
+            failure: field === "branch" ? "branch" : "rev-parse",
+          }).read(),
+        ).toMatchObject({
+          ok: true,
+          code: "OK",
+          data: {
+            drift: null,
+            notComparable: expect.arrayContaining([
+              {
+                field,
+                sealed: null,
+                current: null,
+                reason: expect.stringContaining(`did not record its ${field}`),
+              },
+            ]),
+            assertedIntact: true,
+            asserted,
+          },
+        });
+      },
+    );
 
     it("preserves independent policy and asserted-integrity warnings", async () => {
       expect(

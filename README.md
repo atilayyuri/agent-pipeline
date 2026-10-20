@@ -595,7 +595,7 @@ agent-pipeline handoff read --issue 123
 agent-pipeline handoff claim --issue 123 --nonce 1234abcd
 ```
 
-Before continuing a sealed pack, read it and claim it with a session nonce of exactly eight lowercase hex characters. Keep that nonce for retries: the same nonce returns `resumed: true` without another comment; a different nonce returns `CONFLICT` with the holder's actor, nonce, and claim time. Stop and tell the owner rather than continuing a held pack. `handoff read` reports `state: none|sealed|claimed` and a `holder` for a claimed pack. Claims bind to the latest trusted sealed pack; sealing a new pack starts it unclaimed. Claiming uses the operator credential, with `credentials.operator.tokenEnv` bound to `AGENT_PIPELINE_GITHUB_TOKEN`, and does not grant permission to perform any other action.
+Before continuing a sealed pack, read it and claim it with a session nonce of exactly eight lowercase hex characters. Keep that nonce for retries: the same nonce returns `resumed: true` without another comment; a different nonce returns `CONFLICT` with the holder's actor, nonce, and claim time. Stop and tell the owner rather than continuing a held pack. `handoff read` reports `state: none|sealed|claimed` and a `holder` for a claimed pack. Claims bind to the latest trusted sealed pack; sealing a new pack starts it unclaimed. Claiming uses the operator credential: under `credentials`, bind the `operator` entry's `tokenEnv` to `AGENT_PIPELINE_GITHUB_TOKEN`. It does not grant permission to perform any other action.
 
 ### User-level configuration
 

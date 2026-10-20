@@ -34,6 +34,7 @@ const nonPathCode = new Set([
     "proposedAgents",
     "proposedConfig",
     "range.contentDigest",
+    "repair",
     "request",
     "requested",
     "requiredNamespaces",

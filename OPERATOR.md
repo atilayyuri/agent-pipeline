@@ -521,6 +521,8 @@ Use `None.` for an empty section. Then seal it on the same issue:
 agent-pipeline handoff seal --issue 412 --asserted-file pack.md
 ```
 
+Sealing (including `--dry-run`) preserves the existing behavior: a detached HEAD or unreadable branch omits `branch`, and an unreadable or invalid head omits `headSha`. These missing baselines are reported as not comparable when reading, without blocking the asserted half. An unreadable working-tree state still fails before posting. The branch does not need to be pushed. Uncommitted work is still allowed and recorded. The sealed artifact keeps the existing schema so older CLIs can decode new packs; remote-branch presence is checked only when reading.
+
 `handoff capture`, `handoff seal`, and `handoff read` run in the **operator role** and require `AGENT_PIPELINE_GITHUB_TOKEN`; without it the CLI returns `UNAUTHORIZED`.
 Supply the credential through your approved secret provider, never in prompts, configuration files, command arguments, or the pack.
 A free-form issue comment is not a sealed handoff pack.
@@ -530,7 +532,11 @@ The pack has two clearly separated halves:
 - **Proven** — things it checked itself. What state the issue is in, which pull request exists, the latest commit, whether your files are saved.
 - **Asserted** — what this session *thinks* is true, labelled as a belief.
 
-The next session runs `agent-pipeline handoff read --issue 412` before acting, re-checks the facts, and treats the asserted half as untrusted claims to verify.
+The next session runs `agent-pipeline handoff read --issue 412` before acting. The CLI re-derives the facts into `current`, while keeping `proven` as the sealed snapshot. `drift` lists each changed `field` with its `sealed` and `current` values; label order alone is not a change. An empty list means every field was re-derived and matched. An unreadable recorded field returns a non-OK outcome instead.
+
+If the reader is on another branch or a detached checkout, the local `branch`, `headSha`, and `treeClean` fields are `notComparable`, not drift. `drift` is then `null`, with comparable changes in `comparableDrift`; switch to the sealed branch for a complete comparison. Older packs remain readable: a missing sealed branch makes all three local fields not comparable, while a missing head makes `headSha` not comparable even on the sealed branch. Their asserted half is still returned.
+
+`nextActStale: true` warns that the sealed pull request has closed or merged since sealing, or the sealed branch is absent from the remote, including a never-pushed branch. `remoteBranch` reports current presence in its `current` field; `null` means the pack did not record a branch, so the lookup is not comparable and a false stale flag is not an all-clear. There is no sealed remote baseline. All new state is computed at read time and appears only in the read output. Reconsider the asserted `Next act` before resuming. `stalePolicy` separately reports a policy change, and `assertedIntact` reports whether the asserted prose still matches its digest. Even an intact asserted half remains untrusted claims to verify. Reading posts nothing.
 
 **Why this beats plain `/compact`:** a session describing its own work is an unreliable narrator. It remembers its own reasoning, not what actually happened, and those two drift apart exactly where it matters most. `/compact` blends fact and guess with no way to tell which is which. This doesn't.
 

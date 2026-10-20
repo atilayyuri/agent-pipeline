@@ -4,6 +4,72 @@ import { FakeProcessRunner } from "../src/process.js";
 import { result } from "./helpers.js";
 
 describe("Git authentication purpose", () => {
+  it("checks a remote branch with authenticated, read-only transport", async () => {
+    const runner = new FakeProcessRunner([
+      result(),
+      result(`${"a".repeat(40)}\trefs/heads/feature\n`),
+    ]);
+    expect(
+      await new GitAdapter(runner, ".").remoteBranchExists(
+        "owner/repo",
+        "feature",
+      ),
+    ).toBe(true);
+    expect(runner.requests[1]).toMatchObject({
+      githubAuth: true,
+      args: [
+        "ls-remote",
+        "--heads",
+        "https://github.com/owner/repo.git",
+        "refs/heads/feature",
+      ],
+    });
+  });
+
+  it("distinguishes a missing remote branch from a failed remote read", async () => {
+    const absent = new FakeProcessRunner([result(), result()]);
+    expect(
+      await new GitAdapter(absent, ".").remoteBranchExists(
+        "owner/repo",
+        "feature",
+      ),
+    ).toBe(false);
+    const denied = new FakeProcessRunner([
+      result(),
+      result("", 128, "permission denied"),
+    ]);
+    await expect(
+      new GitAdapter(denied, ".").remoteBranchExists("owner/repo", "feature"),
+    ).rejects.toMatchObject({
+      outcome: { code: "GIT_FAILURE" },
+    });
+  });
+
+  it("rejects malformed or non-exact remote refs", async () => {
+    for (const output of [
+      "not-a-sha\trefs/heads/feature",
+      `${"a".repeat(40)}\trefs/heads/feature/other`,
+      `${"a".repeat(40)}\trefs/heads/feature\n${"b".repeat(40)}\trefs/heads/other`,
+    ]) {
+      const runner = new FakeProcessRunner([result(), result(output)]);
+      await expect(
+        new GitAdapter(runner, ".").remoteBranchExists("owner/repo", "feature"),
+      ).rejects.toMatchObject({
+        outcome: { code: "MALFORMED" },
+      });
+    }
+  });
+
+  it("rejects invalid branch refs before contacting the remote", async () => {
+    const runner = new FakeProcessRunner([result("", 1, "invalid ref")]);
+    await expect(
+      new GitAdapter(runner, ".").remoteBranchExists("owner/repo", "feature/*"),
+    ).rejects.toMatchObject({
+      outcome: { code: "GIT_FAILURE" },
+    });
+    expect(runner.requests).toHaveLength(1);
+  });
+
   it("inventories tracked, untracked and ignored worktree files for formatter scope checks", async () => {
     const runner = new FakeProcessRunner([
       result(" leading.txt\0src/main.ts\0ignored/cache.txt\0src/main.ts\0"),

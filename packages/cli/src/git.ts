@@ -237,6 +237,33 @@ export class GitAdapter {
     return (ssh?.[1] ?? https?.[1])?.replace(/\.git$/, "");
   }
 
+  async remoteBranchExists(
+    repository: string,
+    branch: string,
+  ): Promise<boolean> {
+    const ref = `refs/heads/${branch}`;
+    await this.execute(["check-ref-format", ref]);
+    const output = await this.execute(
+      ["ls-remote", "--heads", `https://github.com/${repository}.git`, ref],
+      false,
+      true,
+    );
+    if (output === "") return false;
+    const [sha, actualRef, ...extra] = output.split(/\s+/);
+    if (
+      !/^[0-9a-f]{40}$/.test(sha ?? "") ||
+      actualRef !== ref ||
+      extra.length > 0
+    ) {
+      throw new OutcomeError(
+        "MALFORMED",
+        "Remote branch read returned an unexpected ref",
+        { branch, output },
+      );
+    }
+    return true;
+  }
+
   async changedFiles(base: string, head: string): Promise<string[]> {
     const output = await this.execute([
       "diff",

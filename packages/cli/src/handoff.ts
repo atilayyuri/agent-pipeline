@@ -1,4 +1,9 @@
-import { digest, decodeArtifact, encodeArtifact } from "./artifacts.js";
+import {
+  digest,
+  decodeArtifact,
+  encodeArtifact,
+  stableJson,
+} from "./artifacts.js";
 import type { HandoffPack } from "./artifacts.js";
 import type { GitHubComment } from "./github.js";
 import { OutcomeError } from "./outcome.js";
@@ -19,6 +24,67 @@ export const handoffSections = [
 export type HandoffSection = (typeof handoffSections)[number];
 
 export type AssertedHalf = Record<HandoffSection, string>;
+
+type Ground = HandoffPack["proven"];
+type GroundField =
+  Exclude<keyof Ground, "pr"> | `pr.${keyof NonNullable<Ground["pr"]>}`;
+type GroundValue = string | number | boolean | string[] | null;
+
+export interface GroundChange {
+  field: GroundField;
+  sealed: GroundValue;
+  current: GroundValue;
+}
+
+export function compareGround(sealed: Ground, current: Ground) {
+  const drift: GroundChange[] = [];
+  const notComparable: Array<GroundChange & { reason: string }> = [];
+  const compare = (
+    field: GroundField,
+    before: GroundValue | undefined,
+    after: GroundValue | undefined,
+  ) => {
+    const change = { field, sealed: before ?? null, current: after ?? null };
+    if (stableJson(change.sealed) !== stableJson(change.current)) {
+      drift.push(change);
+    }
+  };
+  compare("issueState", sealed.issueState, current.issueState);
+  compare(
+    "issueLabels",
+    [...sealed.issueLabels].sort(),
+    [...current.issueLabels].sort(),
+  );
+  for (const field of ["number", "state", "isDraft", "headSha"] as const) {
+    compare(`pr.${field}`, sealed.pr?.[field], current.pr?.[field]);
+  }
+  for (const field of ["branch", "headSha", "treeClean"] as const) {
+    const reason =
+      sealed.branch === undefined
+        ? "Sealed pack did not record its branch"
+        : sealed.branch !== current.branch
+          ? "Reader checkout is not on the sealed branch"
+          : sealed[field] === undefined
+            ? `Sealed pack did not record its ${field}`
+            : undefined;
+    if (reason !== undefined) {
+      notComparable.push({
+        field,
+        sealed: sealed[field] ?? null,
+        current: current[field] ?? null,
+        reason,
+      });
+    } else {
+      compare(field, sealed[field], current[field]);
+    }
+  }
+  return {
+    // A partial comparison must not look like an empty, fully matched read.
+    drift: notComparable.length === 0 ? drift : null,
+    ...(notComparable.length === 0 ? {} : { comparableDrift: drift }),
+    notComparable,
+  };
+}
 
 const MARKER_PREFIX = "<!-- agent-pipeline:handoff:v1\n";
 const HEADING = /^##\s+(.+?)\s*$/;

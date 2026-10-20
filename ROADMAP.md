@@ -61,6 +61,7 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | #134 | Authenticate human-only commands independently of project worker/operator profiles | [PR #152](https://github.com/atilayyuri/agent-pipeline/pull/152) |
 | #139 | Recover builder base conflicts through guarded sync | [PR #153](https://github.com/atilayyuri/agent-pipeline/pull/153) |
 | #158 | Preserve changed-file routing through scoped verification and support older CLIs | [PR #159](https://github.com/atilayyuri/agent-pipeline/pull/159) |
+| #120 | Handoff reads re-derive current ground, report drift, and flag stale next acts | [PR #165](https://github.com/atilayyuri/agent-pipeline/pull/165) |
 
 ---
 
@@ -68,7 +69,6 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 
 | # | What | Boundary |
 | --- | --- | --- |
-| #120 | Report current state and what moved when reading a handoff | Do not return only the ground state from seal time. |
 | #121 | Let a successor claim a handoff pack | Prevent two sessions from resuming the same work. |
 | #122 | Reject handoff packs that reference unreachable work | Check successor reachability when sealing the pack. |
 | #127 | Record AI credits per stage and enforce spend limits | GitHub-backed billed credits; warn at 80%, park at the repository cap (default 2,000), keep unknown costs incomplete, and configure Copilot builder/reviewer limits per repository. Separate usage artifacts preserve older CLIs' retry-history reads; spend checks require a spend-aware CLI. Retry budgets remain separate. |

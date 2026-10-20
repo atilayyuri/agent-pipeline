@@ -1062,7 +1062,7 @@ describe("handoff claims", () => {
         code: "CONFLICT",
         message: expect.stringContaining(
           `human with nonce 1234abcd, claimed at ${now}`,
-        ),
+        ) as unknown,
         data: {
           packCommentId: 1,
           holder: { actor: "human", nonce: "1234abcd", createdAt: now },

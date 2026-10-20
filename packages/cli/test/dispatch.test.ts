@@ -1138,7 +1138,9 @@ describe("credential-aware command dispatch", () => {
     ).rejects.toMatchObject({
       outcome: {
         code: "UNAUTHORIZED",
-        message: expect.stringContaining("AGENT_PIPELINE_GITHUB_TOKEN"),
+        message: expect.stringContaining(
+          "AGENT_PIPELINE_GITHUB_TOKEN",
+        ) as unknown,
       },
     });
     expect(

@@ -1550,20 +1550,18 @@ describe("configured credential expiry reporting", () => {
       data: { warnings: [warning], expired: false },
     });
     const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
-    const operate = vi
-      .spyOn(scheduler, "operateRun")
-      .mockImplementation(async () => {
-        expect(stderr).toHaveBeenCalledWith(`WARNING: ${warning}\n`);
-        return {
-          runtime: "claude",
-          concurrency: 1,
-          requested: 1,
-          uniqueIssues: 1,
-          elapsedMs: 1,
-          workerCount: 0,
-          lanes: [],
-        };
+    const operate = vi.spyOn(scheduler, "operateRun").mockImplementation(() => {
+      expect(stderr).toHaveBeenCalledWith(`WARNING: ${warning}\n`);
+      return Promise.resolve({
+        runtime: "claude" as const,
+        concurrency: 1,
+        requested: 1,
+        uniqueIssues: 1,
+        elapsedMs: 1,
+        workerCount: 0,
+        lanes: [],
       });
+    });
     const outcome = await f.invoke(["operate", "run", "--issue", "9"], runner);
     expect(operate).toHaveBeenCalledOnce();
     expect(outcome).toMatchObject({

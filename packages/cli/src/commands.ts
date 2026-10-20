@@ -1361,10 +1361,11 @@ async function commandDoctor(
     await githubAdapter.authStatus();
   } catch (error) {
     if (!(error instanceof OutcomeError)) throw error;
+    const authentication: unknown = error.outcome.data;
     throw new OutcomeError(
       error.outcome.code,
       error.message,
-      { ...credentials, authentication: error.outcome.data },
+      { ...credentials, authentication },
       error.outcome.retryable,
     );
   }

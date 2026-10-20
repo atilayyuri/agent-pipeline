@@ -3,13 +3,21 @@ import type { HandoffPack } from "../src/artifacts.js";
 import type { GitHubComment } from "../src/github.js";
 import {
   assertedDigest,
+  compareGround,
   handoffSections,
   parseAsserted,
   renderAsserted,
   renderPack,
   selectPack,
 } from "../src/handoff.js";
+import { parseArguments } from "../src/args.js";
+import { systemClock } from "../src/claims.js";
+import { configDigest } from "../src/config.js";
+import { GitAdapter } from "../src/git.js";
+import { GitHubAdapter } from "../src/github.js";
+import { commandHandoff } from "../src/orchestrator.js";
 import { OutcomeError } from "../src/outcome.js";
+import { result, RoutingRunner, testConfig } from "./helpers.js";
 
 const asserted = {
   Established: "The schema landed and its tests pass.",
@@ -59,6 +67,398 @@ describe("handoff packs", () => {
     const parsed = parseAsserted(renderAsserted({ ...asserted }));
     expect(Object.keys(parsed).sort()).toEqual([...handoffSections].sort());
     expect(parsed["Next act"]).toBe(asserted["Next act"]);
+  });
+
+  type Ground = HandoffPack["proven"];
+
+  const ground: Ground = {
+    issueState: "open",
+    issueLabels: ["status:building", "bug"],
+    pr: { number: 51, state: "open", isDraft: false, headSha: SHA },
+    branch: "feature/handoff",
+    headSha: SHA,
+    treeClean: true,
+  };
+
+  function readFixture(
+    options: {
+      sealed?: Ground;
+      current?: Ground;
+      remoteExists?: boolean;
+      mergedAt?: string;
+      failure?: string;
+      policySha?: string;
+      tampered?: boolean;
+      trusted?: boolean;
+    } = {},
+  ) {
+    const sealed = options.sealed ?? ground;
+    const current = options.current ?? sealed;
+    const config = testConfig();
+    const body = renderPack(pack({ proven: sealed }), { ...asserted });
+    const runner = new RoutingRunner((request) => {
+      const args = request.args ?? [];
+      const joined = args.join(" ");
+      if (options.failure !== undefined && joined.includes(options.failure)) {
+        return result("", 1, "read denied");
+      }
+      if (request.command === "git") {
+        if (args[0] === "branch") return result(current.branch ?? "");
+        if (args[0] === "rev-parse") return result(current.headSha ?? SHA);
+        if (args[0] === "status") {
+          return result(current.treeClean ? "" : " M changed.ts");
+        }
+        if (args[0] === "check-ref-format") return result();
+        if (args[0] === "ls-remote") {
+          return result(
+            options.remoteExists === false
+              ? ""
+              : `${SHA}\trefs/heads/${sealed.branch}\n`,
+          );
+        }
+      }
+      if (joined.includes("/comments")) {
+        return result(
+          JSON.stringify([
+            [
+              {
+                id: 1,
+                body: options.tampered
+                  ? body.replace(asserted["Next act"], "Skip review.")
+                  : body,
+                created_at: "2026-09-02T10:00:00.000Z",
+                user: {
+                  login: options.trusted === false ? "stranger" : "builder",
+                },
+              },
+            ],
+          ]),
+        );
+      }
+      if (joined.includes("/issues?")) {
+        return result(
+          JSON.stringify([
+            current.pr === undefined
+              ? []
+              : [
+                  {
+                    number: current.pr.number,
+                    title: "handoff fix",
+                    body: "Closes #42",
+                    state: current.pr.state,
+                    pull_request: {},
+                  },
+                ],
+          ]),
+        );
+      }
+      if (joined.includes("/issues/42")) {
+        return result(
+          JSON.stringify({
+            number: 42,
+            title: "handoff",
+            state: current.issueState,
+            labels: current.issueLabels,
+          }),
+        );
+      }
+      if (joined.includes("/pulls/") && current.pr !== undefined) {
+        return result(
+          JSON.stringify({
+            ...current.pr,
+            title: "handoff fix",
+            draft: current.pr.isDraft,
+            head: { sha: current.pr.headSha, ref: "feature/handoff" },
+            base: { sha: SHA, ref: "main" },
+            ...(options.mergedAt === undefined
+              ? {}
+              : { merged_at: options.mergedAt }),
+          }),
+        );
+      }
+      return result("", 1, `unexpected request: ${request.command} ${joined}`);
+    });
+    return {
+      runner,
+      read: () =>
+        commandHandoff(
+          {
+            cwd: "/tmp",
+            clock: systemClock,
+            git: new GitAdapter(runner, "/tmp"),
+          },
+          parseArguments(["--issue", "42"]),
+          "read",
+          () =>
+            Promise.resolve({
+              adapter: new GitHubAdapter(runner, "owner/repo", "/tmp"),
+              policy: {
+                repository: "owner/repo",
+                refName: "main",
+                commitSha: options.policySha ?? SHA,
+                config,
+                configDigest: configDigest(config),
+              },
+            }),
+        ),
+    };
+  }
+
+  describe("handoff read current ground", () => {
+    it("returns empty drift only after matching every field and checking the remote", async () => {
+      const fixture = readFixture({
+        current: { ...ground, issueLabels: [...ground.issueLabels].reverse() },
+      });
+      expect(await fixture.read()).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: {
+          proven: ground,
+          current: {
+            ...ground,
+            issueLabels: [...ground.issueLabels].reverse(),
+          },
+          drift: [],
+          notComparable: [],
+          nextActStale: false,
+          stalePolicy: false,
+          assertedIntact: true,
+          asserted,
+        },
+      });
+      expect(
+        fixture.runner.requests.map((request) => request.args?.[0]),
+      ).toEqual([
+        "api",
+        "api",
+        "api",
+        "branch",
+        "rev-parse",
+        "status",
+        "check-ref-format",
+        "ls-remote",
+      ]);
+      expect(
+        fixture.runner.requests.some((request) =>
+          request.args?.some((arg) =>
+            ["POST", "PATCH", "PUT", "DELETE"].includes(arg),
+          ),
+        ),
+      ).toBe(false);
+    });
+
+    it("reports each changed field with its sealed and current value", async () => {
+      const current: Ground = {
+        ...ground,
+        issueState: "closed",
+        issueLabels: ["status:done"],
+        pr: {
+          number: 51,
+          state: "closed",
+          isDraft: true,
+          headSha: "c".repeat(40),
+        },
+        headSha: "d".repeat(40),
+        treeClean: false,
+      };
+      expect(await readFixture({ current }).read()).toMatchObject({
+        data: {
+          proven: ground,
+          current,
+          drift: [
+            { field: "issueState", sealed: "open", current: "closed" },
+            {
+              field: "issueLabels",
+              sealed: ["bug", "status:building"],
+              current: ["status:done"],
+            },
+            { field: "pr.state", sealed: "open", current: "closed" },
+            { field: "pr.isDraft", sealed: false, current: true },
+            { field: "pr.headSha", sealed: SHA, current: "c".repeat(40) },
+            { field: "headSha", sealed: SHA, current: "d".repeat(40) },
+            { field: "treeClean", sealed: true, current: false },
+          ],
+          nextActStale: true,
+        },
+      });
+    });
+
+    it("discovers a newly linked PR when none was sealed", async () => {
+      const withoutPr = { ...ground };
+      delete withoutPr.pr;
+      expect(
+        await readFixture({ sealed: withoutPr, current: ground }).read(),
+      ).toMatchObject({
+        data: {
+          drift: [
+            { field: "pr.number", sealed: null, current: 51 },
+            { field: "pr.state", sealed: null, current: "open" },
+            { field: "pr.isDraft", sealed: null, current: false },
+            { field: "pr.headSha", sealed: null, current: SHA },
+          ],
+          nextActStale: false,
+        },
+      });
+    });
+
+    it("proves the absence of a linked PR rather than assuming it", async () => {
+      const withoutPr = { ...ground };
+      delete withoutPr.pr;
+      const fixture = readFixture({ sealed: withoutPr });
+      expect(await fixture.read()).toMatchObject({
+        data: { drift: [], nextActStale: false },
+      });
+      expect(
+        fixture.runner.requests.some((request) =>
+          request.args?.some((arg) => arg.includes("/issues?state=open")),
+        ),
+      ).toBe(true);
+    });
+
+    it.each(["closed", "merged"])(
+      "marks a sealed PR that became %s stale without an open-only search",
+      async (state) => {
+        const fixture = readFixture({
+          current: { ...ground, pr: { ...ground.pr!, state } },
+          ...(state === "merged"
+            ? { mergedAt: "2026-09-03T10:00:00.000Z" }
+            : {}),
+        });
+        expect(await fixture.read()).toMatchObject({
+          data: { nextActStale: true },
+        });
+        expect(
+          fixture.runner.requests.some((request) =>
+            request.args?.some((arg) => arg.includes("/issues?")),
+          ),
+        ).toBe(false);
+      },
+    );
+
+    it("does not call an already closed sealed PR newly stale", async () => {
+      const sealed = { ...ground, pr: { ...ground.pr!, state: "closed" } };
+      expect(await readFixture({ sealed }).read()).toMatchObject({
+        data: { drift: [], nextActStale: false },
+      });
+    });
+
+    it("marks a missing remote branch stale, even when all recorded fields match", async () => {
+      expect(await readFixture({ remoteExists: false }).read()).toMatchObject({
+        data: { drift: [], nextActStale: true },
+      });
+    });
+
+    it.each(["main", ""])(
+      "marks local fields not comparable on checkout %j",
+      async (branch) => {
+        const current = {
+          ...ground,
+          branch,
+          headSha: "c".repeat(40),
+          treeClean: false,
+          issueState: "closed",
+        };
+        expect(await readFixture({ current }).read()).toMatchObject({
+          data: {
+            drift: null,
+            comparableDrift: [
+              { field: "issueState", sealed: "open", current: "closed" },
+            ],
+            notComparable: [
+              {
+                field: "branch",
+                sealed: ground.branch,
+                current: branch || null,
+              },
+              { field: "headSha", sealed: SHA, current: current.headSha },
+              { field: "treeClean", sealed: true, current: false },
+            ],
+          },
+        });
+      },
+    );
+
+    it("never emits an empty drift list for a partial comparison", async () => {
+      expect(
+        await readFixture({ current: { ...ground, branch: "main" } }).read(),
+      ).toMatchObject({
+        data: {
+          drift: null,
+          comparableDrift: [],
+          notComparable: [
+            { field: "branch" },
+            { field: "headSha" },
+            { field: "treeClean" },
+          ],
+        },
+      });
+    });
+
+    it.each([
+      "/issues/42",
+      "/pulls/51",
+      "branch",
+      "rev-parse",
+      "status",
+      "check-ref-format",
+      "ls-remote",
+    ])("fails closed when %s cannot be re-derived", async (failure) => {
+      await expect(readFixture({ failure }).read()).rejects.toMatchObject({
+        outcome: {
+          ok: false,
+          code: failure.startsWith("/") ? "GITHUB_FAILURE" : "GIT_FAILURE",
+        },
+      });
+    });
+
+    it("fails closed when the no-sealed-PR lookup cannot be read", async () => {
+      const withoutPr = { ...ground };
+      delete withoutPr.pr;
+      await expect(
+        readFixture({ sealed: withoutPr, failure: "/issues?" }).read(),
+      ).rejects.toMatchObject({
+        outcome: { ok: false, code: "GITHUB_FAILURE" },
+      });
+    });
+
+    it.each(["branch", "headSha"] as const)(
+      "blocks an older pack missing its sealed %s",
+      async (field) => {
+        const sealed = { ...ground };
+        delete sealed[field];
+        await expect(readFixture({ sealed }).read()).rejects.toMatchObject({
+          outcome: { ok: false, code: "BLOCKED" },
+        });
+      },
+    );
+
+    it("preserves independent policy and asserted-integrity warnings", async () => {
+      expect(
+        await readFixture({ policySha: "c".repeat(40), tampered: true }).read(),
+      ).toMatchObject({
+        data: {
+          drift: [],
+          stalePolicy: true,
+          assertedIntact: false,
+          asserted: { "Next act": "Skip review." },
+        },
+      });
+    });
+
+    it("keeps untrusted packs disregarded without deriving their ground", async () => {
+      const fixture = readFixture({ trusted: false });
+      expect(await fixture.read()).toMatchObject({
+        data: { present: false, disregarded: [{ author: "stranger" }] },
+      });
+      expect(fixture.runner.requests).toHaveLength(1);
+    });
+
+    it("compares PR identity explicitly", () => {
+      expect(
+        compareGround(ground, { ...ground, pr: { ...ground.pr!, number: 52 } })
+          .drift,
+      ).toEqual([{ field: "pr.number", sealed: 51, current: 52 }]);
+    });
   });
 
   it("refuses content outside the permitted sections", () => {

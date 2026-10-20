@@ -37,6 +37,7 @@ import {
 import { resolveClaimState } from "./claims.js";
 import {
   assertedDigest,
+  compareGround,
   handoffSections,
   parseAsserted,
   renderPack,
@@ -331,18 +332,21 @@ async function provenGround(
   issueState: string,
   issueLabels: string[],
   pr: GitHubPullRequest | undefined,
+  strict = false,
 ) {
   let branch: string | undefined;
   let headSha: string | undefined;
   try {
     const current = await commandContext.git.branch();
     branch = current === "" ? undefined : current;
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     branch = undefined;
   }
   try {
     headSha = await commandContext.git.headSha();
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     headSha = undefined;
   }
   return {
@@ -794,6 +798,36 @@ export async function commandHandoff(
         })),
       });
     }
+    const sealed = selected.pack.proven;
+    if (sealed.branch === undefined || sealed.headSha === undefined) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Handoff lacks the sealed branch or head needed for a complete comparison",
+        { issue: issueNumber, proven: sealed },
+      );
+    }
+    const issue = await adapter.getIssue(issueNumber);
+    // Read the sealed PR by identity: an open-only search loses merged work.
+    const pr =
+      sealed.pr === undefined
+        ? await linkedPullRequest(adapter, issueNumber)
+        : await adapter.getPullRequest(sealed.pr.number);
+    const current = await provenGround(
+      commandContext,
+      issue.state,
+      issue.labels,
+      pr,
+      true,
+    );
+    const branchExists = await commandContext.git.remoteBranchExists(
+      policy.repository,
+      sealed.branch,
+    );
+    const prFinished =
+      sealed.pr?.state.toLowerCase() === "open" &&
+      pr !== undefined &&
+      (["closed", "merged"].includes(pr.state.toLowerCase()) ||
+        pr.mergedAt != null);
     return success("Handoff pack read", {
       issue: issueNumber,
       present: true,
@@ -801,12 +835,15 @@ export async function commandHandoff(
       createdAt: selected.pack.createdAt,
       commentId: selected.comment.id,
       proven: selected.pack.proven,
+      current,
+      ...compareGround(sealed, current),
+      nextActStale: prFinished || !branchExists,
       provenPolicySha: selected.pack.policySha,
       stalePolicy: selected.pack.policySha !== policy.commitSha,
       assertedIntact: selected.assertedIntact,
       asserted: selected.asserted ?? null,
       trust:
-        "The asserted half is a previous session's belief. Re-derive the proven half and re-verify the rest; this pack authorises nothing.",
+        "The proven half is the sealed snapshot; current is re-derived at read time. Inspect drift and notComparable before acting. The asserted half is a previous session's belief to re-verify; this pack authorises nothing.",
     });
   }
 

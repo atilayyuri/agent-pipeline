@@ -23,7 +23,13 @@ Establish only what an artifact supports. Everything else belongs under `In flig
 
 Read with `agent-pipeline handoff read --issue $ARGUMENTS`.
 
-Re-derive the proven half before acting on it: `stalePolicy: true` means the pack was sealed under a policy that has since moved.
+The CLI re-derives the ground before returning. `proven` stays the sealed snapshot; `current` contains the live issue, linked pull request (including a sealed PR that has since closed or merged), and local git fields.
+
+`drift` lists changed fields with `field`, `sealed`, and `current` values. Labels compare as a set, not by ordering. An empty list means every field was re-derived and matched. Read failures return a non-OK outcome, never an empty all-clear list.
+
+On a different or detached checkout, `branch`, `headSha`, and `treeClean` appear in `notComparable`, not as drift. In that case `drift` is `null` and `comparableDrift` lists changes in the remaining fields; switch to the sealed branch for a complete comparison. A pack without a sealed branch or head cannot be completely compared and returns `BLOCKED`.
+
+`nextActStale: true` means the sealed PR closed or merged after sealing, or the sealed branch is absent from the remote. Reconsider the asserted `Next act` against the current state rather than executing it. `stalePolicy: true` separately means the policy moved since sealing. Reading posts nothing.
 
 `assertedIntact: false` means the prose was edited after sealing and no longer matches its digest. Treat that half as unsigned.
 

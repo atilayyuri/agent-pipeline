@@ -530,7 +530,11 @@ The pack has two clearly separated halves:
 - **Proven** — things it checked itself. What state the issue is in, which pull request exists, the latest commit, whether your files are saved.
 - **Asserted** — what this session *thinks* is true, labelled as a belief.
 
-The next session runs `agent-pipeline handoff read --issue 412` before acting, re-checks the facts, and treats the asserted half as untrusted claims to verify.
+The next session runs `agent-pipeline handoff read --issue 412` before acting. The CLI re-derives the facts into `current`, while keeping `proven` as the sealed snapshot. `drift` lists each changed `field` with its `sealed` and `current` values; label order alone is not a change. An empty list means every field was re-derived and matched. An unreadable field returns a non-OK outcome instead.
+
+If the reader is on another branch or a detached checkout, the local `branch`, `headSha`, and `treeClean` fields are `notComparable`, not drift. `drift` is then `null`, with remote-field changes in `comparableDrift`; switch to the sealed branch for a complete comparison. A pack missing its sealed branch or head returns `BLOCKED`.
+
+`nextActStale: true` warns that the sealed pull request has closed or merged since sealing, or the sealed branch no longer exists on the remote. Reconsider the asserted `Next act` before resuming. `stalePolicy` separately reports a policy change, and `assertedIntact` reports whether the asserted prose still matches its digest. Even an intact asserted half remains untrusted claims to verify. Reading posts nothing.
 
 **Why this beats plain `/compact`:** a session describing its own work is an unreliable narrator. It remembers its own reasoning, not what actually happened, and those two drift apart exactly where it matters most. `/compact` blends fact and guess with no way to tell which is which. This doesn't.
 

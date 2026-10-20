@@ -73,7 +73,7 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | #122 | Reject handoff packs that reference unreachable work | Check successor reachability when sealing the pack. |
 | #127 | Record AI credits per stage and enforce spend limits | Warn at 80% and park at a per-repository lane cap. |
 | #141 | Warn before a role token expires | Report GitHub token expiry in `repository doctor` and the supervisor. |
-| #150 | Recover repair builds that committed without pushing | Do not leave later builders stuck on a head mismatch. |
+| #150 | Recover repair builds that committed without pushing | Resume verified local descendants; distinguish `committed-unpushed` from delivery and name recovery for diverged heads. |
 
 ---
 

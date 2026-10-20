@@ -756,6 +756,13 @@ async function dispatchCommandOnce(
             report,
           ).outcome;
         }
+        if (role === "builder" && report.delivery === "committed-unpushed") {
+          return new OutcomeError(
+            "BUILD_PUSH_REQUIRED",
+            "Repair commits remain local and are not delivered. Resume the managed builder stage to prepare, freshly verify, push and publish evidence for the descendant head",
+            report,
+          ).outcome;
+        }
         if (
           role === "builder" &&
           report.execution === "completed" &&

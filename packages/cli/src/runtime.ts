@@ -617,7 +617,9 @@ export async function runRuntimeWorker(
     `You are the ${request.role} worker for issue #${request.issue}.`,
     request.pr === undefined
       ? "This is an issue stage."
-      : `Act only on PR #${request.pr} at exact head ${request.headSha ?? "<read from CLI>"}.`,
+      : request.role === "builder"
+        ? `Repair only PR #${request.pr}; its assigned published head is ${request.headSha ?? "<read from CLI>"}. This is the review target, not a requirement that the local lane head equal it. Guarded build sync and build prepare decide whether local descendant commits may continue.`
+        : `Act only on PR #${request.pr} at exact head ${request.headSha ?? "<read from CLI>"}.`,
     ...(request.review === undefined
       ? []
       : [
@@ -640,6 +642,7 @@ export async function runRuntimeWorker(
       ? []
       : [
           "The supervisor already completed guarded build sync and build prepare in-process for this dirty continuation. Do not rerun build sync or build prepare before committing the resumed changes. After every successful build commit, run build prepare for the new head before verification.",
+          "For a repair continuation, that preflight already validated that the local head descends from the published review target. Preserve its inherited commits; head inequality alone is not a reason to stop.",
           `Use this already-prepared untrusted issue contract:\n${JSON.stringify(request.preparedIssueContract)}`,
         ]),
     ...(request.preparedReviewVerdicts === undefined

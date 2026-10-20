@@ -582,6 +582,51 @@ export function synchronizationTests() {
         "Document evidence for the disputed finding",
       );
       expect(repaired).toMatchObject({ ok: true });
+      const synchronized = f.cli("build", "sync", ...scope, "--pr", "7");
+      expect(synchronized).toMatchObject({
+        ok: true,
+        data: {
+          sha: repaired.data.sha,
+          repair: {
+            publishedHeadSha: committed.data.sha,
+            localHeadSha: repaired.data.sha,
+            state: "committed-unpushed",
+            commits: [{ sha: repaired.data.sha }],
+          },
+        },
+      });
+      const divergent = f.git(
+        "commit-tree",
+        f.git("rev-parse", `${String(committed.data.sha)}^{tree}`),
+        "-p",
+        String(committed.data.sha),
+        "-m",
+        "Divergent published head",
+      );
+      const divergentState = JSON.parse(
+        await readFile(f.statePath, "utf8"),
+      ) as {
+        prs: Record<string, { headSha: string }>;
+      };
+      divergentState.prs["7"]!.headSha = divergent;
+      await f.update({ prs: divergentState.prs });
+      for (const action of ["sync", "prepare"]) {
+        expect(f.cli("build", action, ...scope, "--pr", "7")).toMatchObject({
+          ok: false,
+          code: "OPERATE_RECOVER_REQUIRED",
+          data: {
+            localHeadSha: repaired.data.sha,
+            publishedHeadSha: divergent,
+            recovery: {
+              argv: ["agent-pipeline", "operate", "recover", "--issue", "9"],
+            },
+          },
+        });
+      }
+      expect(f.git("rev-parse", "HEAD")).toBe(repaired.data.sha);
+      expect(f.git("status", "--porcelain")).toBe("");
+      divergentState.prs["7"]!.headSha = String(committed.data.sha);
+      await f.update({ prs: divergentState.prs });
       const fresh = f.cli("verify", "commands", ...scope, "--pr", "7");
       expect(fresh).toMatchObject({ ok: true });
       expect(f.cli("build", "push", ...scope, "--pr", "7")).toMatchObject({
@@ -1439,7 +1484,7 @@ process.stdout.write('{"result":"published"}\\n');
       ]);
     }, 120_000);
 
-    it("rejects a no-op repair but accepts a repair that pushes a new PR head", async () => {
+    it("rejects a no-op repair and resumes a committed-unpushed repair without another commit", async () => {
       const f = await fixture(
         {},
         path.resolve("test/fixtures/dispatch-main.mjs"),
@@ -1471,9 +1516,26 @@ const invoke = (...args) => {
   return outcome;
 };
 const scope = ['--issue',issue,'--lane-nonce',lane,...(pr ? ['--pr',pr] : [])];
-writeFileSync('src/main.txt', pr ? 'repaired implementation\\n' : 'implementation\\n');
-const committed = invoke('build','commit',...scope,
-  '--paths','src/main.txt','--message',pr ? 'Repair implementation' : 'Implement issue');
+const synchronized = invoke('build','sync',...scope);
+const prepared = invoke('build','prepare',...scope);
+const resume = pr && readFileSync(${JSON.stringify(modeFile)}, 'utf8') === 'push-existing';
+if (resume && (synchronized.data.repair.state !== 'committed-unpushed' ||
+    prepared.data.repair.state !== 'committed-unpushed' ||
+    synchronized.data.repair.publishedHeadSha === synchronized.data.sha ||
+    prepared.data.repair.commits.length !== 1)) throw new Error('Expected a validated local descendant');
+let committed;
+if (resume) {
+  committed = {data:{sha:prepared.data.sha}};
+} else {
+  writeFileSync('src/main.txt', pr ? 'repaired implementation\\n' : 'implementation\\n');
+  committed = invoke('build','commit',...scope,
+    '--paths','src/main.txt','--message',pr ? 'Repair implementation' : 'Implement issue');
+  if (pr && readFileSync(${JSON.stringify(modeFile)}, 'utf8') === 'commit-only') {
+    process.stdout.write('{"result":"committed but not pushed"}\\n');
+    process.exit(0);
+  }
+  invoke('build','prepare',...scope);
+}
 const evidence = invoke('verify','commands',...scope);
 invoke('build','push',...scope);
 if (pr) {
@@ -1564,11 +1626,31 @@ process.stdout.write('{"result":"published"}\\n');
       expect(unchanged.prs["7"]!.headSha).toBe(before);
       expect(JSON.stringify(unchanged.comments)).not.toContain(explanation);
 
-      await writeFile(modeFile, "push");
+      await writeFile(modeFile, "commit-only");
+      const localOnly = runStage("--pr", "7");
+      expect(localOnly, JSON.stringify(localOnly)).toMatchObject({
+        ok: false,
+        code: "BUILD_PUSH_REQUIRED",
+        data: {
+          execution: "completed",
+          delivery: "committed-unpushed",
+          observation: { commit: { before }, observed: { headSha: before } },
+        },
+      });
+      const localHead = (
+        localOnly.data.observation as { commit: { after: string } }
+      ).commit.after;
+      expect(localHead).not.toBe(before);
+      expect((await readState()).prs["7"]!.headSha).toBe(before);
+      const branch = unchanged.prs["7"]!.headRef;
+      expect(
+        f.git("ls-remote", f.remote, `refs/heads/${branch}`).split(/\s+/)[0],
+      ).toBe(before);
+      await writeFile(modeFile, "push-existing");
       const repaired = runStage("--pr", "7");
       const published = await readState();
       const after = published.prs["7"]!.headSha;
-      expect(after).not.toBe(before);
+      expect(after).toBe(localHead);
       expect(
         f
           .git(
@@ -1586,12 +1668,14 @@ process.stdout.write('{"result":"published"}\\n');
           delivery: "pull-request",
           workerCount: 1,
           observation: {
-            commit: { before, after },
             pullRequest: { number: 7, before, after },
             observed: { pr: 7, headSha: after, next: "reviewer" },
           },
         },
       });
+      expect(
+        (repaired.data.observation as { commit?: unknown }).commit,
+      ).toBeUndefined();
     }, 180_000);
   });
 }

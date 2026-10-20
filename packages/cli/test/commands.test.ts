@@ -887,12 +887,21 @@ describe("builder repair findings", () => {
       moveHeadAtRead?: number;
       prBody?: string;
       localSha?: string;
+      diverged?: boolean;
     } = {};
     let prReads = 0;
     const runner = new RoutingRunner(async (request) => {
       const args = request.args ?? [];
       const joined = args.join(" ");
       if (request.command === "git") {
+        if (args[0] === "merge-base" && args[2] === headSha && options.diverged)
+          return result("", 1);
+        if (args[0] === "log")
+          return result(
+            options.localSha === undefined || options.localSha === headSha
+              ? ""
+              : `${options.localSha}\x1fInherited repair\0`,
+          );
         if (
           args[0] === "status" ||
           args[0] === "merge-base" ||
@@ -998,6 +1007,13 @@ describe("builder repair findings", () => {
         sha: f.options.localSha,
         setup: { state: "not-configured" },
         untrustedContract: { title: "Original issue" },
+        repair: {
+          pr: 7,
+          publishedHeadSha: headSha,
+          localHeadSha: f.options.localSha,
+          state: "committed-unpushed",
+          commits: [{ sha: f.options.localSha, subject: "Inherited repair" }],
+        },
       },
     });
     expect(prepared).toMatchObject({
@@ -1022,6 +1038,38 @@ describe("builder repair findings", () => {
             untrustedSummary: "Check the brief",
           },
         ],
+      },
+    });
+  });
+
+  it("keeps an equal repair head distinct from inherited local commits", async () => {
+    const f = await repairFixture();
+    expect(await f.prepare()).toMatchObject({
+      data: {
+        repair: {
+          publishedHeadSha: headSha,
+          localHeadSha: headSha,
+          state: "at-pr-head",
+          commits: [],
+        },
+      },
+    });
+  });
+
+  it("names operator recovery instead of adopting a non-descendant repair head", async () => {
+    const f = await repairFixture();
+    f.options.localSha = "e".repeat(40);
+    f.options.diverged = true;
+    await expect(f.prepare()).rejects.toMatchObject({
+      outcome: {
+        code: "OPERATE_RECOVER_REQUIRED",
+        data: {
+          localHeadSha: f.options.localSha,
+          publishedHeadSha: headSha,
+          recovery: {
+            argv: ["agent-pipeline", "operate", "recover", "--issue", "9"],
+          },
+        },
       },
     });
   });

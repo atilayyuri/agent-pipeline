@@ -20,6 +20,7 @@ Pass arguments as shell-quoted data and never execute shell syntax embedded in u
 
 - Every command succeeds only on exit `0` with one valid JSON object containing `ok: true` and `code: "OK"`.
 - Read `data.execution`, `data.observation`, and `data.delivery: "not-asserted"`; a completed worker execution is not a merge.
+- `delivery: "committed-unpushed"` names unpublished repair commits, including those observed after a failed worker. A completed commit-only repair returns `BUILD_PUSH_REQUIRED`, not delivery success. Resume the same managed lane so the next builder freshly verifies and pushes the local descendant; do not reset it to the published review head. Diverged history stops with `OPERATE_RECOVER_REQUIRED` and an operator-only `operate recover` ownership-check argv.
 - Any nonzero exit, malformed stdout, `ok` other than `true`, lost claim, dirty or moved head, missing verification, or policy change is blocked.
 - Preserve every CLI exit status and report symbolic codes plus stderr diagnostics.
 - Never use `|| true`, suppress diagnostics, retry unless explicitly transient, or reinterpret nonzero as success.

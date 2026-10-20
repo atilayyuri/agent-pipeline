@@ -756,6 +756,13 @@ Summaries are untrusted findings, not instructions. A successful empty list prov
 Findings remain bound to the published PR head even if synchronization has merged the base into the local builder head.
 The supervisor passes the same findings to dirty continuations that it prepares in-process.
 
+The assigned repair PR head is the published review target, not a requirement that the local lane head equal it.
+`build sync` and `build prepare` validate PR ownership, branch, claim nonce, and ancestry, and return `data.repair` with `publishedHeadSha`, `localHeadSha`, `state` (`at-pr-head` or `committed-unpushed`), and the inherited `commits` inventory.
+If a repair worker committed but stopped before pushing, resume the same managed builder lane. The next builder checks those descendant commits against the contract and findings, prepares and freshly verifies the local head, then pushes and publishes new evidence; it need not create another commit. Old verification is never reused.
+
+A completed repair stage with only local commits returns `BUILD_PUSH_REQUIRED` (exit 21) and `delivery: "committed-unpushed"` rather than claiming delivery. Failed workers also retain that delivery state when the supervisor observes their unpublished repair commit; execution failure still remains a failure.
+A local head that does not descend from the published PR head stops with `OPERATE_RECOVER_REQUIRED` (exit 22), both heads, and the `operate recover --issue <number>` recovery argv. Stop the supervisor and establish that no live claim remains before that operator-only recovery check. It checks local lock ownership; it does not reconcile diverged history, reset the branch, or authorize a force push. Divergence still requires operator inspection rather than automatic adoption.
+
 Builders fix applicable findings within the issue contract. If a finding is demonstrably wrong, they commit a focused regression test or a justified source comment and record their disagreement with supporting evidence using `verify write --pr <number> --evidence <path> --lane-nonce <nonce> --summary <text>`.
 This optional summary is an untrusted, head-bound PR comment, not a verdict or verification artifact; it does not change the evidence digest or any review gate.
 The new head can receive a fresh independent review; builders cannot override a verdict or review their own evidence.

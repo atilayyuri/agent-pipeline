@@ -737,19 +737,7 @@ export async function commandHandoff(
       issue.state,
       issue.labels,
       pr,
-      { branch: true, headSha: true },
     );
-    if (proven.branch === undefined || proven.headSha === undefined) {
-      throw new OutcomeError(
-        "BLOCKED",
-        "Handoff sealing requires a named branch and a readable head",
-        {
-          issue: issueNumber,
-          proven,
-          remedy: "Check out the issue branch before sealing the handoff",
-        },
-      );
-    }
     const pack = {
       version: 1 as const,
       kind: "handoff" as const,

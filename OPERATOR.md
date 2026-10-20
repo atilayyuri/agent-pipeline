@@ -521,7 +521,7 @@ Use `None.` for an empty section. Then seal it on the same issue:
 agent-pipeline handoff seal --issue 412 --asserted-file pack.md
 ```
 
-Seal from a named branch with a readable head and working-tree state, not a detached checkout. Sealing (including `--dry-run`) fails before posting if local git state cannot be read, and returns `BLOCKED` on a detached HEAD so new packs have comparable local state. The branch does not need to be pushed. Uncommitted work is still allowed and recorded. The sealed artifact keeps the existing schema so older CLIs can decode new packs; remote-branch presence is checked only when reading.
+Sealing (including `--dry-run`) preserves the existing behavior: a detached HEAD or unreadable branch omits `branch`, and an unreadable or invalid head omits `headSha`. These missing baselines are reported as not comparable when reading, without blocking the asserted half. An unreadable working-tree state still fails before posting. The branch does not need to be pushed. Uncommitted work is still allowed and recorded. The sealed artifact keeps the existing schema so older CLIs can decode new packs; remote-branch presence is checked only when reading.
 
 `handoff capture`, `handoff seal`, and `handoff read` run in the **operator role** and require `AGENT_PIPELINE_GITHUB_TOKEN`; without it the CLI returns `UNAUTHORIZED`.
 Supply the credential through your approved secret provider, never in prompts, configuration files, command arguments, or the pack.

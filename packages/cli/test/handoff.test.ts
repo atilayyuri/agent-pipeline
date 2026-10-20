@@ -265,28 +265,14 @@ describe("handoff packs", () => {
   }
 
   describe.each([false, true])("handoff seal with dry-run %s", (dryRun) => {
-    it.each([
-      {
-        name: "a detached HEAD",
-        current: { ...ground, branch: "" },
-        code: "BLOCKED",
-      },
-      { name: "an unreadable branch", failure: "branch", code: "GIT_FAILURE" },
-      { name: "an unreadable head", failure: "rev-parse", code: "GIT_FAILURE" },
-      { name: "an unreadable tree", failure: "status", code: "GIT_FAILURE" },
-      {
-        name: "an invalid head",
-        current: { ...ground, headSha: "" },
-        code: "MALFORMED",
-      },
-    ])("refuses to seal from $name without posting a pack", async (options) => {
+    it("refuses an unreadable tree without posting a pack", async () => {
       const directory = await workspace("handoff-seal");
       try {
         const file = path.join(directory, "asserted.md");
         await writeFile(file, renderAsserted({ ...asserted }));
-        const fixture = readFixture(options);
+        const fixture = readFixture({ failure: "status" });
         await expect(fixture.seal(file, dryRun)).rejects.toMatchObject({
-          outcome: { ok: false, code: options.code },
+          outcome: { ok: false, code: "GIT_FAILURE" },
         });
         expect(
           fixture.runner.requests.some((request) =>
@@ -297,20 +283,52 @@ describe("handoff packs", () => {
         await cleanup(directory);
       }
     });
-  });
 
-  it.each([false, true])(
-    "seals a base-compatible pack with uncommitted work and dry-run %s",
-    async (dryRun) => {
+    it.each([
+      {
+        name: "uncommitted work",
+        current: { ...ground, treeClean: false },
+        failure: undefined,
+        missing: undefined,
+      },
+      {
+        name: "a detached HEAD",
+        current: { ...ground, branch: "" },
+        failure: undefined,
+        missing: "branch",
+      },
+      {
+        name: "an unreadable branch",
+        current: ground,
+        failure: "branch",
+        missing: "branch",
+      },
+      {
+        name: "an unreadable head",
+        current: ground,
+        failure: "rev-parse",
+        missing: "headSha",
+      },
+      {
+        name: "an invalid head",
+        current: { ...ground, headSha: "" },
+        failure: undefined,
+        missing: "headSha",
+      },
+    ] as const)("seals a base-compatible pack with $name", async (options) => {
       const directory = await workspace("handoff-seal");
       try {
         const file = path.join(directory, "asserted.md");
         await writeFile(file, renderAsserted({ ...asserted }));
-        const proven = { ...ground, treeClean: false };
-        const fixture = readFixture({
-          current: proven,
-          failure: "ls-remote",
-        });
+        const proven: Ground = { ...options.current };
+        if (options.missing !== undefined) delete proven[options.missing];
+        const fixtureOptions = {
+          current: options.current,
+          ...(options.failure === undefined
+            ? {}
+            : { failure: options.failure }),
+        };
+        const fixture = readFixture(fixtureOptions);
         const outcome = await fixture.seal(file, dryRun);
         expect(outcome).toMatchObject({
           ok: true,
@@ -336,6 +354,7 @@ describe("handoff packs", () => {
           policySha: SHA,
           configDigest: configDigest(testConfig()),
         });
+        expect(decoded.proven).toStrictEqual(proven);
         expect(
           selectPack([comment(body)], 42, new Set(["builder"])),
         ).toMatchObject({
@@ -348,11 +367,40 @@ describe("handoff packs", () => {
             ["check-ref-format", "ls-remote"].includes(request.args?.[0] ?? ""),
           ),
         ).toBe(false);
+        expect(
+          fixture.runner.requests.some((request) =>
+            request.args?.includes("POST"),
+          ),
+        ).toBe(!dryRun);
+        const readBack = await readFixture({
+          ...fixtureOptions,
+          sealed: decoded.proven,
+        }).read();
+        expect(readBack).toMatchObject({
+          ok: true,
+          code: "OK",
+          data: { proven, assertedIntact: true, asserted },
+        });
+        if (options.missing !== undefined) {
+          expect(readBack).toMatchObject({
+            data: {
+              drift: null,
+              notComparable: expect.arrayContaining([
+                {
+                  field: options.missing,
+                  sealed: null,
+                  current: null,
+                  reason: `Sealed pack did not record its ${options.missing}`,
+                },
+              ]),
+            },
+          });
+        }
       } finally {
         await cleanup(directory);
       }
-    },
-  );
+    });
+  });
 
   describe("handoff read current ground", () => {
     it("returns empty drift only after matching every field and checking the remote", async () => {

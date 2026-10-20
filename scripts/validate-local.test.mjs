@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
+import { availableParallelism } from "node:os";
 import test from "node:test";
 import ts from "typescript";
 import {
@@ -237,6 +239,34 @@ test("registers every split delivery suite exactly once", () => {
     .sort();
   assert.ok(suites.length > 1);
   assert.deepEqual(registered, suites);
+});
+
+test("limits local test contention without reducing CI worker capacity", () => {
+  for (const ci of [false, true]) {
+    const env = { ...process.env };
+    if (ci) env.CI = "true";
+    else delete env.CI;
+    const result = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "--eval",
+        'import config from "./packages/cli/vitest.config.mjs"; console.log(config.test.maxWorkers);',
+      ],
+      {
+        cwd: new URL("../", import.meta.url),
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      },
+    );
+    if (result.error) throw result.error;
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    assert.equal(
+      Number(result.stdout.trim()),
+      Math.min(ci ? 6 : 2, availableParallelism()),
+    );
+  }
 });
 
 test("keeps full validation required in CI and shipping while builders use the local command", () => {

@@ -709,8 +709,12 @@ the latest release unless a tested backward-compatible fallback preserves the
 required behavior. CI against the new source alone does not prove compatibility
 with the installed release.
 
-CLI test files run with at most six workers, capped by available CPU parallelism.
-The independent delivery suites
+CLI test files run with at most two workers locally, including full-validation
+fallbacks, to avoid delivery-suite CPU contention on the operator's machine.
+CI retains its six-worker limit; both limits are capped by available CPU
+parallelism. Fixture cleanup retries transient filesystem removal errors,
+including `ENOTEMPTY`, up to five times with a 100 ms linear backoff and still
+fails if removal cannot complete. The independent delivery suites
 share fixture definitions but retain fresh repositories, remotes, homes and
 credentials for each test; no test coverage or process-boundary checks are
 removed. Full and local timing reports are written under the ignored CLI test

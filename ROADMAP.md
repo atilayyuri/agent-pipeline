@@ -69,7 +69,7 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 
 | # | What | Boundary |
 | --- | --- | --- |
-| #121 | Let a successor claim a handoff pack | Prevent two sessions from resuming the same work. |
+| #121 | Let a successor claim a handoff pack | `handoff claim --issue N --nonce HEX8` binds the first trusted claimant to the latest pack; repeat nonces resume, different nonces stop with holder details, and reads expose `none`, `sealed`, or `claimed`. |
 | #122 | Reject handoff packs that reference unreachable work | Check successor reachability when sealing the pack. |
 | #127 | Record AI credits per stage and enforce spend limits | GitHub-backed billed credits; warn at 80%, park at the repository cap (default 2,000), keep unknown costs incomplete, and configure Copilot builder/reviewer limits per repository. Separate usage artifacts preserve older CLIs' retry-history reads; spend checks require a spend-aware CLI. Retry budgets remain separate. |
 | #141 | Warn before a role token expires | Read-only, three-state GitHub token expiry in `repository doctor`; warn within 30 days, fail doctor for reported expired tokens, and log the same warnings at supervisor startup without blocking soon-to-expire credentials. Renewal is documented in `OPERATOR.md`. |

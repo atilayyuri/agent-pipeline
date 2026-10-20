@@ -2,7 +2,11 @@ import { describe, expect, it } from "vitest";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import type { HandoffPack } from "../src/artifacts.js";
+import {
+  decodeArtifact,
+  type HandoffClaim,
+  type HandoffPack,
+} from "../src/artifacts.js";
 import type { GitHubComment } from "../src/github.js";
 import {
   assertedDigest,
@@ -10,11 +14,15 @@ import {
   handoffSections,
   parseAsserted,
   renderAsserted,
+  renderHandoffClaim,
   renderPack,
+  selectHandoffClaim,
   selectPack,
 } from "../src/handoff.js";
 import { parseArguments } from "../src/args.js";
+import { renderHelp } from "../src/cli-info.js";
 import { systemClock } from "../src/claims.js";
+import { executeCommand } from "../src/commands.js";
 import { configDigest } from "../src/config.js";
 import { GitAdapter } from "../src/git.js";
 import { GitHubAdapter } from "../src/github.js";
@@ -882,5 +890,387 @@ describe("handoff packs", () => {
     expect(provenAt).toBeGreaterThan(-1);
     expect(assertedAt).toBeGreaterThan(provenAt);
     expect(body).toContain("authorises nothing");
+  });
+});
+
+describe("handoff claims", () => {
+  const now = "2026-09-02T12:00:00.000Z";
+  const trusted = new Set(["builder", "human"]);
+  const sealed = () => comment(renderPack(pack(), { ...asserted }));
+  const claimComment = (
+    overrides: Partial<HandoffClaim> = {},
+    commentOverrides: Partial<GitHubComment> = {},
+  ) =>
+    comment(
+      renderHandoffClaim({
+        version: 1,
+        kind: "handoff-claim",
+        issue: 42,
+        packCommentId: 1,
+        actor: "human",
+        nonce: "1234abcd",
+        createdAt: now,
+        ...overrides,
+      }),
+      { id: 2, author: "human", createdAt: now, ...commentOverrides },
+    );
+
+  function fixture(
+    initial: GitHubComment[] = [sealed()],
+    options: {
+      actor?: string;
+      afterPost?: (comments: GitHubComment[]) => void;
+      failComments?: boolean;
+    } = {},
+  ) {
+    const comments = [...initial];
+    const posts: GitHubComment[] = [];
+    const config = testConfig();
+    const apiComment = (entry: GitHubComment) => ({
+      id: entry.id,
+      body: entry.body,
+      created_at: entry.createdAt,
+      user: { login: entry.author },
+    });
+    const runner = new RoutingRunner((request) => {
+      const args = request.args ?? [];
+      const joined = args.join(" ");
+      if (joined === "api user") {
+        return result(JSON.stringify({ login: options.actor ?? "human" }));
+      }
+      const byId = /\/issues\/comments\/(\d+)$/.exec(joined);
+      if (byId !== null) {
+        const posted = posts.find((entry) => entry.id === Number(byId[1]));
+        if (posted === undefined) return result("", 1, "comment not found");
+        return result(JSON.stringify(apiComment(posted)));
+      }
+      if (joined.includes("/comments")) {
+        if (args.includes("POST")) {
+          const posted = comment(
+            z.object({ body: z.string() }).parse(JSON.parse(request.input!))
+              .body,
+            {
+              id: Math.max(0, ...comments.map((entry) => entry.id)) + 1,
+              author: options.actor ?? "human",
+              createdAt: now,
+            },
+          );
+          posts.push(posted);
+          comments.push(posted);
+          options.afterPost?.(comments);
+          return result(JSON.stringify(apiComment(posted)));
+        }
+        if (options.failComments) return result("", 1, "comments denied");
+        return result(JSON.stringify([comments.map(apiComment)]));
+      }
+      if (joined.includes("/issues?")) return result("[[]]");
+      if (joined.includes("/issues/42")) {
+        return result(
+          JSON.stringify({
+            number: 42,
+            title: "handoff",
+            state: "OPEN",
+            labels: ["status:building"],
+          }),
+        );
+      }
+      if (request.command === "git") {
+        if (args[0] === "branch") return result("main");
+        if (args[0] === "rev-parse") return result(SHA);
+        if (args[0] === "status") return result();
+      }
+      return result("", 1, `unexpected request: ${request.command} ${joined}`);
+    });
+    const run = (verb: string, args: string[] = []) =>
+      commandHandoff(
+        {
+          cwd: "/tmp",
+          clock: { now: () => new Date(now) },
+          git: new GitAdapter(runner, "/tmp"),
+        },
+        parseArguments(["--issue", "42", ...args]),
+        verb,
+        () =>
+          Promise.resolve({
+            adapter: new GitHubAdapter(runner, "owner/repo", "/tmp"),
+            policy: {
+              repository: "owner/repo",
+              refName: "main",
+              commitSha: SHA,
+              config,
+              configDigest: configDigest(config),
+            },
+          }),
+      );
+    return {
+      comments,
+      posts,
+      runner,
+      claim: (nonce = "1234abcd") => run("claim", ["--nonce", nonce]),
+      read: () => run("read"),
+    };
+  }
+
+  it("posts one trusted claim bound to the latest trusted sealed pack", async () => {
+    const latest = comment(renderPack(pack(), { ...asserted }), {
+      id: 3,
+      createdAt: "2026-09-02T11:00:00.000Z",
+    });
+    const untrusted = comment(
+      renderPack(pack({ actor: "stranger" }), { ...asserted }),
+      { id: 4, author: "stranger", createdAt: now },
+    );
+    const f = fixture([sealed(), latest, untrusted]);
+    expect(await f.claim()).toMatchObject({
+      ok: true,
+      code: "OK",
+      data: {
+        packCommentId: 3,
+        state: "claimed",
+        holder: {
+          actor: "human",
+          nonce: "1234abcd",
+          createdAt: now,
+          commentId: 5,
+        },
+        resumed: false,
+      },
+    });
+    expect(f.posts).toHaveLength(1);
+    expect(decodeArtifact(f.posts[0]!.body, "handoff-claim")).toEqual({
+      version: 1,
+      kind: "handoff-claim",
+      issue: 42,
+      packCommentId: 3,
+      actor: "human",
+      nonce: "1234abcd",
+      createdAt: now,
+    });
+    expect(await f.read()).toMatchObject({
+      data: {
+        state: "claimed",
+        commentId: 3,
+        holder: { actor: "human", nonce: "1234abcd", createdAt: now },
+      },
+    });
+  });
+
+  it("names the holder and posts nothing when another nonce holds the pack", async () => {
+    const f = fixture([sealed(), claimComment()]);
+    await expect(f.claim("8765dcba")).rejects.toMatchObject({
+      outcome: {
+        code: "CONFLICT",
+        message: expect.stringContaining(
+          `human with nonce 1234abcd, claimed at ${now}`,
+        ),
+        data: {
+          packCommentId: 1,
+          holder: { actor: "human", nonce: "1234abcd", createdAt: now },
+        },
+      },
+    });
+    expect(f.posts).toHaveLength(0);
+  });
+
+  it("resumes the same nonce without posting a second claim", async () => {
+    const f = fixture();
+    await f.claim();
+    expect(await f.claim()).toMatchObject({
+      ok: true,
+      code: "OK",
+      data: { resumed: true, holder: { nonce: "1234abcd", commentId: 2 } },
+    });
+    expect(f.posts).toHaveLength(1);
+  });
+
+  it.each([
+    { comments: [] },
+    {
+      comments: [
+        comment(renderPack(pack({ actor: "stranger" }), { ...asserted }), {
+          author: "stranger",
+        }),
+      ],
+    },
+  ])("refuses to claim without a trusted sealed pack", async ({ comments }) => {
+    const f = fixture(comments);
+    await expect(f.claim()).rejects.toMatchObject({
+      outcome: { code: "NOT_FOUND" },
+    });
+    expect(f.posts).toHaveLength(0);
+    expect(await f.read()).toMatchObject({
+      data: { present: false, state: "none", holder: null },
+    });
+  });
+
+  it.each([
+    claimComment({ actor: "stranger" }, { author: "stranger" }),
+    comment("<!-- agent-pipeline:handoff-claim:v1\nnot JSON\n-->", {
+      id: 2,
+      author: "stranger",
+    }),
+  ])(
+    "ignores untrusted claims before decoding and permits a trusted claim",
+    async (untrusted) => {
+      const f = fixture([sealed(), untrusted]);
+      expect(await f.read()).toMatchObject({
+        data: { state: "sealed", holder: null },
+      });
+      expect(await f.claim("8765dcba")).toMatchObject({
+        data: { resumed: false, holder: { actor: "human", nonce: "8765dcba" } },
+      });
+      expect(f.posts).toHaveLength(1);
+    },
+  );
+
+  it("starts a newly sealed pack unclaimed without modifying the old claim", async () => {
+    const f = fixture();
+    await f.claim();
+    const oldClaim = f.posts[0]!.body;
+    f.comments.push(
+      comment(renderPack(pack(), { ...asserted }), {
+        id: 3,
+        createdAt: "2026-09-02T13:00:00.000Z",
+      }),
+    );
+    expect(await f.read()).toMatchObject({
+      data: { commentId: 3, state: "sealed", holder: null },
+    });
+    expect(await f.claim("8765dcba")).toMatchObject({
+      data: { packCommentId: 3, resumed: false, holder: { nonce: "8765dcba" } },
+    });
+    expect(f.posts).toHaveLength(2);
+    expect(f.posts[0]!.body).toBe(oldClaim);
+  });
+
+  it("keeps the first claim as holder regardless of listing order", async () => {
+    const first = claimComment({}, { id: 2 });
+    const later = claimComment(
+      { actor: "builder", nonce: "8765dcba" },
+      { id: 3, author: "builder" },
+    );
+    const f = fixture([later, sealed(), first]);
+    expect(await f.read()).toMatchObject({
+      data: { holder: { actor: "human", nonce: "1234abcd", commentId: 2 } },
+    });
+    await expect(f.claim("8765dcba")).rejects.toMatchObject({
+      outcome: { code: "CONFLICT" },
+    });
+    expect(f.posts).toHaveLength(0);
+  });
+
+  it("fails closed if another nonce wins a concurrent claim", async () => {
+    const f = fixture([sealed()], {
+      afterPost: (comments) => {
+        comments.push(
+          claimComment(
+            { nonce: "8765dcba" },
+            { id: 3, createdAt: "2026-09-02T11:59:59.000Z" },
+          ),
+        );
+      },
+    });
+    await expect(f.claim()).rejects.toMatchObject({
+      outcome: {
+        code: "CONFLICT",
+        data: { holder: { nonce: "8765dcba" } },
+      },
+    });
+  });
+
+  it("fails closed if a newer pack appears during claim read-back", async () => {
+    const f = fixture([sealed()], {
+      afterPost: (comments) =>
+        comments.push(
+          comment(renderPack(pack(), { ...asserted }), {
+            id: 3,
+            createdAt: "2026-09-02T13:00:00.000Z",
+          }),
+        ),
+    });
+    await expect(f.claim()).rejects.toMatchObject({
+      outcome: { code: "STALE", data: { currentPackCommentId: 3 } },
+    });
+  });
+
+  it("does not claim success if the posted claim is absent from the issue read-back", async () => {
+    const f = fixture([sealed()], { afterPost: (comments) => comments.pop() });
+    await expect(f.claim()).rejects.toMatchObject({
+      outcome: { code: "UNKNOWN" },
+    });
+  });
+
+  it("does not post if comments cannot be read", async () => {
+    const f = fixture([sealed()], { failComments: true });
+    await expect(f.claim()).rejects.toMatchObject({
+      outcome: { code: "GITHUB_FAILURE" },
+    });
+    expect(f.posts).toHaveLength(0);
+  });
+
+  it("refuses a claimant outside the trusted policy before posting", async () => {
+    const f = fixture([sealed()], { actor: "stranger" });
+    await expect(f.claim()).rejects.toMatchObject({
+      outcome: { code: "UNAUTHORIZED" },
+    });
+    expect(f.posts).toHaveLength(0);
+  });
+
+  it.each([
+    claimComment({ actor: "builder" }),
+    claimComment({ issue: 7 }),
+    comment("<!-- agent-pipeline:handoff-claim:v1\nnot JSON\n-->", {
+      id: 2,
+      author: "human",
+    }),
+  ])("fails closed on a malformed trusted claim", async (invalid) => {
+    const f = fixture([sealed(), invalid]);
+    await expect(f.claim()).rejects.toMatchObject({
+      outcome: { code: "MALFORMED" },
+    });
+    await expect(f.read()).rejects.toMatchObject({
+      outcome: { code: "MALFORMED" },
+    });
+    expect(f.posts).toHaveLength(0);
+  });
+
+  it("ignores a claim comment predating the sealed pack it names", () => {
+    const selected = selectPack([sealed()], 42, trusted)!;
+    expect(
+      selectHandoffClaim([claimComment({}, { id: 1 })], selected, trusted),
+    ).toBeUndefined();
+  });
+
+  it.each([
+    "1234ABCd",
+    "123abcd",
+    "12345abcd",
+    "1234abcz",
+    " 1234abc",
+    "1234abcd\n",
+    "1234abcd\r\n",
+  ])(
+    "rejects invalid nonce %j through the CLI route before any process",
+    async (nonce) => {
+      const runner = new RoutingRunner(() => {
+        throw new Error("Invalid arguments must not launch a process");
+      });
+      await expect(
+        executeCommand(
+          ["handoff", "claim", "--issue", "42", "--nonce", nonce],
+          {
+            cwd: "/tmp",
+            runner,
+          },
+        ),
+      ).rejects.toMatchObject({ outcome: { code: "INVALID_INPUT" } });
+      expect(runner.requests).toEqual([]);
+    },
+  );
+
+  it("advertises the claim verb and nonce in handoff usage", () => {
+    expect(renderHelp("handoff")).toContain(
+      "handoff claim --issue NUMBER --nonce HEX8",
+    );
   });
 });

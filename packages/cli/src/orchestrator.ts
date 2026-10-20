@@ -38,9 +38,12 @@ import { resolveClaimState } from "./claims.js";
 import {
   assertedDigest,
   compareGround,
+  handoffHolder,
   handoffSections,
   parseAsserted,
+  renderHandoffClaim,
   renderPack,
+  selectHandoffClaim,
   selectPack,
 } from "./handoff.js";
 import { OutcomeError, success, type Outcome } from "./outcome.js";
@@ -797,6 +800,8 @@ export async function commandHandoff(
       return success("No trusted handoff pack is present", {
         issue: issueNumber,
         present: false,
+        state: "none",
+        holder: null,
         disregarded: untrusted.map((comment) => ({
           commentId: comment.id,
           author: comment.author,
@@ -804,6 +809,7 @@ export async function commandHandoff(
         })),
       });
     }
+    const claim = selectHandoffClaim(comments, selected, trusted);
     const sealed = selected.pack.proven;
     const issue = await adapter.getIssue(issueNumber);
     // Read the sealed PR by identity: an open-only search loses merged work.
@@ -836,6 +842,8 @@ export async function commandHandoff(
     return success("Handoff pack read", {
       issue: issueNumber,
       present: true,
+      state: claim === undefined ? "sealed" : "claimed",
+      holder: claim === undefined ? null : handoffHolder(claim),
       author: selected.pack.actor,
       createdAt: selected.pack.createdAt,
       commentId: selected.comment.id,
@@ -852,6 +860,100 @@ export async function commandHandoff(
       asserted: selected.asserted ?? null,
       trust:
         "The proven half is the sealed snapshot; current is re-derived at read time. Inspect drift and notComparable before acting. The asserted half is a previous session's belief to re-verify; this pack authorises nothing.",
+    });
+  }
+
+  if (verb === "claim") {
+    rejectUnknownOptions(parsed, ["issue", "nonce"]);
+    const issueNumber = integerOption(parsed, "issue");
+    const nonce = requiredOption(parsed, "nonce");
+    if (nonce.length !== 8 || !/^[0-9a-f]{8}$/.test(nonce)) {
+      throw new OutcomeError(
+        "INVALID_INPUT",
+        "--nonce must be exactly eight lowercase hex characters",
+      );
+    }
+    const { adapter, policy } = await resolve();
+    const trusted = trustedActors(policy);
+    const comments = await adapter.listIssueComments(issueNumber);
+    const selected = selectPack(comments, issueNumber, trusted);
+    if (selected === undefined) {
+      throw new OutcomeError(
+        "NOT_FOUND",
+        "No trusted sealed handoff pack is present",
+        {
+          issue: issueNumber,
+        },
+      );
+    }
+    const conflict = (
+      claim: NonNullable<ReturnType<typeof selectHandoffClaim>>,
+    ) => {
+      const holder = handoffHolder(claim);
+      return new OutcomeError(
+        "CONFLICT",
+        `Handoff pack is held by ${holder.actor} with nonce ${holder.nonce}, claimed at ${holder.createdAt}`,
+        { issue: issueNumber, packCommentId: selected.comment.id, holder },
+      );
+    };
+    const existing = selectHandoffClaim(comments, selected, trusted);
+    if (existing !== undefined) {
+      if (existing.claim.nonce !== nonce) throw conflict(existing);
+      return success("Handoff claim resumed", {
+        issue: issueNumber,
+        packCommentId: selected.comment.id,
+        state: "claimed",
+        holder: handoffHolder(existing),
+        resumed: true,
+      });
+    }
+    const actor = await adapter.currentActor();
+    if (!trusted.has(actor)) {
+      throw new OutcomeError(
+        "UNAUTHORIZED",
+        "Handoff claimant is not a declared actor in the trusted policy",
+        { actor },
+      );
+    }
+    const claim = {
+      version: 1 as const,
+      kind: "handoff-claim" as const,
+      issue: issueNumber,
+      packCommentId: selected.comment.id,
+      actor,
+      nonce,
+      createdAt: commandContext.clock.now().toISOString(),
+    };
+    const comment = await adapter.postComment(
+      issueNumber,
+      renderHandoffClaim(claim),
+    );
+    const currentComments = await adapter.listIssueComments(issueNumber);
+    const currentPack = selectPack(currentComments, issueNumber, trusted);
+    if (currentPack?.comment.id !== selected.comment.id) {
+      throw new OutcomeError(
+        "STALE",
+        "The latest handoff pack changed while claiming",
+        {
+          posted: comment.id,
+          packCommentId: selected.comment.id,
+          currentPackCommentId: currentPack?.comment.id ?? null,
+        },
+      );
+    }
+    const readBack = selectHandoffClaim(currentComments, currentPack, trusted);
+    if (readBack === undefined) {
+      throw new OutcomeError("UNKNOWN", "Handoff claim failed read-back", {
+        posted: comment.id,
+      });
+    }
+    if (readBack.claim.nonce !== nonce) throw conflict(readBack);
+    return success("Handoff claimed", {
+      issue: issueNumber,
+      packCommentId: selected.comment.id,
+      state: "claimed",
+      holder: handoffHolder(readBack),
+      resumed: readBack.comment.id !== comment.id,
     });
   }
 

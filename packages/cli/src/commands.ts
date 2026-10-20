@@ -6849,7 +6849,7 @@ async function executeCommandOnce(
   }
   if (
     group === "handoff" &&
-    ["capture", "seal", "read"].includes(second ?? "")
+    ["capture", "seal", "read", "claim"].includes(second ?? "")
   ) {
     // The GitHub resolution is passed as a thunk so a `handoff` verb that
     // refuses on its own arguments does so without a network read first.

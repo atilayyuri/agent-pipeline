@@ -4,7 +4,7 @@ import {
   encodeArtifact,
   stableJson,
 } from "./artifacts.js";
-import type { HandoffPack } from "./artifacts.js";
+import type { HandoffClaim, HandoffPack } from "./artifacts.js";
 import type { GitHubComment } from "./github.js";
 import { OutcomeError } from "./outcome.js";
 
@@ -282,4 +282,60 @@ export function selectPack(
       right.comment.id - left.comment.id,
   );
   return candidates[0];
+}
+
+export function renderHandoffClaim(claim: HandoffClaim): string {
+  return [
+    encodeArtifact("handoff-claim", claim),
+    "",
+    "## Handoff claimed",
+    "",
+    `Pack comment ${claim.packCommentId} is held by \`${claim.actor}\` with nonce \`${claim.nonce}\`, claimed at ${claim.createdAt}.`,
+    "",
+    "A successor with another nonce must stop and tell the owner before continuing.",
+  ].join("\n");
+}
+
+export interface SelectedHandoffClaim {
+  claim: HandoffClaim;
+  comment: GitHubComment;
+}
+
+export function selectHandoffClaim(
+  comments: readonly GitHubComment[],
+  selected: SelectedPack,
+  trusted: ReadonlySet<string>,
+): SelectedHandoffClaim | undefined {
+  const candidates: SelectedHandoffClaim[] = [];
+  for (const comment of comments) {
+    if (!trusted.has(comment.author)) continue;
+    const claim = decodeArtifact(comment.body, "handoff-claim");
+    if (claim === undefined) continue;
+    if (claim.issue !== selected.pack.issue || claim.actor !== comment.author) {
+      throw new OutcomeError(
+        "MALFORMED",
+        "Handoff claim identity does not match its comment",
+      );
+    }
+    if (claim.packCommentId !== selected.comment.id) continue;
+    if (comment.id <= selected.comment.id) continue;
+    candidates.push({ claim, comment });
+  }
+  // The first trusted claim holds the pack, even if a later session races it.
+  candidates.sort(
+    (left, right) =>
+      Date.parse(left.comment.createdAt) -
+        Date.parse(right.comment.createdAt) ||
+      left.comment.id - right.comment.id,
+  );
+  return candidates[0];
+}
+
+export function handoffHolder(selected: SelectedHandoffClaim) {
+  return {
+    actor: selected.claim.actor,
+    nonce: selected.claim.nonce,
+    createdAt: selected.claim.createdAt,
+    commentId: selected.comment.id,
+  };
 }

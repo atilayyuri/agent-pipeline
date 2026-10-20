@@ -366,7 +366,7 @@ limits.
 ### Lane spend and worker limits
 
 Each stage also records **billed AI credits** in its GitHub stage record.
-Copilot `session.usage_record` events report `totalNanoAiu`: **1 credit = 1e9
+Copilot session.usage_record events report `totalNanoAiu`: **1 credit = 1e9
 nano AIU; 100 credits = 1 USD** for the owner's organisation. Tokens, premium
 requests (`totalPremiumRequestCost`), and USD estimates are not substitutes for
 billed credits. A runtime without this accounting reports cost as `absent`;

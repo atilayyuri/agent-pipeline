@@ -17,6 +17,8 @@ Write the five asserted sections to a file, in this order and no others: `## Est
 
 Seal with `agent-pipeline handoff seal --issue $ARGUMENTS --asserted-file PATH [--dry-run]`.
 
+Seal from a named branch with readable git state. A detached HEAD returns `BLOCKED`; unreadable branch, head, or working-tree state also fails before posting, including with `--dry-run`. Check out the issue branch first. Uncommitted work is allowed and recorded.
+
 Establish only what an artifact supports. Everything else belongs under `In flight` or `Open questions`, because the successor spends its first minutes on whatever `Established` claims.
 
 ## Reading

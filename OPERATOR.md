@@ -521,6 +521,8 @@ Use `None.` for an empty section. Then seal it on the same issue:
 agent-pipeline handoff seal --issue 412 --asserted-file pack.md
 ```
 
+Seal from a named branch with a readable head and working-tree state, not a detached checkout. Sealing (including `--dry-run`) fails before posting if git state is unreadable, and returns `BLOCKED` on a detached HEAD so it cannot create a pack that `read` must reject. Uncommitted work is still allowed and recorded.
+
 `handoff capture`, `handoff seal`, and `handoff read` run in the **operator role** and require `AGENT_PIPELINE_GITHUB_TOKEN`; without it the CLI returns `UNAUTHORIZED`.
 Supply the credential through your approved secret provider, never in prompts, configuration files, command arguments, or the pack.
 A free-form issue comment is not a sealed handoff pack.

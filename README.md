@@ -168,6 +168,8 @@ Two properties are worth knowing before you rely on them.
 
 **A handoff pack is not `/compact`.** It splits a **proven** half the CLI derives from the repository and the board from an **asserted** half that is explicitly marked as the session's own word, and it binds the prose with a digest so a later edit is detectable. On read, the CLI keeps the sealed `proven` snapshot, re-derives `current`, and reports field-by-field `drift`. An empty drift list means a complete match; failed reads return non-OK. A different checkout reports local fields as `notComparable`, with `drift: null` and remaining changes in `comparableDrift`. `nextActStale` warns when the sealed PR closed or merged since sealing, or the sealed remote branch disappeared. The successor still re-verifies the asserted half. `/compact` hands over an unlabelled blend of the two. A pack records what a session believed; it confers no permission.
 
+Sealing requires a named branch and readable git state, including in `--dry-run`: a detached HEAD returns `BLOCKED` before posting an unreadable pack. Uncommitted work is allowed and recorded.
+
 ### Example
 
 Suppose issue `#123` requests an API endpoint and React screen.

@@ -732,13 +732,31 @@ export async function commandHandoff(
     const actor = await adapter.currentActor();
     const issue = await adapter.getIssue(issueNumber);
     const pr = await linkedPullRequest(adapter, issueNumber);
+    const proven = await provenGround(
+      commandContext,
+      issue.state,
+      issue.labels,
+      pr,
+      true,
+    );
+    if (proven.branch === undefined || proven.headSha === undefined) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Handoff sealing requires a named branch and a readable head",
+        {
+          issue: issueNumber,
+          proven,
+          remedy: "Check out the issue branch before sealing the handoff",
+        },
+      );
+    }
     const pack = {
       version: 1 as const,
       kind: "handoff" as const,
       issue: issueNumber,
       actor,
       createdAt: commandContext.clock.now().toISOString(),
-      proven: await provenGround(commandContext, issue.state, issue.labels, pr),
+      proven,
       assertedDigest: assertedDigest(asserted),
       policySha: policy.commitSha,
       configDigest: policy.configDigest,

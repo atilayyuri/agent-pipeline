@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { writeFile } from "node:fs/promises";
+import path from "node:path";
 import type { HandoffPack } from "../src/artifacts.js";
 import type { GitHubComment } from "../src/github.js";
 import {
@@ -17,7 +19,13 @@ import { GitAdapter } from "../src/git.js";
 import { GitHubAdapter } from "../src/github.js";
 import { commandHandoff } from "../src/orchestrator.js";
 import { OutcomeError } from "../src/outcome.js";
-import { result, RoutingRunner, testConfig } from "./helpers.js";
+import {
+  cleanup,
+  result,
+  RoutingRunner,
+  testConfig,
+  workspace,
+} from "./helpers.js";
 
 const asserted = {
   Established: "The schema landed and its tests pass.",
@@ -102,6 +110,9 @@ describe("handoff packs", () => {
       if (options.failure !== undefined && joined.includes(options.failure)) {
         return result("", 1, "read denied");
       }
+      if (joined === "api user") {
+        return result(JSON.stringify({ login: "builder" }));
+      }
       if (request.command === "git") {
         if (args[0] === "branch") return result(current.branch ?? "");
         if (args[0] === "rev-parse") return result(current.headSha ?? SHA);
@@ -178,31 +189,102 @@ describe("handoff packs", () => {
       }
       return result("", 1, `unexpected request: ${request.command} ${joined}`);
     });
+    const run = (verb: string, args: string[]) =>
+      commandHandoff(
+        {
+          cwd: "/tmp",
+          clock: systemClock,
+          git: new GitAdapter(runner, "/tmp"),
+        },
+        parseArguments(["--issue", "42", ...args]),
+        verb,
+        () =>
+          Promise.resolve({
+            adapter: new GitHubAdapter(runner, "owner/repo", "/tmp"),
+            policy: {
+              repository: "owner/repo",
+              refName: "main",
+              commitSha: options.policySha ?? SHA,
+              config,
+              configDigest: configDigest(config),
+            },
+          }),
+      );
     return {
       runner,
-      read: () =>
-        commandHandoff(
-          {
-            cwd: "/tmp",
-            clock: systemClock,
-            git: new GitAdapter(runner, "/tmp"),
-          },
-          parseArguments(["--issue", "42"]),
-          "read",
-          () =>
-            Promise.resolve({
-              adapter: new GitHubAdapter(runner, "owner/repo", "/tmp"),
-              policy: {
-                repository: "owner/repo",
-                refName: "main",
-                commitSha: options.policySha ?? SHA,
-                config,
-                configDigest: configDigest(config),
-              },
-            }),
-        ),
+      read: () => run("read", []),
+      seal: (assertedFile: string, dryRun: boolean) =>
+        run("seal", [
+          "--asserted-file",
+          assertedFile,
+          ...(dryRun ? ["--dry-run"] : []),
+        ]),
     };
   }
+
+  describe.each([false, true])("handoff seal with dry-run %s", (dryRun) => {
+    it.each([
+      {
+        name: "a detached HEAD",
+        current: { ...ground, branch: "" },
+        code: "BLOCKED",
+      },
+      { name: "an unreadable branch", failure: "branch", code: "GIT_FAILURE" },
+      { name: "an unreadable head", failure: "rev-parse", code: "GIT_FAILURE" },
+      { name: "an unreadable tree", failure: "status", code: "GIT_FAILURE" },
+      {
+        name: "an invalid head",
+        current: { ...ground, headSha: "" },
+        code: "MALFORMED",
+      },
+    ])("refuses to seal from $name without posting a pack", async (options) => {
+      const directory = await workspace("handoff-seal");
+      try {
+        const file = path.join(directory, "asserted.md");
+        await writeFile(file, renderAsserted({ ...asserted }));
+        const fixture = readFixture(options);
+        await expect(fixture.seal(file, dryRun)).rejects.toMatchObject({
+          outcome: { ok: false, code: options.code },
+        });
+        expect(
+          fixture.runner.requests.some((request) =>
+            request.args?.includes("POST"),
+          ),
+        ).toBe(false);
+      } finally {
+        await cleanup(directory);
+      }
+    });
+  });
+
+  it("plans a readable pack from a named branch even with uncommitted work", async () => {
+    const directory = await workspace("handoff-seal");
+    try {
+      const file = path.join(directory, "asserted.md");
+      await writeFile(file, renderAsserted({ ...asserted }));
+      const proven = { ...ground, treeClean: false };
+      expect(
+        await readFixture({ current: proven }).seal(file, true),
+      ).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: { pack: { proven } },
+      });
+      expect(await readFixture({ sealed: proven }).read()).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: {
+          proven,
+          drift: [],
+          stalePolicy: false,
+          assertedIntact: true,
+          asserted,
+        },
+      });
+    } finally {
+      await cleanup(directory);
+    }
+  });
 
   describe("handoff read current ground", () => {
     it("returns empty drift only after matching every field and checking the remote", async () => {

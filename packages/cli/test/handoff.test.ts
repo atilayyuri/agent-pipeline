@@ -383,17 +383,16 @@ describe("handoff packs", () => {
         });
         if (options.missing !== undefined) {
           expect(readBack).toMatchObject({
-            data: {
-              drift: null,
-              notComparable: expect.arrayContaining([
-                {
-                  field: options.missing,
-                  sealed: null,
-                  current: null,
-                  reason: `Sealed pack did not record its ${options.missing}`,
-                },
-              ]),
-            },
+            data: { drift: null },
+          });
+          const { notComparable } = z
+            .object({ notComparable: z.array(z.unknown()) })
+            .parse(readBack.data);
+          expect(notComparable).toContainEqual({
+            field: options.missing,
+            sealed: null,
+            current: null,
+            reason: `Sealed pack did not record its ${options.missing}`,
           });
         }
       } finally {

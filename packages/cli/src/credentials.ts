@@ -81,6 +81,7 @@ const ambientTokenNames = [
 ] as const;
 
 const workerRequestEnvironmentNames = [
+  "AGENT_PIPELINE_CHANGED_FILES",
   "AGENT_PIPELINE_WORKER_RUN_ID",
   "AGENT_PIPELINE_ISSUE",
   "AGENT_PIPELINE_PR",

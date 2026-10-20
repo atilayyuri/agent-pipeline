@@ -183,6 +183,17 @@ If another commit is pushed at step 5 or 6, the old evidence and verdicts become
 
 If `build sync` reports a conflict and confirms a clean restoration, the builder retries once with `--keep-conflicts`, resolves only the reported conflicted files while preserving both changes, and completes the merge with `--continue`. It then prepares the new head and reruns required verification without reusing old evidence. A resolution that would expand the issue's scope or alter the base change's behaviour stops for the operator instead; raw Git merge, rebase, and force push are never permitted.
 
+Local validation uses the CLI's explicit changed-file inventory, preserved by
+credential-scoped verification. If an older installed CLI omits
+`AGENT_PIPELINE_CHANGED_FILES`, `pnpm validate:local` reports the fallback and runs
+the complete `pnpm validate`; malformed or empty inventories still fail. Required
+CI always runs full validation. Local CLI tests use at most two workers to avoid
+delivery-suite contention, while CI retains up to six; fixture cleanup retries
+transient removal errors without suppressing exhausted failures.
+Reviewers flag adapter, configuration and worker-brief
+dependencies on unreleased CLI behavior unless a tested backward-compatible fallback
+preserves required behavior. See [local verification and required CI](OPERATOR.md#local-verification-and-required-ci).
+
 ## What it does not do
 
 - It does not make an unconfigured repository autonomous.

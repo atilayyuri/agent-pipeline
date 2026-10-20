@@ -682,8 +682,10 @@ This repository's builder adapter runs `pnpm validate:local` through
 `agent-pipeline verify commands`. It always checks documentation, formatting,
 lint, types, validation-selector regressions and plugin scripts. The CLI supplies
 the exact policy-base-to-head changed-file inventory (or the child's verified
-range) in `AGENT_PIPELINE_CHANGED_FILES`; a missing, malformed or empty inventory
-fails rather than guessing a Git base.
+range) in `AGENT_PIPELINE_CHANGED_FILES`, including through the credential-scoped
+runner. If the variable is absent (for example, with an older installed CLI),
+local validation reports the fallback and runs the complete `pnpm validate`.
+Malformed or empty inventories still fail rather than guessing a Git base.
 
 For CLI source and test changes, Vitest runs related tests using its import
 graph. Source changes also run every built-CLI integration suite because those
@@ -696,17 +698,23 @@ conservatively run all CLI tests. Large or cross-cutting
 changes can therefore take longer than the typical local path; the adapter keeps
 its existing 900-second safety timeout rather than dropping required checks.
 
-Only CI requires the complete `pnpm validate`: documentation, format, lint,
+CI always requires the complete `pnpm validate`: documentation, format, lint,
 typecheck, validation-selector tests, every CLI test, plugin tests and a build.
 The existing `Validate / Validate plugin and contracts` and
 `Required CI / Aggregate required checks` checks remain required, and
 `ship check` still requires them on the current PR head. Local evidence never
-substitutes for those CI checks. Until this adapter change reaches the trusted
-default branch, builders (including this change's builder) still run the old
-full-suite verification policy.
+substitutes for those CI checks. Both review rubrics require reviewers to flag
+adapter, configuration or worker-brief dependencies on CLI behavior absent from
+the latest release unless a tested backward-compatible fallback preserves the
+required behavior. CI against the new source alone does not prove compatibility
+with the installed release.
 
-CLI test files run with at most six workers, capped by available CPU parallelism.
-The independent delivery suites
+CLI test files run with at most two workers locally, including full-validation
+fallbacks, to avoid delivery-suite CPU contention on the operator's machine.
+CI retains its six-worker limit; both limits are capped by available CPU
+parallelism. Fixture cleanup retries transient filesystem removal errors,
+including `ENOTEMPTY`, up to five times with a 100 ms linear backoff and still
+fails if removal cannot complete. The independent delivery suites
 share fixture definitions but retain fresh repositories, remotes, homes and
 credentials for each test; no test coverage or process-boundary checks are
 removed. Full and local timing reports are written under the ignored CLI test

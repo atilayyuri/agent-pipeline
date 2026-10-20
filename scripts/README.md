@@ -26,7 +26,9 @@ This is a semantic review responsibility; successful path checks alone cannot pr
 
 `pnpm validate:local` is the builder adapter command. Run it through
 `agent-pipeline verify commands`, which supplies the trusted changed-file
-inventory; it deliberately fails without that inventory. It always runs
+inventory, including through credential-scoped execution. Without the variable,
+it reports a fallback and runs the complete `pnpm validate` for compatibility
+with older installed CLIs; malformed or empty inventories still fail. It always runs
 documentation, format, lint, typecheck, selector regressions and plugin tests.
 CLI source/test changes use Vitest's related-test graph, with built-CLI
 integration tests included explicitly for source edits. Documentation-only
@@ -34,7 +36,8 @@ changes need no CLI tests. Deleted or unmapped code, shared fixtures and global
 inputs fall back to the full CLI suite. See [the operator guide](../OPERATOR.md#local-verification-and-required-ci)
 for the local/CI boundary.
 
-`pnpm test:validation` covers routing, fail-closed inputs, failure propagation and
+`pnpm test:validation` covers routing, absent-inventory full validation, fail-closed
+malformed inputs, failure propagation and
 complete registration of the split delivery suites. Both local and full
 validation include the unit regressions; full validation also runs a real local
 verification, reports its duration against the three-minute target without

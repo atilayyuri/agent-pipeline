@@ -56,7 +56,7 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | #114 | Document builder command and source boundaries | [PR #117](https://github.com/atilayyuri/agent-pipeline/pull/117) |
 | #101 | Release v0.3.9: bump the version strings | [PR #119](https://github.com/atilayyuri/agent-pipeline/pull/119) |
 | #132 | Size Copilot background waits to trusted command/setup timeouts and fail stages with unfinished background work | Managed runtime and builder brief |
-| #157 | Release v0.3.10: bump the version strings | PR link pending publication |
+| #157 | Release v0.3.10: bump the version strings | [PR #160](https://github.com/atilayyuri/agent-pipeline/pull/160) |
 
 ---
 

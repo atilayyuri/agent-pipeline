@@ -77,7 +77,12 @@ export async function workspace(name: string): Promise<string> {
 }
 
 export async function cleanup(directory: string): Promise<void> {
-  await rm(directory, { recursive: true, force: true });
+  await rm(directory, {
+    recursive: true,
+    force: true,
+    maxRetries: 5,
+    retryDelay: 100,
+  });
 }
 
 export async function writeConfig(

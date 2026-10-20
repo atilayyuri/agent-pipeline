@@ -27,7 +27,12 @@ import {
   type PipelineConfig,
 } from "../src/config.js";
 import { resolveClaimState } from "../src/claims.js";
+import {
+  resolveRoleCredential,
+  withRoleCredentials,
+} from "../src/credentials.js";
 import { NodeProcessRunner, type ProcessRequest } from "../src/process.js";
+import { UserConfigSchema } from "../src/user-config.js";
 import { reviewRubric } from "../src/review-rubric.js";
 import { GitHubAdapter } from "../src/github.js";
 import { prepareRequiredReading } from "../src/required-reading.js";
@@ -2530,7 +2535,7 @@ describe("trusted evidence policy", () => {
     ).resolves.toMatchObject({ ok: true, code: "OK" });
   });
 
-  it("reports bounded stdout and stderr tails when verification fails", async () => {
+  it("preserves changed files through credential-scoped verification and reports bounded failure tails", async () => {
     const root = await workspace("verification-failure-diagnostics");
     directories.push(root);
     const nodeRunner = new NodeProcessRunner();
@@ -2590,9 +2595,11 @@ describe("trusted evidence policy", () => {
     const runner = new RoutingRunner(async (request) => {
       if (request.command === "git") return await nodeRunner.run(request);
       if (request.command === "failing-command") {
-        expect(request.env).toEqual({
+        expect(request.env).toMatchObject({
           AGENT_PIPELINE_CHANGED_FILES: '["src/change.ts"]',
         });
+        expect(request.env).not.toHaveProperty("GH_TOKEN");
+        expect(request.env).not.toHaveProperty("PIPELINE_BUILDER_TOKEN");
         return result(stdout, 1, stderr);
       }
       const joined = (request.args ?? []).join(" ");
@@ -2646,13 +2653,28 @@ describe("trusted evidence policy", () => {
       }
       throw new Error(`Unexpected request: ${request.command} ${joined}`);
     });
+    const credential = resolveRoleCredential(
+      "builder",
+      UserConfigSchema.parse({
+        schemaVersion: 1,
+        orchestrator: "human",
+        credentials: {
+          builder: { actor: "builder", tokenEnv: "PIPELINE_BUILDER_TOKEN" },
+        },
+      }),
+      {
+        PATH: process.env.PATH,
+        HOME: root,
+        PIPELINE_BUILDER_TOKEN: "dummy-builder-credential",
+      },
+    );
 
     await expect(
       executeCommand(
         ["verify", "commands", "--issue", "25", "--lane-nonce", laneNonce],
         {
           cwd: root,
-          runner,
+          runner: withRoleCredentials(runner, credential),
           clock: { now: () => new Date("2026-09-10T16:10:00.000Z") },
         },
       ),

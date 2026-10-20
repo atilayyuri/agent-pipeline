@@ -67,6 +67,7 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | #125 | Durable, separate retry budgets: 3 rejected repair rounds and 3 infrastructure failure laps by default | GitHub-backed across runs and machines; positive adapter overrides, fail-closed routing, human-only reset. The 12-stage and 3-attempt verification caps remain; spend limits are separate. |
 | #134 | Authenticate human-only commands independently of project worker/operator profiles | Top-level `credentials.operator`, trusted human approver checks, and unchanged managed-worker denials. See [operator instructions](OPERATOR.md#run-human-only-verbs-yourself). |
 | #139 | Recover builder base conflicts through guarded sync | Use `--keep-conflicts` and `--continue`, edit only reported conflicts, preserve both changes, and rerun verification; stop if scope or base behaviour would change. |
+| #158 | Preserve changed-file routing through scoped verification and support older CLIs | An absent inventory reports and runs full validation; local CLI tests use at most two workers and fixture cleanup retries transient removal errors. Malformed or empty inputs still fail, CI stays full with up to six workers, and review flags dependencies on unreleased CLI behavior without tested compatibility fallbacks. |
 
 ---
 

@@ -8,11 +8,7 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const cli = ["pnpm", "--filter", "@ai-native-pipeline/cli"];
 
 export function parseChangedFiles(value) {
-  if (value === undefined) {
-    throw new Error(
-      "AGENT_PIPELINE_CHANGED_FILES is required; run agent-pipeline verify commands",
-    );
-  }
+  if (value === undefined) return undefined;
   const files = JSON.parse(value);
   if (
     !Array.isArray(files) ||
@@ -94,16 +90,24 @@ export function validateLocal(
   files,
   { run = runCommand, plan = testPlan } = {},
 ) {
-  const selected = plan(files);
-  const commands = [
-    ["pnpm", "docs:check"],
-    ["pnpm", "format:check"],
-    ["pnpm", "lint"],
-    ["pnpm", "typecheck"],
-    [process.execPath, "--test", "scripts/validate-local.test.mjs"],
-    ...(selected.argv === undefined ? [] : [selected.argv]),
-    ["pnpm", "test:plugin"],
-  ];
+  const fallback = files === undefined;
+  if (fallback) {
+    console.log(
+      "[validate:local] AGENT_PIPELINE_CHANGED_FILES is absent; falling back to full validation (pnpm validate)",
+    );
+  }
+  const selected = fallback ? { mode: "full" } : plan(files);
+  const commands = fallback
+    ? [["pnpm", "validate"]]
+    : [
+        ["pnpm", "docs:check"],
+        ["pnpm", "format:check"],
+        ["pnpm", "lint"],
+        ["pnpm", "typecheck"],
+        [process.execPath, "--test", "scripts/validate-local.test.mjs"],
+        ...(selected.argv === undefined ? [] : [selected.argv]),
+        ["pnpm", "test:plugin"],
+      ];
   const started = performance.now();
   const steps = commands.map((argv) => {
     const start = performance.now();

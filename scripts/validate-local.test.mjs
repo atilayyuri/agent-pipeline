@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
+import { availableParallelism } from "node:os";
 import test from "node:test";
 import ts from "typescript";
 import {
@@ -25,7 +27,6 @@ test("accepts only a known nonempty, safe changed-file inventory", () => {
     unit,
   ]);
   for (const value of [
-    undefined,
     "",
     "null",
     "{}",
@@ -41,6 +42,33 @@ test("accepts only a known nonempty, safe changed-file inventory", () => {
   ]) {
     assert.throws(() => parseChangedFiles(value));
   }
+});
+
+test("reports and runs full validation when the changed-file inventory is absent", (context) => {
+  assert.equal(parseChangedFiles(undefined), undefined);
+  const log = context.mock.method(console, "log", () => {});
+  const commands = [];
+  const report = validateLocal(parseChangedFiles(undefined), {
+    run: (argv) => commands.push(argv),
+    plan: () => {
+      throw new Error("Missing inventories must not use changed-file routing");
+    },
+  });
+  assert.equal(report.mode, "full");
+  assert.deepEqual(commands, [["pnpm", "validate"]]);
+  assert.match(
+    log.mock.calls[0].arguments[0],
+    /AGENT_PIPELINE_CHANGED_FILES is absent; falling back to full validation/,
+  );
+  assert.throws(
+    () =>
+      validateLocal(undefined, {
+        run: () => {
+          throw new Error("full validation failed");
+        },
+      }),
+    /full validation failed/,
+  );
 });
 
 test("selects related source and test inputs plus dynamically loaded integration tests", () => {
@@ -211,6 +239,34 @@ test("registers every split delivery suite exactly once", () => {
     .sort();
   assert.ok(suites.length > 1);
   assert.deepEqual(registered, suites);
+});
+
+test("limits local test contention without reducing CI worker capacity", () => {
+  for (const ci of [false, true]) {
+    const env = { ...process.env };
+    if (ci) env.CI = "true";
+    else delete env.CI;
+    const result = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "--eval",
+        'import config from "./packages/cli/vitest.config.mjs"; console.log(config.test.maxWorkers);',
+      ],
+      {
+        cwd: new URL("../", import.meta.url),
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      },
+    );
+    if (result.error) throw result.error;
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    assert.equal(
+      Number(result.stdout.trim()),
+      Math.min(ci ? 6 : 2, availableParallelism()),
+    );
+  }
 });
 
 test("keeps full validation required in CI and shipping while builders use the local command", () => {

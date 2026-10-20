@@ -831,6 +831,11 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
 
   it.each([
     { name: "AGENT_PIPELINE_PR", value: "54", ambient: "999" },
+    {
+      name: "AGENT_PIPELINE_CHANGED_FILES",
+      value: '["src/change.ts"]',
+      ambient: '["untrusted.ts"]',
+    },
     { name: "CLAUDE_CODE_DISABLE_AUTO_MEMORY", value: "1", ambient: "0" },
   ])(
     "preserves explicit $name without inheriting an ambient value",

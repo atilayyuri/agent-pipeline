@@ -72,7 +72,7 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | #121 | Let a successor claim a handoff pack | Prevent two sessions from resuming the same work. |
 | #122 | Reject handoff packs that reference unreachable work | Check successor reachability when sealing the pack. |
 | #127 | Record AI credits per stage and enforce spend limits | Warn at 80% and park at a per-repository lane cap. |
-| #141 | Warn before a role token expires | Report GitHub token expiry in `repository doctor` and the supervisor. |
+| #141 | Warn before a role token expires | Read-only, three-state GitHub token expiry in `repository doctor`; warn within 30 days, fail doctor for reported expired tokens, and log the same warnings at supervisor startup without blocking soon-to-expire credentials. Renewal is documented in `OPERATOR.md`. |
 | #150 | Recover repair builds that committed without pushing | Resume verified local descendants; distinguish `committed-unpushed` from delivery and name recovery for diverged heads. |
 
 ---

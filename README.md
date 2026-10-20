@@ -361,6 +361,13 @@ agent-pipeline config validate
 agent-pipeline repository doctor
 ```
 
+`repository doctor` reports each configured role credential's GitHub token expiry
+as `present` with a UTC date, `absent` when GitHub reports no expiry, or
+`unreadable`. It warns within 30 days and returns `UNAUTHORIZED` for a reported
+expired token. `operate run` logs the same warning at startup without blocking
+work merely because a token is nearing expiry. These checks are read-only and
+never print token values. See [token renewal](OPERATOR.md#renewing-the-bot-token).
+
 ### 3. Install GitHub templates
 
 Copy templates from the same trusted, pinned pipeline checkout:

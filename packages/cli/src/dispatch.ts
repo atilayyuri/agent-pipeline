@@ -19,6 +19,12 @@ import {
   type CredentialRole,
   type RoleCredential,
 } from "./credentials.js";
+import {
+  credentialExpirationReport,
+  readCredentialExpiration,
+  type CredentialExpiration,
+} from "./credential-expiry.js";
+import { unreadable } from "./reading.js";
 import { GitAdapter } from "./git.js";
 import { GitHubAdapter, type GitHubPullRequest } from "./github.js";
 import {
@@ -51,7 +57,11 @@ import {
   type LaneReport,
   type SchedulerDependencies,
 } from "./scheduler.js";
-import { loadUserConfig, pipelineRoles } from "./user-config.js";
+import {
+  loadUserConfig,
+  normalizeHandle,
+  pipelineRoles,
+} from "./user-config.js";
 import { recordRetryStage } from "./retry-budget.js";
 import { withRetryReporting } from "./transient-retry.js";
 import {
@@ -438,6 +448,57 @@ async function dispatchCommandOnce(
     },
   });
 
+  const readCredentialExpirations = async (): Promise<
+    CredentialExpiration[]
+  > => {
+    const user = (await loaded())?.config;
+    if (user === undefined) return [];
+    const repo = await repository(base);
+    const project = user.projects.find(
+      (project) => project.repository.toLowerCase() === repo.toLowerCase(),
+    );
+    const profile =
+      project?.authProfile === undefined
+        ? undefined
+        : user.authProfiles?.[project.authProfile];
+    const roles = [...pipelineRoles, "operator", "orchestrator"] as const;
+    const references =
+      profile?.mode === "strict" ? profile.credentials : user.credentials;
+    const selections =
+      profile?.mode === "shared-login"
+        ? [{ roles, actor: profile.actor }]
+        : roles.flatMap((role) => {
+            const reference = references?.[role];
+            return reference === undefined
+              ? []
+              : [{ roles: [role], actor: reference.actor }];
+          });
+    return await Promise.all(
+      selections.map(async (selection): Promise<CredentialExpiration> => {
+        let resolved: RoleCredential | undefined;
+        try {
+          resolved = await credential(selection.roles[0], true, repo);
+        } catch (error) {
+          if (
+            !(error instanceof OutcomeError) ||
+            error.outcome.code !== "UNAUTHORIZED"
+          )
+            throw error;
+        }
+        return {
+          roles: selection.roles,
+          actor: normalizeHandle(selection.actor),
+          expiry:
+            resolved === undefined
+              ? unreadable(
+                  "Configured credential is unavailable; check its GitHub login or token environment binding",
+                )
+              : await readCredentialExpiration(base, resolved, options.cwd),
+        };
+      }),
+    );
+  };
+
   const execute = async (
     args: readonly string[],
     cwd: string,
@@ -449,6 +510,7 @@ async function dispatchCommandOnce(
       cwd,
       runner: roleRunner(role, required, signal),
       environment,
+      readCredentialExpirations,
     };
     return await executeCommand(args, commandEnvironment);
   };
@@ -842,6 +904,12 @@ async function dispatchCommandOnce(
           "UNAUTHORIZED",
           "Managed workers cannot launch a supervisor",
         );
+      const dependencies = await schedulerDependencies("builder");
+      const credentialHealth = credentialExpirationReport(
+        await readCredentialExpirations(),
+      );
+      for (const warning of credentialHealth.warnings)
+        process.stderr.write(`WARNING: ${warning}\n`);
       const report = await operateRun(
         {
           issues,
@@ -854,7 +922,7 @@ async function dispatchCommandOnce(
           ...(maxAiCredits === undefined ? {} : { maxAiCredits }),
           ...(options.signal === undefined ? {} : { signal: options.signal }),
         },
-        await schedulerDependencies("builder"),
+        dependencies,
       );
       const failures = report.lanes.filter(laneFailed).length;
       const parked = report.lanes.filter(
@@ -871,16 +939,16 @@ async function dispatchCommandOnce(
         );
       });
       if (missingWorktree?.error !== undefined) {
-        return new OutcomeError(
-          "NOT_FOUND",
-          missingWorktree.error.message,
-          report,
-        ).outcome;
+        return new OutcomeError("NOT_FOUND", missingWorktree.error.message, {
+          ...report,
+          ...credentialHealth,
+        }).outcome;
       }
       return success(
         `Supervisor scan completed: ${failures} lane failures, ${parked} parked; inspect individual lane outcomes`,
         {
           ...report,
+          ...credentialHealth,
           ...(maxAiCredits === undefined
             ? {}
             : {

@@ -1,9 +1,69 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync, readdirSync } from "node:fs";
-import { availableParallelism } from "node:os";
+import {
+  chmodSync,
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { availableParallelism, tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+
+test("local validation without the inventory invokes the full validator and reports the fallback", () => {
+  const root = mkdtempSync(
+    path.join(tmpdir(), "pipeline-validation-fallback-"),
+  );
+  try {
+    mkdirSync(path.join(root, "scripts"));
+    const script = path.join(root, "scripts", "validate-local.mjs");
+    copyFileSync(new URL("./validate-local.mjs", import.meta.url), script);
+    const bin = path.join(root, "bin");
+    mkdirSync(bin);
+    const pnpm = path.join(bin, "pnpm");
+    writeFileSync(
+      pnpm,
+      `#!${process.execPath}\nconsole.log("Full validator invoked: " + JSON.stringify(process.argv.slice(2)));\n`,
+    );
+    chmodSync(pnpm, 0o755);
+    const env = { ...process.env, PATH: bin };
+    delete env.AGENT_PIPELINE_CHANGED_FILES;
+    const result = spawnSync(process.execPath, [script], {
+      cwd: root,
+      env,
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    if (result.error) throw result.error;
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    assert.match(
+      result.stdout,
+      /AGENT_PIPELINE_CHANGED_FILES is absent; falling back to full validation/,
+    );
+    assert.ok(result.stdout.includes('Full validator invoked: ["validate"]'));
+    const report = JSON.parse(
+      readFileSync(
+        path.join(
+          root,
+          "packages/cli/test/.work/local-validation-timings.json",
+        ),
+        "utf8",
+      ),
+    );
+    assert.equal(report.mode, "full");
+    assert.deepEqual(
+      report.steps.map((step) => step.argv),
+      [["pnpm", "validate"]],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("validates a representative CLI edit end to end and reports timing", () => {
   const root = fileURLToPath(new URL("../", import.meta.url));

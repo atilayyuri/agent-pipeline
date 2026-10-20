@@ -17,6 +17,14 @@ describe("tier-scoped review context", () => {
       expect(rubric).toContain("critical, high, medium, or low");
       expect(rubric).toContain("the file and line at the reviewed head SHA");
       expect(rubric).toContain("a CI check or a manual check");
+      expect(rubric).toContain(
+        "`.agent-pipeline.yml`, the adapter, or worker briefs",
+      );
+      expect(rubric).toContain("CLI behavior absent from the latest release");
+      expect(rubric).toContain(
+        "Flag any such dependency as a compatibility defect",
+      );
+      expect(rubric).toContain("tested backward-compatible fallback");
     }
   });
 

@@ -25,7 +25,6 @@ test("accepts only a known nonempty, safe changed-file inventory", () => {
     unit,
   ]);
   for (const value of [
-    undefined,
     "",
     "null",
     "{}",
@@ -41,6 +40,33 @@ test("accepts only a known nonempty, safe changed-file inventory", () => {
   ]) {
     assert.throws(() => parseChangedFiles(value));
   }
+});
+
+test("reports and runs full validation when the changed-file inventory is absent", (context) => {
+  assert.equal(parseChangedFiles(undefined), undefined);
+  const log = context.mock.method(console, "log", () => {});
+  const commands = [];
+  const report = validateLocal(parseChangedFiles(undefined), {
+    run: (argv) => commands.push(argv),
+    plan: () => {
+      throw new Error("Missing inventories must not use changed-file routing");
+    },
+  });
+  assert.equal(report.mode, "full");
+  assert.deepEqual(commands, [["pnpm", "validate"]]);
+  assert.match(
+    log.mock.calls[0].arguments[0],
+    /AGENT_PIPELINE_CHANGED_FILES is absent; falling back to full validation/,
+  );
+  assert.throws(
+    () =>
+      validateLocal(undefined, {
+        run: () => {
+          throw new Error("full validation failed");
+        },
+      }),
+    /full validation failed/,
+  );
 });
 
 test("selects related source and test inputs plus dynamically loaded integration tests", () => {

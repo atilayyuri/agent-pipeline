@@ -1117,7 +1117,10 @@ describe("credential-aware command dispatch", () => {
 
   it("requires the handoff claimant's configured operator token without ambient fallback", async () => {
     const f = await fixture();
-    const user = parseUserConfigText(await readFile(f.configFile, "utf8"));
+    const user = parseUserConfigText(
+      await readFile(f.configFile, "utf8"),
+      f.configFile,
+    );
     user.credentials = {
       ...user.credentials,
       operator: {

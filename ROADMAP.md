@@ -57,6 +57,10 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | #101 | Release v0.3.9: bump the version strings | [PR #119](https://github.com/atilayyuri/agent-pipeline/pull/119) |
 | #132 | Size Copilot background waits to trusted command/setup timeouts and fail stages with unfinished background work | Managed runtime and builder brief |
 | #157 | Release v0.3.10: bump the version strings | [PR #160](https://github.com/atilayyuri/agent-pipeline/pull/160) |
+| #125 | Durable, separate retry budgets: 3 rejected repair rounds and 3 infrastructure failure laps by default | [PR #133](https://github.com/atilayyuri/agent-pipeline/pull/133) |
+| #134 | Authenticate human-only commands independently of project worker/operator profiles | [PR #152](https://github.com/atilayyuri/agent-pipeline/pull/152) |
+| #139 | Recover builder base conflicts through guarded sync | [PR #153](https://github.com/atilayyuri/agent-pipeline/pull/153) |
+| #158 | Preserve changed-file routing through scoped verification and support older CLIs | [PR #159](https://github.com/atilayyuri/agent-pipeline/pull/159) |
 
 ---
 
@@ -64,10 +68,12 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 
 | # | What | Boundary |
 | --- | --- | --- |
-| #125 | Durable, separate retry budgets: 3 rejected repair rounds and 3 infrastructure failure laps by default | GitHub-backed across runs and machines; positive adapter overrides, fail-closed routing, human-only reset. The 12-stage and 3-attempt verification caps remain; spend limits are separate. |
-| #134 | Authenticate human-only commands independently of project worker/operator profiles | Top-level `credentials.operator`, trusted human approver checks, and unchanged managed-worker denials. See [operator instructions](OPERATOR.md#run-human-only-verbs-yourself). |
-| #139 | Recover builder base conflicts through guarded sync | Use `--keep-conflicts` and `--continue`, edit only reported conflicts, preserve both changes, and rerun verification; stop if scope or base behaviour would change. |
-| #158 | Preserve changed-file routing through scoped verification and support older CLIs | An absent inventory reports and runs full validation; local CLI tests use at most two workers and fixture cleanup retries transient removal errors. Malformed or empty inputs still fail, CI stays full with up to six workers, and review flags dependencies on unreleased CLI behavior without tested compatibility fallbacks. |
+| #120 | Report current state and what moved when reading a handoff | Do not return only the ground state from seal time. |
+| #121 | Let a successor claim a handoff pack | Prevent two sessions from resuming the same work. |
+| #122 | Reject handoff packs that reference unreachable work | Check successor reachability when sealing the pack. |
+| #127 | Record AI credits per stage and enforce spend limits | Warn at 80% and park at a per-repository lane cap. |
+| #141 | Warn before a role token expires | Report GitHub token expiry in `repository doctor` and the supervisor. |
+| #150 | Recover repair builds that committed without pushing | Do not leave later builders stuck on a head mismatch. |
 
 ---
 

@@ -62,6 +62,9 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | #139 | Recover builder base conflicts through guarded sync | [PR #153](https://github.com/atilayyuri/agent-pipeline/pull/153) |
 | #158 | Preserve changed-file routing through scoped verification and support older CLIs | [PR #159](https://github.com/atilayyuri/agent-pipeline/pull/159) |
 | #120 | Handoff reads re-derive current ground, report drift, preserve missing local baselines and the sealed schema for compatibility in both directions, and flag closed or merged PRs and absent remote branches at read time; sealing still permits detached checkouts and omits unavailable branch/head fields | [PR #165](https://github.com/atilayyuri/agent-pipeline/pull/165) |
+| #127 | Record AI credits per stage and enforce repository spend caps | [PR #164](https://github.com/atilayyuri/agent-pipeline/pull/164) |
+| #141 | Warn before a role token expires | [PR #163](https://github.com/atilayyuri/agent-pipeline/pull/163) |
+| #150 | Recover repair builds that committed without pushing | [PR #162](https://github.com/atilayyuri/agent-pipeline/pull/162) |
 
 ---
 
@@ -71,17 +74,13 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | --- | --- | --- |
 | #121 | Let a successor claim a handoff pack | Prevent two sessions from resuming the same work. |
 | #122 | Reject handoff packs that reference unreachable work | Check successor reachability when sealing the pack. |
-| #127 | Record AI credits per stage and enforce spend limits | GitHub-backed billed credits; warn at 80%, park at the repository cap (default 2,000), keep unknown costs incomplete, and configure Copilot builder/reviewer limits per repository. Separate usage artifacts preserve older CLIs' retry-history reads; spend checks require a spend-aware CLI. Retry budgets remain separate. |
-| #141 | Warn before a role token expires | Read-only, three-state GitHub token expiry in `repository doctor`; warn within 30 days, fail doctor for reported expired tokens, and log the same warnings at supervisor startup without blocking soon-to-expire credentials. Renewal is documented in `OPERATOR.md`. |
-| #150 | Recover repair builds that committed without pushing | Resume verified local descendants; distinguish `committed-unpushed` from delivery and name recovery for diverged heads. |
+| ADR 0014 | Governance gate: a computed `governance` review namespace with its own reviewer | Required for diffs under declared governed roots on both tiers and both review shapes; judges only contradiction with accepted decisions and weakened gates. See [ADR 0014](.decisions/0014-governance-is-a-computed-review-namespace-with-its-own-reviewer.md). |
 
 ---
 
 ## Not on the plan, and why
 
 **Making the operator's own repos protected.** A plan or org decision, not code. [ADR 0007](.decisions/0007-on-an-unprotected-repository-the-pipeline-is-the-only-enforcement.md) covers what changes if it happens.
-
-**A governance gate** that judges whether a diff contradicts a standing decision. Worth having eventually; pointless while the corpus is thirteen records that one person wrote and remembers.
 
 **Non-GitHub forges, a GitHub App transport, native Windows.** Out of scope per the design document.
 

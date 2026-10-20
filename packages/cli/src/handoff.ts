@@ -59,12 +59,20 @@ export function compareGround(sealed: Ground, current: Ground) {
     compare(`pr.${field}`, sealed.pr?.[field], current.pr?.[field]);
   }
   for (const field of ["branch", "headSha", "treeClean"] as const) {
-    if (sealed.branch !== current.branch) {
+    const reason =
+      sealed.branch === undefined
+        ? "Sealed pack did not record its branch"
+        : sealed.branch !== current.branch
+          ? "Reader checkout is not on the sealed branch"
+          : sealed[field] === undefined
+            ? `Sealed pack did not record its ${field}`
+            : undefined;
+    if (reason !== undefined) {
       notComparable.push({
         field,
         sealed: sealed[field] ?? null,
         current: current[field] ?? null,
-        reason: "Reader checkout is not on the sealed branch",
+        reason,
       });
     } else {
       compare(field, sealed[field], current[field]);
@@ -181,6 +189,7 @@ function renderProven(pack: HandoffPack): string {
   );
   rows.push(
     `| working tree | ${pack.proven.treeClean ? "clean" : "carries uncommitted changes"} |`,
+    `| remote branch | ${pack.remoteBranchExists === undefined ? "not recorded" : pack.remoteBranchExists ? "present" : "absent"} |`,
   );
   return ["| fact | value |", "| --- | --- |", ...rows].join("\n");
 }

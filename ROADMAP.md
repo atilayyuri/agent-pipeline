@@ -61,7 +61,7 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | #134 | Authenticate human-only commands independently of project worker/operator profiles | [PR #152](https://github.com/atilayyuri/agent-pipeline/pull/152) |
 | #139 | Recover builder base conflicts through guarded sync | [PR #153](https://github.com/atilayyuri/agent-pipeline/pull/153) |
 | #158 | Preserve changed-file routing through scoped verification and support older CLIs | [PR #159](https://github.com/atilayyuri/agent-pipeline/pull/159) |
-| #120 | Handoff reads re-derive current ground, report drift, and flag stale next acts; sealing requires a named branch and readable git state | [PR #165](https://github.com/atilayyuri/agent-pipeline/pull/165) |
+| #120 | Handoff reads re-derive current ground, report drift, preserve older packs with missing local baselines, and flag stale next acts using sealed remote presence; sealing requires a named branch and readable git state | [PR #165](https://github.com/atilayyuri/agent-pipeline/pull/165) |
 
 ---
 

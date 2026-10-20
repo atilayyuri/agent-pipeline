@@ -757,6 +757,10 @@ export async function commandHandoff(
       actor,
       createdAt: commandContext.clock.now().toISOString(),
       proven,
+      remoteBranchExists: await commandContext.git.remoteBranchExists(
+        policy.repository,
+        proven.branch,
+      ),
       assertedDigest: assertedDigest(asserted),
       policySha: policy.commitSha,
       configDigest: policy.configDigest,
@@ -817,13 +821,6 @@ export async function commandHandoff(
       });
     }
     const sealed = selected.pack.proven;
-    if (sealed.branch === undefined || sealed.headSha === undefined) {
-      throw new OutcomeError(
-        "BLOCKED",
-        "Handoff lacks the sealed branch or head needed for a complete comparison",
-        { issue: issueNumber, proven: sealed },
-      );
-    }
     const issue = await adapter.getIssue(issueNumber);
     // Read the sealed PR by identity: an open-only search loses merged work.
     const pr =
@@ -837,10 +834,13 @@ export async function commandHandoff(
       pr,
       true,
     );
-    const branchExists = await commandContext.git.remoteBranchExists(
-      policy.repository,
-      sealed.branch,
-    );
+    const branchExists =
+      sealed.branch === undefined
+        ? undefined
+        : await commandContext.git.remoteBranchExists(
+            policy.repository,
+            sealed.branch,
+          );
     const prFinished =
       sealed.pr?.state.toLowerCase() === "open" &&
       pr !== undefined &&
@@ -855,7 +855,13 @@ export async function commandHandoff(
       proven: selected.pack.proven,
       current,
       ...compareGround(sealed, current),
-      nextActStale: prFinished || !branchExists,
+      remoteBranch: {
+        sealed: selected.pack.remoteBranchExists ?? null,
+        current: branchExists ?? null,
+      },
+      nextActStale:
+        prFinished ||
+        (selected.pack.remoteBranchExists === true && branchExists === false),
       provenPolicySha: selected.pack.policySha,
       stalePolicy: selected.pack.policySha !== policy.commitSha,
       assertedIntact: selected.assertedIntact,

@@ -92,6 +92,8 @@ describe("handoff packs", () => {
     options: {
       sealed?: Ground;
       current?: Ground;
+      sealedRemoteExists?: boolean;
+      legacy?: boolean;
       remoteExists?: boolean;
       mergedAt?: string;
       failure?: string;
@@ -103,7 +105,15 @@ describe("handoff packs", () => {
     const sealed = options.sealed ?? ground;
     const current = options.current ?? sealed;
     const config = testConfig();
-    const body = renderPack(pack({ proven: sealed }), { ...asserted });
+    const body = renderPack(
+      pack({
+        proven: sealed,
+        ...(options.legacy
+          ? {}
+          : { remoteBranchExists: options.sealedRemoteExists ?? true }),
+      }),
+      { ...asserted },
+    );
     const runner = new RoutingRunner((request) => {
       const args = request.args ?? [];
       const joined = args.join(" ");
@@ -233,6 +243,16 @@ describe("handoff packs", () => {
       { name: "an unreadable head", failure: "rev-parse", code: "GIT_FAILURE" },
       { name: "an unreadable tree", failure: "status", code: "GIT_FAILURE" },
       {
+        name: "an invalid remote branch ref",
+        failure: "check-ref-format",
+        code: "GIT_FAILURE",
+      },
+      {
+        name: "an unreadable remote",
+        failure: "ls-remote",
+        code: "GIT_FAILURE",
+      },
+      {
         name: "an invalid head",
         current: { ...ground, headSha: "" },
         code: "MALFORMED",
@@ -257,34 +277,45 @@ describe("handoff packs", () => {
     });
   });
 
-  it("plans a readable pack from a named branch even with uncommitted work", async () => {
-    const directory = await workspace("handoff-seal");
-    try {
-      const file = path.join(directory, "asserted.md");
-      await writeFile(file, renderAsserted({ ...asserted }));
-      const proven = { ...ground, treeClean: false };
-      expect(
-        await readFixture({ current: proven }).seal(file, true),
-      ).toMatchObject({
-        ok: true,
-        code: "OK",
-        data: { pack: { proven } },
-      });
-      expect(await readFixture({ sealed: proven }).read()).toMatchObject({
-        ok: true,
-        code: "OK",
-        data: {
-          proven,
-          drift: [],
-          stalePolicy: false,
-          assertedIntact: true,
-          asserted,
-        },
-      });
-    } finally {
-      await cleanup(directory);
-    }
-  });
+  it.each([false, true])(
+    "records remote presence %s when planning a pack with uncommitted work",
+    async (remoteExists) => {
+      const directory = await workspace("handoff-seal");
+      try {
+        const file = path.join(directory, "asserted.md");
+        await writeFile(file, renderAsserted({ ...asserted }));
+        const proven = { ...ground, treeClean: false };
+        expect(
+          await readFixture({ current: proven, remoteExists }).seal(file, true),
+        ).toMatchObject({
+          ok: true,
+          code: "OK",
+          data: { pack: { proven, remoteBranchExists: remoteExists } },
+        });
+        expect(
+          await readFixture({
+            sealed: proven,
+            sealedRemoteExists: remoteExists,
+            remoteExists,
+          }).read(),
+        ).toMatchObject({
+          ok: true,
+          code: "OK",
+          data: {
+            proven,
+            drift: [],
+            stalePolicy: false,
+            assertedIntact: true,
+            asserted,
+            remoteBranch: { sealed: remoteExists, current: remoteExists },
+            nextActStale: false,
+          },
+        });
+      } finally {
+        await cleanup(directory);
+      }
+    },
+  );
 
   describe("handoff read current ground", () => {
     it("returns empty drift only after matching every field and checking the remote", async () => {
@@ -302,6 +333,7 @@ describe("handoff packs", () => {
           },
           drift: [],
           notComparable: [],
+          remoteBranch: { sealed: true, current: true },
           nextActStale: false,
           stalePolicy: false,
           assertedIntact: true,
@@ -426,9 +458,62 @@ describe("handoff packs", () => {
 
     it("marks a missing remote branch stale, even when all recorded fields match", async () => {
       expect(await readFixture({ remoteExists: false }).read()).toMatchObject({
-        data: { drift: [], nextActStale: true },
+        data: {
+          drift: [],
+          remoteBranch: { sealed: true, current: false },
+          nextActStale: true,
+        },
       });
     });
+
+    it.each([false, true])(
+      "does not mark a never-pushed branch stale when current remote presence is %s",
+      async (remoteExists) => {
+        expect(
+          await readFixture({
+            sealedRemoteExists: false,
+            remoteExists,
+          }).read(),
+        ).toMatchObject({
+          data: {
+            drift: [],
+            remoteBranch: { sealed: false, current: remoteExists },
+            nextActStale: false,
+          },
+        });
+      },
+    );
+
+    it("keeps a newly closed PR stale even when the branch was never pushed", async () => {
+      expect(
+        await readFixture({
+          sealedRemoteExists: false,
+          remoteExists: false,
+          current: { ...ground, pr: { ...ground.pr!, state: "closed" } },
+        }).read(),
+      ).toMatchObject({
+        data: { nextActStale: true },
+      });
+    });
+
+    it.each([false, true])(
+      "reports an unknown remote baseline for an older pack when current presence is %s",
+      async (remoteExists) => {
+        expect(
+          await readFixture({ legacy: true, remoteExists }).read(),
+        ).toMatchObject({
+          data: {
+            proven: ground,
+            drift: [],
+            remoteBranch: { sealed: null, current: remoteExists },
+            nextActStale: false,
+            stalePolicy: false,
+            assertedIntact: true,
+            asserted,
+          },
+        });
+      },
+    );
 
     it.each(["main", ""])(
       "marks local fields not comparable on checkout %j",
@@ -503,16 +588,89 @@ describe("handoff packs", () => {
       });
     });
 
-    it.each(["branch", "headSha"] as const)(
-      "blocks an older pack missing its sealed %s",
+    it.each(["branch", "headSha", "both"] as const)(
+      "reads an older pack missing its sealed %s without claiming a complete comparison",
       async (field) => {
         const sealed = { ...ground };
-        delete sealed[field];
-        await expect(readFixture({ sealed }).read()).rejects.toMatchObject({
-          outcome: { ok: false, code: "BLOCKED" },
+        if (field !== "headSha") delete sealed.branch;
+        if (field !== "branch") delete sealed.headSha;
+        const fixture = readFixture({ sealed, current: ground, legacy: true });
+        const outcome = await fixture.read();
+        expect(outcome).toMatchObject({
+          ok: true,
+          code: "OK",
+          data: {
+            proven: sealed,
+            current: ground,
+            drift: null,
+            comparableDrift: [],
+            notComparable:
+              field === "headSha"
+                ? [{ field: "headSha", sealed: null, current: SHA }]
+                : [
+                    { field: "branch", sealed: null, current: ground.branch },
+                    {
+                      field: "headSha",
+                      sealed: sealed.headSha ?? null,
+                      current: SHA,
+                    },
+                    { field: "treeClean", sealed: true, current: true },
+                  ],
+            remoteBranch: {
+              sealed: null,
+              current: field === "headSha" ? true : null,
+            },
+            nextActStale: false,
+            stalePolicy: false,
+            assertedIntact: true,
+            asserted,
+          },
         });
+        expect(
+          fixture.runner.requests.some(
+            (request) => request.args?.[0] === "ls-remote",
+          ),
+        ).toBe(field === "headSha");
       },
     );
+
+    it("still reports comparable changes when an older pack lacks its head", async () => {
+      const sealed = { ...ground };
+      delete sealed.headSha;
+      expect(
+        await readFixture({
+          sealed,
+          legacy: true,
+          current: { ...ground, issueState: "closed", treeClean: false },
+        }).read(),
+      ).toMatchObject({
+        data: {
+          drift: null,
+          comparableDrift: [
+            { field: "issueState", sealed: "open", current: "closed" },
+            { field: "treeClean", sealed: true, current: false },
+          ],
+          notComparable: [{ field: "headSha", sealed: null, current: SHA }],
+          asserted,
+        },
+      });
+    });
+
+    it("does not completely compare two detached checkouts without a sealed branch", async () => {
+      const sealed = { ...ground };
+      delete sealed.branch;
+      expect(await readFixture({ sealed, legacy: true }).read()).toMatchObject({
+        data: {
+          drift: null,
+          comparableDrift: [],
+          notComparable: [
+            { field: "branch", sealed: null, current: null },
+            { field: "headSha", sealed: SHA, current: SHA },
+            { field: "treeClean", sealed: true, current: true },
+          ],
+        },
+      });
+    });
 
     it("preserves independent policy and asserted-integrity warnings", async () => {
       expect(

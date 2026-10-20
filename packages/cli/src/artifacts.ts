@@ -406,6 +406,7 @@ export const HandoffPackSchema = z
         treeClean: z.boolean(),
       })
       .strict(),
+    remoteBranchExists: z.boolean().optional(),
     assertedDigest: digestSchema,
     policySha: shaSchema,
     configDigest: digestSchema,

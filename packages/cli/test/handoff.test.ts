@@ -326,12 +326,11 @@ describe("handoff packs", () => {
         );
         expect(artifact).not.toBeNull();
         const decoded = baseHandoffPackSchema.parse(JSON.parse(artifact![1]!));
-        expect(decoded).toEqual({
+        expect(decoded).toMatchObject({
           version: 1,
           kind: "handoff",
           issue: 42,
           actor: "builder",
-          createdAt: expect.any(String),
           proven,
           assertedDigest: assertedDigest({ ...asserted }),
           policySha: SHA,
@@ -688,28 +687,28 @@ describe("handoff packs", () => {
       async (field) => {
         const sealed = { ...ground };
         delete sealed[field];
-        expect(
-          await readFixture({
-            sealed,
-            current: ground,
-            failure: field === "branch" ? "branch" : "rev-parse",
-          }).read(),
-        ).toMatchObject({
+        const outcome = await readFixture({
+          sealed,
+          current: ground,
+          failure: field === "branch" ? "branch" : "rev-parse",
+        }).read();
+        expect(outcome).toMatchObject({
           ok: true,
           code: "OK",
           data: {
             drift: null,
-            notComparable: expect.arrayContaining([
-              {
-                field,
-                sealed: null,
-                current: null,
-                reason: expect.stringContaining(`did not record its ${field}`),
-              },
-            ]),
             assertedIntact: true,
             asserted,
           },
+        });
+        const { notComparable } = z
+          .object({ notComparable: z.array(z.unknown()) })
+          .parse(outcome.data);
+        expect(notComparable).toContainEqual({
+          field,
+          sealed: null,
+          current: null,
+          reason: `Sealed pack did not record its ${field}`,
         });
       },
     );

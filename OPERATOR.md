@@ -650,6 +650,35 @@ Read it three ways, not two:
 
 `repository doctor` also reports the enforcement fields `upToDateBranch` and `mergeQueue` as `present`, `absent`, or `unreadable`. The former combines classic strict required status checks with active rules applying to the base branch; the latter reads active branch rules, not merely a repository-wide ruleset listing that may include disabled or unrelated rules. Prefer platform-enforced up-to-date branches or a merge queue so another client cannot bypass the pipeline's freshness check.
 
+### Renewing the bot token
+
+`repository doctor` reads the `github-authentication-token-expiration` response
+header for the current repository's configured role credentials. Its
+`credentialExpirations` entries identify the `roles` and `actor`, with an `expiry`
+reading: `present` with an ISO UTC date, `absent` when a successful GitHub response
+reports no expiry, or `unreadable` when the credential or its expiry cannot be
+read. Strict profiles check their configured role bindings; a shared-login
+profile checks its shared credential once and lists the roles using it. Other
+repositories' profiles are not probed.
+
+The `warnings` list names credentials expiring within 30 days, including the
+exact 30-day boundary, and unreadable expiry checks. A reported expired token
+makes doctor return non-OK `UNAUTHORIZED`. `operate run` logs the same warnings to
+stderr before starting lanes and includes the readings in its result; a
+soon-to-expire token does not stop the supervisor. Existing authentication and
+policy checks still apply. Neither command creates, changes, or revokes tokens,
+and token values are never included in these reports.
+
+To renew the `atilayyuri-agent-pipeline` bot's classic token, sign into the bot
+account on github.com using its 2FA, open **Settings > Developer settings >
+Personal access tokens > Tokens (classic)**, and regenerate the token with the
+same `repo` and `workflow` scopes. Update the vault entry
+`AGENT_PIPELINE_GITHUB_TOKEN` with the replacement through your approved secret
+provider, then refresh the environment supplied to new CLI invocations and
+supervisor runs. Do not paste the value into prompts, command arguments,
+configuration files, or logs. Run `agent-pipeline repository doctor` again to
+confirm the new expiry and investigate any `unreadable` result.
+
 ---
 
 ## Making small changes cheap

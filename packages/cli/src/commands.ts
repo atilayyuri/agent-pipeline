@@ -95,6 +95,10 @@ import {
   type OperationTarget,
 } from "./lifecycle.js";
 import { CLI_VERSION } from "./cli-info.js";
+import {
+  credentialExpirationReport,
+  type CredentialExpiration,
+} from "./credential-expiry.js";
 import { matchesAny } from "./pattern.js";
 import { bundledDocs, readBundledDoc, type BundledDoc } from "./bundled.js";
 import { mergeProjectAgents, renderProjectAgents } from "./project-agents.js";
@@ -149,6 +153,7 @@ export interface CommandEnvironment {
   clock?: Clock;
   environment?: Readonly<Record<string, string | undefined>>;
   signal?: AbortSignal;
+  readCredentialExpirations?: () => Promise<CredentialExpiration[]>;
 }
 
 interface CommandContext extends CommandEnvironment {
@@ -1340,8 +1345,29 @@ async function commandDoctor(
 ): Promise<Outcome> {
   rejectUnknownOptions(parsed, ["config", "allow-dirty"]);
   const loaded = await localConfig(commandContext, parsed);
+  const credentials = credentialExpirationReport(
+    (await commandContext.readCredentialExpirations?.()) ?? [],
+    commandContext.clock.now(),
+  );
+  if (credentials.expired) {
+    throw new OutcomeError(
+      "UNAUTHORIZED",
+      "A configured GitHub role credential has expired",
+      credentials,
+    );
+  }
   const githubAdapter = await github(commandContext);
-  await githubAdapter.authStatus();
+  try {
+    await githubAdapter.authStatus();
+  } catch (error) {
+    if (!(error instanceof OutcomeError)) throw error;
+    throw new OutcomeError(
+      error.outcome.code,
+      error.message,
+      { ...credentials, authentication: error.outcome.data },
+      error.outcome.retryable,
+    );
+  }
   const policy = await resolveDefaultPolicy(githubAdapter);
   const clean = await commandContext.git.isClean();
   if (!clean && !booleanOption(parsed, "allow-dirty")) {
@@ -1358,16 +1384,22 @@ async function commandDoctor(
     );
   }
   const enforcement = await enforcementReport(githubAdapter, policy.refName);
-  return success("Repository doctor checks passed", {
-    root: await commandContext.git.root(),
-    clean,
-    repository: githubAdapter.repository,
-    trustedPolicySha: policy.commitSha,
-    trustedConfigDigest: policy.configDigest,
-    // What the PLATFORM enforces, separate from what the pipeline enforces.
-    // A pipeline gate holding is not evidence that a branch is guarded.
-    enforcement,
-  });
+  return success(
+    credentials.warnings.length === 0
+      ? "Repository doctor checks passed"
+      : "Repository doctor checks passed with credential warnings",
+    {
+      root: await commandContext.git.root(),
+      clean,
+      repository: githubAdapter.repository,
+      trustedPolicySha: policy.commitSha,
+      trustedConfigDigest: policy.configDigest,
+      // What the PLATFORM enforces, separate from what the pipeline enforces.
+      // A pipeline gate holding is not evidence that a branch is guarded.
+      enforcement,
+      ...credentials,
+    },
+  );
 }
 
 async function commandReport(

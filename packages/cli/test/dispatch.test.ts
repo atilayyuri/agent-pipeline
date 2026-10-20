@@ -133,6 +133,10 @@ async function fixture(bindings: CredentialRole[] = roles) {
   const github = (request: ProcessRequest) => {
     const args = request.args ?? [];
     if (args.join(" ") === "api user") return identity(request);
+    if (args.join(" ") === "api --include user")
+      return result(
+        `HTTP/2.0 200 OK\nContent-Type: application/json\n\n${identity(request).stdout}`,
+      );
     const endpoint =
       args.find((argument) => argument.startsWith("repos/")) ?? "";
     if (endpoint === "repos/owner/repo")
@@ -1256,6 +1260,324 @@ describe("credential-aware command dispatch", () => {
     const outcome = await f.invoke(["config", "user"], runner);
     expect(JSON.stringify(outcome)).toContain(f.configFile);
     expect(runner.requests).toEqual([]);
+  });
+});
+
+describe("configured credential expiry reporting", () => {
+  const references = {
+    builder: { actor: "builder", tokenEnv: "ROLE_BUILDER_TOKEN" },
+    reviewer: { actor: "reviewer", tokenEnv: "ROLE_REVIEWER_TOKEN" },
+    operator: { actor: "human", tokenEnv: "ROLE_OPERATOR_TOKEN" },
+  };
+  const expiryHeader = (date: Date) =>
+    `Github-Authentication-Token-Expiration: ${date
+      .toISOString()
+      .replace("T", " ")
+      .replace(/\.\d{3}Z$/, " UTC")}\n`;
+  async function doctorFixture() {
+    const f = await fixture(["builder", "reviewer", "operator"]);
+    const config = testConfig();
+    await writeFile(
+      path.join(f.repo, ".agent-pipeline.yml"),
+      configToYaml(config),
+    );
+    const runner = (
+      probe: (request: ProcessRequest) => ReturnType<typeof result>,
+      authFailure = false,
+    ) =>
+      new RoutingRunner(async (request) => {
+        if (request.command === "git") return await f.basicGit(request);
+        const joined = request.args?.join(" ");
+        if (joined === "api --include user") return probe(request);
+        if (joined === "api user" && authFailure)
+          return result(
+            "",
+            1,
+            `Bad credentials: ${f.environment.ROLE_OPERATOR_TOKEN}`,
+          );
+        if (joined === "auth status") return result();
+        if (joined === "api repos/owner/repo/branches/main/protection")
+          return result("{}");
+        if (joined === "api repos/owner/repo/rulesets?includes_parents=true")
+          return result("[]");
+        if (
+          joined ===
+          "api --paginate --slurp repos/owner/repo/rules/branches/main?per_page=100"
+        )
+          return result("[[]]");
+        if (
+          joined === "api repos/owner/repo/contents/.github/CODEOWNERS?ref=main"
+        )
+          return result("", 1, "gh: Not Found (HTTP 404)");
+        return f.github(request);
+      });
+    return { ...f, runner };
+  }
+
+  it.each(["legacy", "strict"] as const)(
+    "reports present, absent and unreadable for each configured %s credential",
+    async (mode) => {
+      const f = await doctorFixture();
+      if (mode === "strict") {
+        f.environment.UNRELATED_PROFILE_TOKEN = "unrelated-profile-secret";
+        await writeFile(
+          f.configFile,
+          JSON.stringify({
+            schemaVersion: 1,
+            orchestrator: "human",
+            projects: [{ repository: "owner/repo", authProfile: "work" }],
+            credentials: {
+              triager: {
+                actor: "triager",
+                tokenEnv: "UNRELATED_PROFILE_TOKEN",
+              },
+            },
+            authProfiles: {
+              work: { mode: "strict", credentials: references },
+              other: {
+                mode: "shared-login",
+                actor: "other",
+                source: "token-env",
+                tokenEnv: "UNRELATED_PROFILE_TOKEN",
+              },
+            },
+          }),
+        );
+      }
+      const date = new Date(Date.now() + 60 * 86_400_000);
+      const runner = f.runner((request) => {
+        if (request.env?.GH_TOKEN === f.environment.ROLE_BUILDER_TOKEN)
+          return result(`HTTP/2.0 200 OK\n${expiryHeader(date)}\n{}`);
+        if (request.env?.GH_TOKEN === f.environment.ROLE_REVIEWER_TOKEN)
+          return result("HTTP/2.0 200 OK\n\n{}");
+        return result("", 1, `unreadable ${f.environment.ROLE_OPERATOR_TOKEN}`);
+      });
+      const outcome = await f.invoke(["repository", "doctor"], runner);
+      expect(outcome).toMatchObject({
+        ok: true,
+        data: {
+          expired: false,
+          credentialExpirations: [
+            {
+              roles: ["builder"],
+              actor: "builder",
+              expiry: {
+                state: "present",
+                value: date.toISOString().replace(/\.\d{3}Z$/, ".000Z"),
+              },
+            },
+            {
+              roles: ["reviewer"],
+              actor: "reviewer",
+              expiry: { state: "absent" },
+            },
+            {
+              roles: ["operator"],
+              actor: "human",
+              expiry: { state: "unreadable" },
+            },
+          ],
+          warnings: [
+            expect.stringContaining("expiry is unreadable") as unknown,
+          ],
+        },
+      });
+      const probes = runner.requests.filter(
+        (request) => request.args?.join(" ") === "api --include user",
+      );
+      expect(probes).toHaveLength(3);
+      expect(probes.map((request) => request.env?.GH_TOKEN)).toEqual([
+        f.environment.ROLE_BUILDER_TOKEN,
+        f.environment.ROLE_REVIEWER_TOKEN,
+        f.environment.ROLE_OPERATOR_TOKEN,
+      ]);
+      for (const secret of [
+        f.environment.ROLE_BUILDER_TOKEN,
+        f.environment.ROLE_REVIEWER_TOKEN,
+        f.environment.ROLE_OPERATOR_TOKEN,
+        f.environment.UNRELATED_PROFILE_TOKEN,
+      ]) {
+        if (secret !== undefined)
+          expect(JSON.stringify(outcome)).not.toContain(secret);
+      }
+    },
+  );
+
+  it("reports an unavailable configured role as unreadable without substituting ambient authentication", async () => {
+    const f = await doctorFixture();
+    delete f.environment.ROLE_REVIEWER_TOKEN;
+    const runner = f.runner(() => result("HTTP/2.0 200 OK\n\n{}"));
+    expect(await f.invoke(["repository", "doctor"], runner)).toMatchObject({
+      ok: true,
+      data: {
+        credentialExpirations: [
+          { roles: ["builder"], expiry: { state: "absent" } },
+          { roles: ["reviewer"], expiry: { state: "unreadable" } },
+          { roles: ["operator"], expiry: { state: "absent" } },
+        ],
+      },
+    });
+    expect(
+      runner.requests.filter((request) => request.args?.includes("--include")),
+    ).toHaveLength(2);
+  });
+
+  it("refuses a reported expired credential before authenticating the main doctor request", async () => {
+    const f = await doctorFixture();
+    const date = new Date(Date.now() - 86_400_000);
+    const runner = f.runner(() =>
+      result(`HTTP/2.0 401 Unauthorized\n${expiryHeader(date)}\n{}`, 1),
+    );
+    await expect(
+      f.invoke(["repository", "doctor"], runner),
+    ).rejects.toMatchObject({
+      outcome: {
+        code: "UNAUTHORIZED",
+        data: {
+          expired: true,
+          credentialExpirations: expect.arrayContaining([
+            expect.objectContaining({
+              expiry: {
+                state: "present",
+                value: date.toISOString().replace(/\.\d{3}Z$/, ".000Z"),
+              },
+            }),
+          ]) as unknown,
+        },
+      },
+    });
+    expect(
+      runner.requests.some(
+        (request) => request.args?.join(" ") === "auth status",
+      ),
+    ).toBe(false);
+  });
+
+  it("retains unreadable expiry evidence when the active credential cannot authenticate", async () => {
+    const f = await doctorFixture();
+    const runner = f.runner(
+      () =>
+        result("", 1, `Bad credentials: ${f.environment.ROLE_OPERATOR_TOKEN}`),
+      true,
+    );
+    await expect(
+      f.invoke(["repository", "doctor"], runner),
+    ).rejects.toMatchObject({
+      outcome: {
+        code: "UNAUTHORIZED",
+        data: {
+          credentialExpirations: [
+            { expiry: { state: "unreadable" } },
+            { expiry: { state: "unreadable" } },
+            { expiry: { state: "unreadable" } },
+          ],
+          authentication: { detail: "Bad credentials: [REDACTED]" },
+        },
+      },
+    });
+  });
+
+  it("checks a shared repository login once and reports every role using it", async () => {
+    const f = await doctorFixture();
+    await writeFile(
+      f.configFile,
+      JSON.stringify({
+        schemaVersion: 1,
+        orchestrator: "human",
+        projects: [{ repository: "owner/repo", authProfile: "work" }],
+        authProfiles: {
+          work: {
+            mode: "shared-login",
+            actor: "builder",
+            source: "token-env",
+            tokenEnv: "ROLE_BUILDER_TOKEN",
+          },
+        },
+      }),
+    );
+    const runner = f.runner(() =>
+      result(
+        `HTTP/2.0 401 Unauthorized\n${expiryHeader(new Date(Date.now() - 86_400_000))}\n{}`,
+        1,
+      ),
+    );
+    await expect(
+      f.invoke(["repository", "doctor"], runner),
+    ).rejects.toMatchObject({
+      outcome: {
+        code: "UNAUTHORIZED",
+        data: {
+          credentialExpirations: [
+            {
+              roles: [
+                "triager",
+                "planner",
+                "plan-checker",
+                "builder",
+                "reviewer",
+                "ci-healer",
+                "shipper",
+                "deployer",
+                "releaser",
+                "operator",
+                "orchestrator",
+              ],
+              actor: "builder",
+              expiry: { state: "present" },
+            },
+          ],
+        },
+      },
+    });
+    expect(
+      runner.requests.filter((request) => request.args?.includes("--include")),
+    ).toHaveLength(1);
+  });
+
+  it("logs the same near-expiry warning before running the supervisor and still runs", async () => {
+    const f = await doctorFixture();
+    const date = new Date(Date.now() + 10 * 86_400_000);
+    const runner = f.runner((request) =>
+      result(
+        request.env?.GH_TOKEN === f.environment.ROLE_BUILDER_TOKEN
+          ? `HTTP/2.0 200 OK\n${expiryHeader(date)}\n{}`
+          : "HTTP/2.0 200 OK\n\n{}",
+      ),
+    );
+    const warning = `builder credential for builder expires within 30 days at ${date.toISOString().replace(/\.\d{3}Z$/, ".000Z")}; renew it.`;
+    expect(await f.invoke(["repository", "doctor"], runner)).toMatchObject({
+      ok: true,
+      data: { warnings: [warning], expired: false },
+    });
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const operate = vi
+      .spyOn(scheduler, "operateRun")
+      .mockImplementation(async () => {
+        expect(stderr).toHaveBeenCalledWith(`WARNING: ${warning}\n`);
+        return {
+          runtime: "claude",
+          concurrency: 1,
+          requested: 1,
+          uniqueIssues: 1,
+          elapsedMs: 1,
+          workerCount: 0,
+          lanes: [],
+        };
+      });
+    const outcome = await f.invoke(["operate", "run", "--issue", "9"], runner);
+    expect(operate).toHaveBeenCalledOnce();
+    expect(outcome).toMatchObject({
+      ok: true,
+      data: { warnings: [warning], expired: false },
+    });
+    for (const secret of [
+      f.environment.ROLE_BUILDER_TOKEN!,
+      f.environment.ROLE_REVIEWER_TOKEN!,
+      f.environment.ROLE_OPERATOR_TOKEN!,
+    ]) {
+      expect(JSON.stringify(outcome)).not.toContain(secret);
+      expect(JSON.stringify(stderr.mock.calls)).not.toContain(secret);
+    }
   });
 });
 

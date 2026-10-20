@@ -1,0 +1,250 @@
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
+import { createRequire } from "node:module";
+import test from "node:test";
+import ts from "typescript";
+import {
+  parseChangedFiles,
+  testPlan,
+  validateLocal,
+} from "./validate-local.mjs";
+
+const source = "packages/cli/src/outcome.ts";
+const unit = "packages/cli/test/outcome.test.ts";
+const { parse } = createRequire(
+  new URL("../packages/cli/package.json", import.meta.url),
+)("yaml");
+const options = {
+  exists: () => true,
+  integrationFiles: () => ["test/bin.integration.test.ts"],
+};
+
+test("accepts only a known nonempty, safe changed-file inventory", () => {
+  assert.deepEqual(parseChangedFiles(JSON.stringify([unit, source, unit])), [
+    source,
+    unit,
+  ]);
+  for (const value of [
+    undefined,
+    "",
+    "null",
+    "{}",
+    "[]",
+    "[null]",
+    '[""]',
+    '["/outside.ts"]',
+    '["../outside.ts"]',
+    '["src/../outside.ts"]',
+    '["./file.ts"]',
+    '["src\\\\file.ts"]',
+    '["src/\\u0000file.ts"]',
+  ]) {
+    assert.throws(() => parseChangedFiles(value));
+  }
+});
+
+test("selects related source and test inputs plus dynamically loaded integration tests", () => {
+  assert.deepEqual(testPlan([source, unit], options), {
+    mode: "related",
+    argv: [
+      "pnpm",
+      "--filter",
+      "@ai-native-pipeline/cli",
+      "exec",
+      "vitest",
+      "related",
+      "--run",
+      "src/outcome.ts",
+      "test/bin.integration.test.ts",
+      "test/outcome.test.ts",
+    ],
+  });
+  assert.deepEqual(testPlan([unit], options).argv.slice(-1), [
+    "test/outcome.test.ts",
+  ]);
+  assert.deepEqual(
+    testPlan(["OPERATOR.md", source, unit], options),
+    testPlan([source, unit], options),
+  );
+});
+
+test("fails closed when integration inventory is missing or unreadable", () => {
+  assert.throws(
+    () => testPlan([source], { ...options, integrationFiles: () => [] }),
+    /inventory is empty/,
+  );
+  assert.throws(
+    () =>
+      testPlan([source], {
+        ...options,
+        integrationFiles: () => {
+          throw new Error("unreadable inventory");
+        },
+      }),
+    /unreadable inventory/,
+  );
+});
+
+test("falls back to all CLI tests for deleted, global, fixture and unmapped inputs", () => {
+  for (const file of [
+    "package.json",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    ".agent-pipeline.yml",
+    ".github/workflows/ci.yml",
+    "eslint.config.mjs",
+    "tsconfig.base.json",
+    "packages/cli/tsconfig.json",
+    "packages/cli/vitest.config.mjs",
+    "packages/cli/test/global-setup.ts",
+    "packages/cli/test/helpers.ts",
+    "packages/cli/test/delivery-suites.ts",
+    "packages/cli/test/fixtures/local-gh.mjs",
+    "plugin/scripts/validate.mjs",
+    "scripts/validate-local.mjs",
+    "new-surface/code.ts",
+  ]) {
+    assert.deepEqual(testPlan([unit, file], options), {
+      mode: "full",
+      argv: ["pnpm", "test"],
+    });
+  }
+  for (const file of [unit, source, "OPERATOR.md"]) {
+    assert.equal(testPlan([file], { exists: () => false }).mode, "full");
+  }
+});
+
+test("runs all CLI tests for Markdown fixtures, alone or mixed with documentation or source", () => {
+  for (const file of [
+    "plugin/skills/review/SKILL.md",
+    "plugin/agents/reviewer.md",
+    "plugin/skills/review/references/full.md",
+    "integrations/copilot/agents/agent-pipeline-orchestrator.agent.md",
+    "packages/cli/test/fixtures/example.md",
+    ".decisions/0003-rule-and-record-never-argue-with-the-agent.md",
+    "new-surface/fixture.md",
+  ]) {
+    for (const files of [[file], ["OPERATOR.md", file], [source, file]]) {
+      assert.deepEqual(testPlan(files, options), {
+        mode: "full",
+        argv: ["pnpm", "test"],
+      });
+    }
+  }
+  const commands = [];
+  const report = validateLocal(["plugin/skills/review/SKILL.md"], {
+    run: (argv) => commands.push(argv),
+  });
+  assert.equal(report.mode, "full");
+  assert.deepEqual(commands.at(-2), ["pnpm", "test"]);
+});
+
+test("existing top-level documentation skips only CLI tests, not required static or plugin checks", () => {
+  assert.deepEqual(testPlan(["README.md", "OPERATOR.md"], options), {
+    mode: "documentation",
+    argv: undefined,
+  });
+  const commands = [];
+  const report = validateLocal(["OPERATOR.md"], {
+    run: (argv) => commands.push(argv),
+  });
+  assert.equal(report.mode, "documentation");
+  assert.deepEqual(
+    commands.map((argv) => argv.slice(1)),
+    [
+      ["docs:check"],
+      ["format:check"],
+      ["lint"],
+      ["typecheck"],
+      ["--test", "scripts/validate-local.test.mjs"],
+      ["test:plugin"],
+    ],
+  );
+});
+
+test("runs the selected tests and propagates failures without successful evidence", () => {
+  const commands = [];
+  validateLocal([unit], {
+    run: (argv) => commands.push(argv),
+    plan: (files) => testPlan(files, options),
+  });
+  assert.deepEqual(commands.at(-2), testPlan([unit], options).argv);
+  assert.throws(
+    () =>
+      validateLocal([unit], {
+        run: () => {
+          throw new Error("lint failed");
+        },
+      }),
+    /lint failed/,
+  );
+});
+
+test("registers every split delivery suite exactly once", () => {
+  const directory = new URL("../packages/cli/test/", import.meta.url);
+  const file = ts.createSourceFile(
+    "delivery-suites.ts",
+    readFileSync(new URL("delivery-suites.ts", directory), "utf8"),
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  const suites = file.statements
+    .filter(
+      (statement) =>
+        ts.isFunctionDeclaration(statement) &&
+        statement.modifiers?.some(
+          (modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword,
+        ),
+    )
+    .map((statement) => statement.name.text)
+    .sort();
+  const registered = readdirSync(directory)
+    .filter((name) => /^delivery-.+\.integration\.test\.ts$/.test(name))
+    .flatMap((name) => {
+      const source = readFileSync(new URL(name, directory), "utf8");
+      const imported =
+        /import \{ (\w+) \} from "\.\/delivery-suites\.js";/.exec(source);
+      assert.ok(imported, `${name}: missing delivery suite import`);
+      assert.ok(source.includes(`\n${imported[1]}();`));
+      return [imported[1]];
+    })
+    .sort();
+  assert.ok(suites.length > 1);
+  assert.deepEqual(registered, suites);
+});
+
+test("keeps full validation required in CI and shipping while builders use the local command", () => {
+  const read = (file) =>
+    readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+  const adapter = parse(read(".agent-pipeline.yml"));
+  assert.deepEqual(adapter.commands.validate.run, ["pnpm", "validate:local"]);
+  assert.equal(adapter.commands.validate.required, true);
+  assert.equal(adapter.commands.validate.when, "always");
+  assert.deepEqual(adapter.github.requiredChecks, [
+    "Required CI / Aggregate required checks",
+    "Validate / Validate plugin and contracts",
+  ]);
+  assert.match(
+    read(".github/workflows/reusable-plugin-contract-integrity.yml"),
+    /^\s+pnpm validate$/m,
+  );
+  const workflow = read(".github/workflows/ci.yml");
+  assert.match(
+    workflow,
+    /uses: \.\/\.github\/workflows\/reusable-plugin-contract-integrity\.yml/,
+  );
+  assert.match(workflow, /needs: \[integrity\]/);
+  const full = read("scripts/validate.mjs");
+  for (const step of [
+    "docs:check",
+    "format:check",
+    "lint",
+    "typecheck",
+    "test:validation",
+    "test",
+    "test:plugin",
+    "build",
+  ]) {
+    assert.ok(full.includes(`"${step}"`), `Full validation lost ${step}`);
+  }
+});

@@ -3776,6 +3776,7 @@ async function commandVerifyCommands(
       args: command.argv.slice(1),
       cwd: commandContext.cwd,
       inheritEnv: SAFE_COMMAND_ENV,
+      env: { AGENT_PIPELINE_CHANGED_FILES: JSON.stringify(files) },
       timeoutMs: command.timeoutSeconds * 1_000,
       maxOutputBytes: 8 * 1024 * 1024,
     });

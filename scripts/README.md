@@ -21,3 +21,35 @@ The scan reports how many such exceptions it encountered.
 
 Builders must keep operator-facing documentation aligned with behavioral changes, and reviewers must request changes when the required updates are missing.
 This is a semantic review responsibility; successful path checks alone cannot prove the prose is current.
+
+## Validation routing and timing
+
+`pnpm validate:local` is the builder adapter command. Run it through
+`agent-pipeline verify commands`, which supplies the trusted changed-file
+inventory; it deliberately fails without that inventory. It always runs
+documentation, format, lint, typecheck, selector regressions and plugin tests.
+CLI source/test changes use Vitest's related-test graph, with built-CLI
+integration tests included explicitly for source edits. Documentation-only
+changes need no CLI tests. Deleted or unmapped code, shared fixtures and global
+inputs fall back to the full CLI suite. See [the operator guide](../OPERATOR.md#local-verification-and-required-ci)
+for the local/CI boundary.
+
+`pnpm test:validation` covers routing, fail-closed inputs, failure propagation and
+complete registration of the split delivery suites. Both local and full
+validation include the unit regressions; full validation also runs a real local
+verification, reports its duration against the three-minute target without
+making it a CI gate, and checks the selected test-file inventory. The
+end-to-end check retains a 900-second safety timeout.
+On machines with at least six available CPUs, it benchmarks a CLI source edit
+and asserts that every built-CLI integration suite ran. Smaller runners benchmark
+a narrow CLI test edit to avoid duplicating all integrations before the full
+test step. The full `pnpm validate` remains the required CI command,
+including every CLI test and the build.
+
+Both validators print per-step durations and write JSON timing reports under
+the ignored `packages/cli/test/.work/` directory. Full validation also records
+the ten slowest test files, test counts and machine details. Delivery suites
+share definitions in `packages/cli/test/delivery-suites.ts` and register once
+each in small integration-test entrypoints so Vitest's workers can execute
+them in parallel without sharing per-test state. Workers are capped at six and
+at the machine's available CPU parallelism.

@@ -8,7 +8,7 @@ authentication:
   mode: shared-login
 commands:
   validate:
-    run: [pnpm, validate]
+    run: [pnpm, validate:local]
     timeoutSeconds: 900
     required: true
     when: always

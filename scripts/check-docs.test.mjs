@@ -253,7 +253,13 @@ test("the required CI validation runs documentation tests and checks", () => {
   const { scripts } = JSON.parse(
     readFileSync(new URL("package.json", root), "utf8"),
   );
-  assert.match(scripts.validate, /(?:^|&& )pnpm docs:check(?: &&|$)/);
+  assert.equal(scripts.validate, "node scripts/validate.mjs");
+  const validation = readFileSync(
+    new URL("scripts/validate.mjs", root),
+    "utf8",
+  );
+  assert.match(validation, /"docs:check"/);
+  assert.match(validation, /spawnSync\("pnpm", \[step\]/);
   assert.equal(
     scripts["docs:check"],
     "node --test scripts/check-docs.test.mjs && node scripts/check-docs.mjs",

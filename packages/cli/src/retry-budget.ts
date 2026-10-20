@@ -12,6 +12,7 @@ import type {
 } from "./github.js";
 import { failureFromUnknown, OutcomeError } from "./outcome.js";
 import { present, unreadable, type Reading } from "./reading.js";
+import type { WorkerUsage } from "./usage.js";
 
 export interface RetryBudget {
   issue: number;
@@ -21,8 +22,8 @@ export interface RetryBudget {
 
 export type RetryStageUpdate = Pick<
   RetryStage,
-  "issue" | "stageId" | "role" | "status" | "code" | "usage"
->;
+  "issue" | "stageId" | "role" | "status" | "code"
+> & { usage?: WorkerUsage };
 
 export const retryRoleKeys = {
   triager: "triagers",
@@ -278,10 +279,11 @@ export async function recordRetryStage(
     previous === undefined
       ? undefined
       : decodeArtifact(previous.body, "retry-stage");
+  const { usage, ...retryUpdate } = update;
   const stage = RetryStageSchema.parse({
     version: 1,
     kind: "retry-stage",
-    ...update,
+    ...retryUpdate,
     actor,
     createdAt: prior?.createdAt ?? now.toISOString(),
   });
@@ -291,7 +293,24 @@ export async function recordRetryStage(
   ) {
     throw new OutcomeError("CONFLICT", "Retry stage identity changed");
   }
-  const body = encodeArtifact("retry-stage", stage);
+  // Keep the strict v1 retry payload readable by CLIs without spend support.
+  const body = [
+    encodeArtifact("retry-stage", stage),
+    ...(usage === undefined
+      ? []
+      : [
+          encodeArtifact("stage-usage", {
+            version: 1,
+            kind: "stage-usage",
+            issue: stage.issue,
+            stageId: stage.stageId,
+            actor: stage.actor,
+            role: stage.role,
+            createdAt: stage.createdAt,
+            usage,
+          }),
+        ]),
+  ].join("\n");
   if (previous?.body === body) return;
   if (prior !== undefined && prior.status !== "running") {
     throw new OutcomeError("CONFLICT", "A terminal retry stage is immutable");

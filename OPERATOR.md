@@ -365,7 +365,10 @@ limits.
 
 ### Lane spend and worker limits
 
-Each stage also records **billed AI credits** in its GitHub stage record.
+Each stage also records **billed AI credits** in a separate `stage-usage`
+artifact in the same GitHub comment as its unchanged `retry-stage` v1 record.
+Older CLIs can still read retry history, but do not report or enforce spend
+limits; use a spend-aware CLI on each machine for those checks.
 Copilot session.usage_record events report `totalNanoAiu`: **1 credit = 1e9
 nano AIU; 100 credits = 1 USD** for the owner's organisation. Tokens, premium
 requests (`totalPremiumRequestCost`), and USD estimates are not substitutes for

@@ -47,7 +47,18 @@ export async function readLaneSpend(
         throw new OutcomeError("CONFLICT", "Duplicate spend stage records");
       }
       stages.add(stage.stageId);
-      const credits = stage.usage?.aiCredits;
+      const usage = decodeArtifact(comment.body, "stage-usage");
+      if (
+        usage !== undefined &&
+        (usage.actor !== stage.actor ||
+          usage.issue !== stage.issue ||
+          usage.stageId !== stage.stageId ||
+          usage.role !== stage.role ||
+          usage.createdAt !== stage.createdAt)
+      ) {
+        throw new OutcomeError("MALFORMED", "Spend usage identity is invalid");
+      }
+      const credits = usage?.usage.aiCredits;
       if (credits?.state === "present")
         knownNanoAiu += BigInt(Math.round(credits.value * 1e9));
       else unknownStages += 1;

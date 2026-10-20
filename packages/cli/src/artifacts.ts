@@ -432,18 +432,31 @@ export const RetryStageSchema = z
     ]),
     status: z.enum(["running", "completed", "machinery-failed", "stopped"]),
     code: z.string().min(1).max(100).optional(),
+    createdAt: timestampSchema,
+  })
+  .strict();
+
+export type RetryStage = z.infer<typeof RetryStageSchema>;
+
+export const StageUsageSchema = RetryStageSchema.pick({
+  version: true,
+  issue: true,
+  stageId: true,
+  actor: true,
+  role: true,
+  createdAt: true,
+})
+  .extend({
+    kind: z.literal("stage-usage"),
     usage: WorkerUsageSchema.catch(() => ({
       source: "runtime" as const,
       aiCredits: {
         state: "unreadable" as const,
         reason: "Stored stage usage is malformed",
       },
-    })).optional(),
-    createdAt: timestampSchema,
+    })),
   })
   .strict();
-
-export type RetryStage = z.infer<typeof RetryStageSchema>;
 
 export const RetryResetSchema = z
   .object({
@@ -474,6 +487,7 @@ export const artifactSchemas = {
   "range-evidence": RangeEvidenceSchema,
   "range-verdict": RangeVerdictSchema,
   "retry-stage": RetryStageSchema,
+  "stage-usage": StageUsageSchema,
   "retry-reset": RetryResetSchema,
 } as const;
 

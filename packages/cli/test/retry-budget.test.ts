@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { encodeArtifact, type RetryStage } from "../src/artifacts.js";
+import { z } from "zod";
+import {
+  decodeArtifact,
+  encodeArtifact,
+  type RetryStage,
+} from "../src/artifacts.js";
 import { configToYaml } from "../src/config.js";
 import { executeCommand } from "../src/commands.js";
 import type { GitHubComment, GitHubPullRequest } from "../src/github.js";
@@ -16,6 +21,41 @@ import { readLaneSpend, spendCapReached } from "../src/spend.js";
 const sha = "a".repeat(40);
 const policySha = "b".repeat(40);
 const nonce = "11111111-1111-4111-8111-111111111111";
+
+// Frozen pre-spend v1 reader: extending the production schema would hide regressions.
+const releasedRetryStageSchema = z
+  .object({
+    version: z.literal(1),
+    kind: z.literal("retry-stage"),
+    issue: z.number().int().positive(),
+    stageId: z.string().uuid(),
+    actor: z.string().min(1),
+    role: z.enum([
+      "triager",
+      "planner",
+      "plan-checker",
+      "builder",
+      "reviewer",
+      "ci-healer",
+      "shipper",
+    ]),
+    status: z.enum(["running", "completed", "machinery-failed", "stopped"]),
+    code: z.string().min(1).max(100).optional(),
+    createdAt: z.string().datetime({ offset: true }),
+  })
+  .strict();
+
+function readReleasedRetryStage(body: string) {
+  const prefix = "<!-- agent-pipeline:retry-stage:v1\n";
+  const start = body.indexOf(prefix);
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(body.indexOf(prefix, start + prefix.length)).toBe(-1);
+  const end = body.indexOf("\n-->", start + prefix.length);
+  expect(end).toBeGreaterThan(start);
+  return releasedRetryStageSchema.parse(
+    JSON.parse(body.slice(start + prefix.length, end)),
+  );
+}
 
 function fixture() {
   const config = testConfig();
@@ -173,6 +213,67 @@ function fixture() {
 }
 
 describe("GitHub-backed lane retry budgets", () => {
+  it.each(["completed", "machinery-failed", "stopped"] as const)(
+    "keeps %s stage records readable by the released strict v1 reader",
+    async (status) => {
+      const f = fixture();
+      const now = new Date();
+      await recordRetryStage(f.adapter, f.config, f.stage(1, "running"), now);
+      const comments = f.histories.get(9)!;
+      expect(readReleasedRetryStage(comments[0]!.body).status).toBe("running");
+      const update = {
+        ...f.stage(1, status),
+        code: "OK",
+        usage: {
+          source: "runtime" as const,
+          aiCredits: { state: "present" as const, value: 123.456789123 },
+        },
+      };
+      await recordRetryStage(f.adapter, f.config, update, now);
+      await recordRetryStage(f.adapter, f.config, update, now);
+      expect(comments).toHaveLength(1);
+      expect(readReleasedRetryStage(comments[0]!.body)).toEqual({
+        version: 1,
+        kind: "retry-stage",
+        actor: "builder",
+        createdAt: now.toISOString(),
+        ...f.stage(1, status),
+        code: "OK",
+      });
+      expect(decodeArtifact(comments[0]!.body, "stage-usage")?.usage).toEqual(
+        update.usage,
+      );
+      expect(await readRetryBudget(f.adapter, 9, f.config)).toMatchObject({
+        state: "present",
+        value: {
+          machineryLaps: { used: status === "machinery-failed" ? 1 : 0 },
+        },
+      });
+      expect(await readLaneSpend({ ...f.adapter }, 9, f.config)).toMatchObject({
+        state: "present",
+        value: {
+          knownAiCredits: 123.456789123,
+          unknownStages: 0,
+          complete: true,
+        },
+      });
+      await expect(
+        recordRetryStage(
+          f.adapter,
+          f.config,
+          {
+            ...update,
+            usage: {
+              ...update.usage,
+              aiCredits: { state: "present", value: 0 },
+            },
+          },
+          now,
+        ),
+      ).rejects.toMatchObject({ outcome: { code: "CONFLICT" } });
+    },
+  );
+
   it("persists stage credits on GitHub across readers and never clears spend on a retry reset", async () => {
     const f = fixture();
     await recordRetryStage(
@@ -313,19 +414,30 @@ describe("GitHub-backed lane retry budgets", () => {
 
   it("does not turn malformed cost into a retry-history failure or an under-budget claim", async () => {
     const f = fixture();
+    const stage = {
+      version: 1,
+      kind: "retry-stage",
+      actor: "builder",
+      createdAt: new Date().toISOString(),
+      ...f.stage(1, "completed"),
+    };
     f.add(
       9,
-      `<!-- agent-pipeline:retry-stage:v1\n${JSON.stringify({
-        version: 1,
-        kind: "retry-stage",
-        actor: "builder",
-        createdAt: new Date().toISOString(),
-        ...f.stage(1, "completed"),
-        usage: {
-          source: "runtime",
-          aiCredits: { state: "present", value: -1 },
+      `${encodeArtifact("retry-stage", stage)}\n<!-- agent-pipeline:stage-usage:v1\n${JSON.stringify(
+        {
+          version: 1,
+          kind: "stage-usage",
+          issue: stage.issue,
+          stageId: stage.stageId,
+          actor: stage.actor,
+          role: stage.role,
+          createdAt: stage.createdAt,
+          usage: {
+            source: "runtime",
+            aiCredits: { state: "present", value: -1 },
+          },
         },
-      })}\n-->`,
+      )}\n-->`,
     );
     expect(await readRetryBudget(f.adapter, 9, f.config)).toMatchObject({
       state: "present",
@@ -333,6 +445,42 @@ describe("GitHub-backed lane retry budgets", () => {
     expect(await readLaneSpend(f.adapter, 9, f.config)).toMatchObject({
       state: "present",
       value: { unknownStages: 1, complete: false, budget: "incomplete" },
+    });
+  });
+
+  it.each([
+    { issue: 10 },
+    { stageId: "22222222-1111-4111-8111-111111111111" },
+    { actor: "reviewer" },
+    { role: "reviewer" },
+    { createdAt: "2026-10-16T00:00:00.000Z" },
+  ])("rejects usage with mismatched stage identity: %j", async (mismatch) => {
+    const f = fixture();
+    await recordRetryStage(
+      f.adapter,
+      f.config,
+      {
+        ...f.stage(1, "completed"),
+        usage: {
+          source: "runtime",
+          aiCredits: { state: "present", value: 100 },
+        },
+      },
+      new Date("2026-10-20T00:00:00.000Z"),
+    );
+    const comment = f.histories.get(9)![0]!;
+    const stage = decodeArtifact(comment.body, "retry-stage")!;
+    const usage = decodeArtifact(comment.body, "stage-usage")!;
+    comment.body = [
+      encodeArtifact("retry-stage", stage),
+      encodeArtifact("stage-usage", { ...usage, ...mismatch }),
+    ].join("\n");
+    expect(await readLaneSpend(f.adapter, 9, f.config)).toEqual({
+      state: "unreadable",
+      reason: "MALFORMED: Spend usage identity is invalid",
+    });
+    expect(await readRetryBudget(f.adapter, 9, f.config)).toMatchObject({
+      state: "present",
     });
   });
 

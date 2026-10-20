@@ -26,6 +26,7 @@ The project is inspired by the MIT-licensed [kamp.us fabrika](https://github.com
 - SHA-bound verification evidence and review verdicts. A new commit invalidates both.
 - **An opt-in trivial tier**: a small, low-risk diff is reviewed under one namespace instead of several, routed default-deny by a pure function and never by an agent.
 - Renewable lane claims, with a lapsed claim reported as distinct from an unclaimed issue, so an abandoned lane is findable.
+- GitHub-backed stage AI credits with a repository lane cap (2,000 credits by default), an 80% warning in `status`/`board`, and `spend-cap-reached` parking at 100%. Unknown stage costs stay incomplete, not under budget; optional repository builder/reviewer credit limits apply to Copilot workers unless the flag overrides them. Usage is stored separately from unchanged retry records so older CLIs can still read retry history; spend checks require a spend-aware CLI. See [spend settings](OPERATOR.md#lane-spend-and-worker-limits).
 - Trusted base-branch policy loading rather than pull-request-controlled policy.
 - **A two-tier decision corpus.** Rulings that govern pipeline behaviour live in [`.decisions/`](.decisions/README.md) here and apply to every repository; project-specific choices stay in that project. Recording one is refused to every role agent.
 - **Session handoff packs** that split what a verb derived from what a session believed, so a fresh session resumes cold from an issue number.

@@ -324,7 +324,20 @@ No shared transcripts, persisted reviewer memory, cache service, or synthetic ca
 
 When the runtime reports them, worker usage preserves `inputTokens`, `outputTokens`, `cacheReadInputTokens`, `cacheCreationInputTokens`, and `reportedCostUsd` separately.
 Absent fields mean unknown, never zero.
-Copilot's raw usage report remains available through `reportFile`; fields with an unverified schema are not translated into invented comparable totals.
+Copilot's raw usage report remains available through `reportFile`.
+The runtime's `session.usage_record` events in the complete retained JSONL output
+provide `totalNanoAiu`: 1 AI credit is 1e9 nano AIU. Each stage records
+`aiCredits` as `{state: "present", value: ...}`, `{state: "absent", reason: ...}`,
+or `{state: "unreadable", reason: ...}` on GitHub. Only present billed credits
+contribute to the lane's known sum; premium requests, tokens, and USD estimates
+are never converted into billed credits.
+`status` and `board` report the cap and incomplete totals with unknown-stage
+counts. `spendLimits.laneAiCredits` defaults to 2,000; 80% warns and 100% routes
+to `spend-cap-reached`, parking the supervisor as `needs-operator` between stages.
+Unknown costs do not themselves stop work or justify an under-budget claim.
+Optional `spendLimits.builderAiCredits` and `reviewerAiCredits` supply Copilot
+worker limits (at least 30) to both launch commands; `--max-ai-credits` overrides
+them, without changing the lane cap. See [the operator manual](../../OPERATOR.md#lane-spend-and-worker-limits).
 Do not sum cache fields into input totals without the provider's accounting definition, or equate a runtime cost estimate with the invoice.
 Compare completed tasks with equivalent scope and quality using actual usage and billing before claiming savings.
 Prompt size reductions, lower effort, and configured cheaper models alone prove no numerical savings.

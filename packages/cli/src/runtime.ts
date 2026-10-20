@@ -20,6 +20,9 @@ import {
 } from "./artifacts.js";
 import type { ProcessResult, ProcessRunner } from "./process.js";
 import type { PreparedReading } from "./required-reading.js";
+import { absent, unreadable } from "./reading.js";
+import { readCopilotCredits, type WorkerUsage } from "./usage.js";
+export type { WorkerUsage } from "./usage.js";
 import {
   COPILOT_MIN_AI_CREDITS,
   selectWorkerModel,
@@ -137,7 +140,10 @@ export interface RuntimeDependencies {
   runner: ProcessRunner;
   workerConfig?: (
     request: RuntimeWorkerRequest,
-  ) => Promise<Pick<PipelineConfig, "commands" | "worktreeSetup">>;
+  ) => Promise<
+    Pick<PipelineConfig, "commands" | "worktreeSetup"> &
+      Partial<Pick<PipelineConfig, "spendLimits">>
+  >;
   prepareReading?: (
     request: RuntimeWorkerRequest,
   ) => Promise<PreparedReading | undefined>;
@@ -151,16 +157,6 @@ export interface RuntimeDependencies {
   executable?: string;
   executableArgs?: readonly string[];
   runtimePolicy?: RuntimePolicy;
-}
-
-export interface WorkerUsage {
-  source: "runtime";
-  inputTokens?: number;
-  outputTokens?: number;
-  cacheReadInputTokens?: number;
-  cacheCreationInputTokens?: number;
-  reportedCostUsd?: number;
-  reportFile?: string;
 }
 
 export interface RuntimeWorkerResult {
@@ -403,7 +399,10 @@ function usageFromOutput(text: string): WorkerUsage | undefined {
     }
     if (!record(value)) continue;
     const usage = record(value.usage) ? value.usage : {};
-    const found: WorkerUsage = { source: "runtime" };
+    const found: WorkerUsage = {
+      source: "runtime",
+      aiCredits: absent("Runtime did not report billed AI credits"),
+    };
     for (const [source, target] of [
       ["input_tokens", "inputTokens"],
       ["output_tokens", "outputTokens"],
@@ -426,7 +425,7 @@ function usageFromOutput(text: string): WorkerUsage | undefined {
     ) {
       found.reportedCostUsd = value.total_cost_usd;
     }
-    if (Object.keys(found).length > 1) return found;
+    if (Object.keys(found).length > 2) return found;
   }
   return undefined;
 }
@@ -541,6 +540,10 @@ export async function runRuntimeWorker(
       cancelled: true,
       elapsedMs: 0,
       started: false,
+      usage: {
+        source: "runtime",
+        aiCredits: absent("Worker was cancelled before launch"),
+      },
       failure: "CANCELLED",
       stopReason: {
         code: "CANCELLED",
@@ -576,6 +579,15 @@ export async function runRuntimeWorker(
   ]);
   const environment = await dependencies.workerEnvironment(request.role);
   const config = await dependencies.workerConfig?.(request);
+  const maxAiCredits =
+    request.maxAiCredits ??
+    (request.runtime !== "copilot"
+      ? undefined
+      : request.role === "builder"
+        ? config?.spendLimits?.builderAiCredits
+        : request.role === "reviewer"
+          ? config?.spendLimits?.reviewerAiCredits
+          : undefined);
   const verificationTimeoutSeconds = Math.max(
     0,
     ...Object.values(config?.commands ?? {}).map(
@@ -781,9 +793,9 @@ export async function runRuntimeWorker(
       "json",
       "--usage-output-file",
       path.join(request.stageDirectory, "usage.json"),
-      ...(request.maxAiCredits === undefined
+      ...(maxAiCredits === undefined
         ? []
-        : ["--max-ai-credits", String(request.maxAiCredits)]),
+        : ["--max-ai-credits", String(maxAiCredits)]),
     ];
   }
   if (modelSelection.model !== undefined)
@@ -894,7 +906,13 @@ export async function runRuntimeWorker(
       { stageDirectory: request.stageDirectory },
     );
   }
-  let usage = usageFromOutput(result?.stdout ?? "");
+  let usage: WorkerUsage = {
+    ...(usageFromOutput(result?.stdout ?? "") ?? { source: "runtime" }),
+    aiCredits:
+      request.runtime === "copilot"
+        ? await readCopilotCredits(stdoutFile, result?.stdout ?? "")
+        : absent("Runtime does not report billed AI credits"),
+  };
   if (request.runtime === "copilot") {
     try {
       const usageFile = path.join(request.stageDirectory, "usage.json");
@@ -904,13 +922,24 @@ export async function runRuntimeWorker(
         const parsed: unknown = JSON.parse(text);
         if (record(parsed)) {
           usage = {
-            ...(usage ?? usageFromOutput(text) ?? { source: "runtime" }),
+            ...usageFromOutput(text),
+            ...usage,
             reportFile: usageFile,
           };
+        } else if (usage.aiCredits.state !== "present") {
+          usage.aiCredits = unreadable("Runtime usage report is not an object");
         }
+      } else if (usage.aiCredits.state !== "present") {
+        usage.aiCredits = unreadable(
+          "Runtime usage report is not a bounded regular file",
+        );
       }
-    } catch {
-      // Usage is optional and cannot change the stage's authoritative outcome.
+    } catch (error) {
+      if (!isMissing(error) && usage.aiCredits.state !== "present") {
+        usage.aiCredits = unreadable(
+          `Runtime usage report could not be read: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
     }
   }
   if (stopReason === undefined) {
@@ -968,6 +997,6 @@ export async function runRuntimeWorker(
     ...(stopReason === undefined
       ? {}
       : { failure: stopReason.code, stopReason }),
-    ...(usage === undefined ? {} : { usage }),
+    usage,
   };
 }

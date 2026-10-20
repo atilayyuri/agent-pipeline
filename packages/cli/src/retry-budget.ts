@@ -12,6 +12,7 @@ import type {
 } from "./github.js";
 import { failureFromUnknown, OutcomeError } from "./outcome.js";
 import { present, unreadable, type Reading } from "./reading.js";
+import type { WorkerUsage } from "./usage.js";
 
 export interface RetryBudget {
   issue: number;
@@ -22,9 +23,9 @@ export interface RetryBudget {
 export type RetryStageUpdate = Pick<
   RetryStage,
   "issue" | "stageId" | "role" | "status" | "code"
->;
+> & { usage?: WorkerUsage };
 
-const roleKeys = {
+export const retryRoleKeys = {
   triager: "triagers",
   planner: "planners",
   "plan-checker": "planCheckers",
@@ -136,7 +137,7 @@ export async function readRetryBudget(
       if (
         stage.actor !== comment.author ||
         stage.issue !== root ||
-        !config.roles[roleKeys[stage.role]].includes(stage.actor)
+        !config.roles[retryRoleKeys[stage.role]].includes(stage.actor)
       ) {
         throw new OutcomeError("MALFORMED", "Retry stage identity is invalid");
       }
@@ -247,7 +248,7 @@ export async function recordRetryStage(
   now: Date,
 ): Promise<void> {
   const actor = await adapter.currentActor();
-  if (!config.roles[roleKeys[update.role]].includes(actor)) {
+  if (!config.roles[retryRoleKeys[update.role]].includes(actor)) {
     throw new OutcomeError(
       "UNAUTHORIZED",
       "Actor cannot record this retry stage",
@@ -278,10 +279,11 @@ export async function recordRetryStage(
     previous === undefined
       ? undefined
       : decodeArtifact(previous.body, "retry-stage");
+  const { usage, ...retryUpdate } = update;
   const stage = RetryStageSchema.parse({
     version: 1,
     kind: "retry-stage",
-    ...update,
+    ...retryUpdate,
     actor,
     createdAt: prior?.createdAt ?? now.toISOString(),
   });
@@ -291,7 +293,24 @@ export async function recordRetryStage(
   ) {
     throw new OutcomeError("CONFLICT", "Retry stage identity changed");
   }
-  const body = encodeArtifact("retry-stage", stage);
+  // Keep the strict v1 retry payload readable by CLIs without spend support.
+  const body = [
+    encodeArtifact("retry-stage", stage),
+    ...(usage === undefined
+      ? []
+      : [
+          encodeArtifact("stage-usage", {
+            version: 1,
+            kind: "stage-usage",
+            issue: stage.issue,
+            stageId: stage.stageId,
+            actor: stage.actor,
+            role: stage.role,
+            createdAt: stage.createdAt,
+            usage,
+          }),
+        ]),
+  ].join("\n");
   if (previous?.body === body) return;
   if (prior !== undefined && prior.status !== "running") {
     throw new OutcomeError("CONFLICT", "A terminal retry stage is immutable");

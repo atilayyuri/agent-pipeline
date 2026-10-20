@@ -12,7 +12,8 @@ import {
 } from "../src/board.js";
 import { commandBoard, type BoardAccess } from "../src/orchestrator.js";
 import { GitAdapter } from "../src/git.js";
-import { GitHubAdapter } from "../src/github.js";
+import { GitHubAdapter, type GitHubComment } from "../src/github.js";
+import { encodeArtifact } from "../src/artifacts.js";
 import { configDigest } from "../src/config.js";
 import { parseArguments } from "../src/args.js";
 import { systemClock } from "../src/claims.js";
@@ -43,12 +44,28 @@ function issueJson(number: number, labels: string[], isPr = false) {
   };
 }
 
-function stubProject(repository: string, issues: unknown[]): BoardAccess {
+function stubProject(
+  repository: string,
+  issues: unknown[],
+  comments: GitHubComment[] = [],
+): BoardAccess {
   const config = testConfig();
   const runner = new RoutingRunner((request) => {
     const joined = (request.args ?? []).join(" ");
     if (joined.includes(`repos/${repository}/issues?state=open`)) {
       return result(JSON.stringify([issues]));
+    }
+    if (joined.includes("/comments")) {
+      return result(
+        JSON.stringify([
+          comments.map((comment) => ({
+            id: comment.id,
+            body: comment.body,
+            created_at: comment.createdAt,
+            user: { login: comment.author },
+          })),
+        ]),
+      );
     }
     return result("", 1, `unexpected: ${joined}`);
   });
@@ -153,6 +170,95 @@ describe("board classification", () => {
 });
 
 describe("board command", () => {
+  it.each([0, 1_600, 2_000])(
+    "shows %i known credits with incomplete stage costs",
+    async (credits) => {
+      const createdAt = new Date().toISOString();
+      const comments = [
+        { state: "present" as const, value: credits },
+        { state: "unreadable" as const, reason: "Accounting unavailable" },
+      ].map((aiCredits, index) => ({
+        id: index + 1,
+        author: "builder",
+        createdAt,
+        body: [
+          encodeArtifact("retry-stage", {
+            version: 1,
+            kind: "retry-stage",
+            issue: 9,
+            stageId: `0000000${index}-1111-4111-8111-111111111111`,
+            actor: "builder",
+            role: "builder",
+            status: "completed",
+            createdAt,
+          }),
+          encodeArtifact("stage-usage", {
+            version: 1,
+            kind: "stage-usage",
+            issue: 9,
+            stageId: `0000000${index}-1111-4111-8111-111111111111`,
+            actor: "builder",
+            role: "builder",
+            createdAt,
+            usage: { source: "runtime", aiCredits },
+          }),
+        ].join("\n"),
+      }));
+      const outcome = await commandBoard(
+        context(),
+        parseArguments(["--project", "owner/repo"]),
+        (repository) =>
+          Promise.resolve(
+            stubProject(
+              repository,
+              [issueJson(9, ["status:building"])],
+              comments,
+            ),
+          ),
+      );
+      const board = outcome.data as Board;
+      expect(board.projects[0]?.lanes[0]?.spend).toEqual({
+        state: "present",
+        value: {
+          issue: 9,
+          knownAiCredits: credits,
+          capAiCredits: 2_000,
+          unknownStages: 1,
+          complete: false,
+          budget:
+            credits === 2_000
+              ? "cap-reached"
+              : credits === 0
+                ? "incomplete"
+                : "warning",
+        },
+      });
+      if (credits > 0) expect(outcome.message).toContain("1 spend warnings");
+      else expect(outcome.message).not.toContain("spend warnings");
+      expect(board.claimsRead).toBe(false);
+    },
+  );
+
+  it("preserves bare board visibility when spend policy is unavailable", async () => {
+    const access = stubProject("owner/repo", [
+      issueJson(9, ["status:building"]),
+    ]);
+    access.policy = () =>
+      Promise.reject(new OutcomeError("NOT_FOUND", "No adapter"));
+    const outcome = await commandBoard(
+      context(),
+      parseArguments(["--project", "owner/repo"]),
+      () => Promise.resolve(access),
+    );
+    const board = outcome.data as Board;
+    expect(board.unreachable).toEqual([]);
+    expect(board.projects[0]?.lanes[0]).toMatchObject({
+      number: 9,
+      phase: "in-flight",
+      spend: { state: "unreadable" },
+    });
+  });
+
   it("keeps an unreachable project out of projects entirely", async () => {
     const outcome = await commandBoard(
       { ...context(), environment: { AGENT_PIPELINE_CONFIG_HOME: "/nope" } },

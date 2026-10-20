@@ -14,6 +14,102 @@ afterEach(async () => {
 });
 
 describe("managed runtime processes", () => {
+  it.each([
+    { role: "builder", runtime: "copilot", expected: "1200" },
+    { role: "reviewer", runtime: "copilot", expected: "300" },
+    { role: "builder", runtime: "copilot", override: 50, expected: "50" },
+    { role: "reviewer", runtime: "copilot", override: 60, expected: "60" },
+    { role: "triager", runtime: "copilot", expected: undefined },
+    { role: "builder", runtime: "claude", expected: undefined },
+  ] as const)(
+    "uses repository credit defaults with explicit override: $runtime/$role/$override",
+    async (setting) => {
+      const root = await workspace("runtime-credit-defaults");
+      directories.push(root);
+      const runner = new FakeProcessRunner([result()]);
+      await runRuntimeWorker(
+        {
+          role: setting.role,
+          runtime: setting.runtime,
+          issue: 42,
+          cwd: root,
+          laneNonce: "test-lane",
+          stageDirectory: path.join(root, "stage"),
+          timeoutMs: 5_000,
+          ...("override" in setting ? { maxAiCredits: setting.override } : {}),
+        },
+        {
+          runner,
+          bundleRoot,
+          workerEnvironment: () => ({ PATH: process.env.PATH }),
+          workerConfig: () =>
+            Promise.resolve(
+              testConfig({
+                spendLimits: {
+                  laneAiCredits: 5_000,
+                  builderAiCredits: 1_200,
+                  reviewerAiCredits: 300,
+                },
+              }),
+            ),
+        },
+      );
+      const args = runner.requests[0]!.args!;
+      if (setting.expected === undefined)
+        expect(args).not.toContain("--max-ai-credits");
+      else
+        expect(args[args.indexOf("--max-ai-credits") + 1]).toBe(
+          setting.expected,
+        );
+    },
+  );
+
+  it.each(["present", "absent", "unreadable"] as const)(
+    "retains %s billed accounting without changing the worker outcome",
+    async (state) => {
+      const root = await workspace("runtime-credits");
+      directories.push(root);
+      const script = path.join(root, "worker.mjs");
+      await writeFile(
+        script,
+        `
+import {writeFileSync} from 'node:fs';
+${state === "unreadable" ? `writeFileSync(process.argv[process.argv.indexOf('--usage-output-file')+1], '{broken');` : ""}
+${state === "present" ? `console.log(JSON.stringify({type:'session.usage_record',data:{totalNanoAiu:12345678901}}));` : ""}
+console.log(JSON.stringify({type:'result',totalPremiumRequestCost:99,usage:{input_tokens:12}}));
+process.exitCode = 1;`,
+      );
+      const observed = await runRuntimeWorker(
+        {
+          runtime: "copilot",
+          role: "builder",
+          issue: 42,
+          cwd: root,
+          laneNonce: "test-lane",
+          stageDirectory: path.join(root, "stage"),
+          timeoutMs: 5_000,
+        },
+        {
+          runner: new NodeProcessRunner(),
+          bundleRoot,
+          workerEnvironment: () => ({ PATH: process.env.PATH }),
+          executable: process.execPath,
+          executableArgs: [script],
+        },
+      );
+      expect(observed).toMatchObject({
+        exitCode: 1,
+        failure: "COMMAND_FAILED",
+        usage: { source: "runtime", inputTokens: 12, aiCredits: { state } },
+      });
+      if (state === "present")
+        expect(observed.usage?.aiCredits).toEqual({
+          state,
+          value: 12.345678901,
+        });
+    },
+  );
+
   it("permits only bounded commit-scope and verification repair loops", async () => {
     const brief = await readFile(
       path.join(bundleRoot, "plugin/agents/builder.md"),

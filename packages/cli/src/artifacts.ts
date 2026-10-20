@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { OutcomeError } from "./outcome.js";
+import { WorkerUsageSchema } from "./usage.js";
 
 const shaSchema = z.string().regex(/^[0-9a-f]{40}$/);
 const digestSchema = z.string().regex(/^[0-9a-f]{64}$/);
@@ -437,6 +438,26 @@ export const RetryStageSchema = z
 
 export type RetryStage = z.infer<typeof RetryStageSchema>;
 
+export const StageUsageSchema = RetryStageSchema.pick({
+  version: true,
+  issue: true,
+  stageId: true,
+  actor: true,
+  role: true,
+  createdAt: true,
+})
+  .extend({
+    kind: z.literal("stage-usage"),
+    usage: WorkerUsageSchema.catch(() => ({
+      source: "runtime" as const,
+      aiCredits: {
+        state: "unreadable" as const,
+        reason: "Stored stage usage is malformed",
+      },
+    })),
+  })
+  .strict();
+
 export const RetryResetSchema = z
   .object({
     version: z.literal(1),
@@ -466,6 +487,7 @@ export const artifactSchemas = {
   "range-evidence": RangeEvidenceSchema,
   "range-verdict": RangeVerdictSchema,
   "retry-stage": RetryStageSchema,
+  "stage-usage": StageUsageSchema,
   "retry-reset": RetryResetSchema,
 } as const;
 

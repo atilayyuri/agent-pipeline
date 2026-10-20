@@ -363,6 +363,47 @@ The per-run **12-stage step limit** and builder's **3 verification attempts per
 stage** remain additional, independent caps. These are retry limits, not spend
 limits.
 
+### Lane spend and worker limits
+
+Each stage also records **billed AI credits** in a separate `stage-usage`
+artifact in the same GitHub comment as its unchanged `retry-stage` v1 record.
+Older CLIs can still read retry history, but do not report or enforce spend
+limits; use a spend-aware CLI on each machine for those checks.
+Copilot session.usage_record events report `totalNanoAiu`: **1 credit = 1e9
+nano AIU; 100 credits = 1 USD** for the owner's organisation. Tokens, premium
+requests (`totalPremiumRequestCost`), and USD estimates are not substitutes for
+billed credits. A runtime without this accounting reports cost as `absent`;
+invalid or unreadable accounting reports `unreadable`, never zero.
+
+The default **per-lane cap is 2,000 AI credits** (about 20 USD). `status <n>` and
+`board` show the known sum of stage costs, the cap, and an unknown-stage count.
+At **80%** of the cap they show a warning and work continues. At **100%**,
+`operate next-state` returns `spend-cap-reached` and the supervisor parks the
+lane as `needs-operator` without starting another stage. The cap is checked
+between stages, not an in-flight billing cutoff. Absent or unreadable stage
+cost does not itself stop work: spend is **incomplete**, never "under budget".
+Known spend can still reach the warning or cap even when other costs are unknown.
+History lives on GitHub, including failed stages and epic child stages on the
+epic lane; restarting, changing machines, and resetting retry counters do not
+erase spend.
+
+Raise limits per repository in `.agent-pipeline.yml`, for example:
+
+```yaml
+spendLimits:
+  laneAiCredits: 10000 # Default: 2000; must be positive.
+  builderAiCredits: 2000 # Optional Copilot limit per builder stage; at least 30.
+  reviewerAiCredits: 500 # Optional Copilot limit per reviewer stage; at least 30.
+```
+
+Both `agent run` and `operate run` use the configured builder/reviewer limit
+when `--max-ai-credits` is omitted. The flag still overrides that worker limit,
+not the lane cap. Omitted worker settings preserve the runtime's existing
+limit behavior; credit flags/settings do not impose a credit limit on Claude.
+Use a high cap for the first issues in a new repository, then tune it from
+measured costs rather than guesses. Raising a limit does not clear any other
+gate or retry limit.
+
 **8. Walk away.** Ask "where do things stand" whenever you feel like it.
 
 ### Starting the orchestrator in a later session

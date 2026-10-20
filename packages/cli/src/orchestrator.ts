@@ -55,6 +55,9 @@ import type { GitHubAdapter, GitHubPullRequest } from "./github.js";
 import type { TrustedPolicy } from "./policy.js";
 import type { GitAdapter } from "./git.js";
 import type { Clock } from "./claims.js";
+import { decodeArtifact } from "./artifacts.js";
+import { readLaneSpend } from "./spend.js";
+import { unreadable } from "./reading.js";
 
 /**
  * The subset of the command context the orchestrator verbs need. Declared here
@@ -168,10 +171,8 @@ export async function commandBoard(
   commandContext: OrchestratorContext,
   parsed: ParsedArguments,
   /**
-   * Policy is resolved LAZILY and only for `--claims`, because a bare readout
-   * needs the issue list and nothing else. Resolving it upfront made every
-   * repository without an `.agent-pipeline.yml` read as unreachable, which is
-   * precisely the repository an operator most wants to be able to look at.
+   * Policy is lazy: unmanaged repositories still appear even when spend or
+   * claim details cannot be read.
    */
   resolveProject: (repository: string) => Promise<BoardAccess>,
 ): Promise<Outcome> {
@@ -220,6 +221,39 @@ export async function commandBoard(
             ? { defect: classification.reason }
             : {}),
         };
+        if (classification.kind === "state" || resource.isPullRequest) {
+          try {
+            resolvedPolicy ??= await policy();
+            let issue = resource.number;
+            if (resource.isPullRequest) {
+              const pull = await adapter.getPullRequest(resource.number);
+              const build = decodeArtifact(pull.body, "build-record");
+              if (build === undefined) {
+                throw new OutcomeError(
+                  "NOT_FOUND",
+                  "Pull request has no lane build record",
+                );
+              }
+              if (
+                build.builder !== pull.author ||
+                !resolvedPolicy.config.roles.builders.includes(pull.author)
+              ) {
+                throw new OutcomeError(
+                  "UNAUTHORIZED",
+                  "Pull request lane identity is not trusted",
+                );
+              }
+              issue = build.issue;
+            }
+            lane.spend = await readLaneSpend(
+              adapter,
+              issue,
+              resolvedPolicy.config,
+            );
+          } catch (error) {
+            lane.spend = unreadable(reasonOf(error));
+          }
+        }
         if (withClaims && claimBearing(classification)) {
           // Bounded on purpose: only a lane whose state could legitimately hold
           // a claim is worth an extra read per lane, and the policy behind it is

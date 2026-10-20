@@ -498,6 +498,7 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     "repair-budget-spent",
     "machinery-budget-spent",
     "retry-budget-unreadable",
+    "spend-cap-reached",
   ])("parks %s as needs-operator without dispatching", async (stop) => {
     const { dependencies } = await fixture();
     dependencies.execute = () =>
@@ -614,6 +615,10 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
       "running",
       "completed",
     ]);
+    expect(updates[1]?.usage).toMatchObject({
+      source: "runtime",
+      aiCredits: { state: "absent" },
+    });
     const second = await fixture();
     second.dependencies.retryStage = (update) => {
       if (update.status !== "running")
@@ -632,6 +637,77 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     });
     expect(report.workerCount).toBe(1);
   });
+
+  it.each(["operate", "agent"] as const)(
+    "uses repository worker limits in %s runs and persists billed credits before cap routing",
+    async (mode) => {
+      const f = await fixture();
+      const script = path.join(f.root, ".git", "credit-worker.mjs");
+      await writeFile(
+        script,
+        `
+import {writeFileSync} from 'node:fs';
+writeFileSync(${JSON.stringify(path.join(f.root, ".git", "credits-args.json"))}, JSON.stringify(process.argv.slice(2)));
+console.log(JSON.stringify({type:'session.usage_record',data:{totalNanoAiu:2000000000000}}));`,
+      );
+      f.dependencies.executableArgs = [script];
+      f.dependencies.workerConfig = () =>
+        Promise.resolve({
+          commands: {},
+          spendLimits: { laneAiCredits: 2_000, builderAiCredits: 1_200 },
+        });
+      const stages: RetryStageUpdate[] = [];
+      f.dependencies.retryStage = (update) => {
+        stages.push(update);
+        return Promise.resolve();
+      };
+      const execute = f.dependencies.execute;
+      f.dependencies.execute = (argv, scope) => {
+        if (
+          argv[0] === "operate" &&
+          stages.some((stage) => stage.usage?.aiCredits.state === "present")
+        ) {
+          return Promise.resolve(
+            success("cap reached", {
+              kind: "issue",
+              number: 1,
+              next: null,
+              stop: "spend-cap-reached",
+              policySha: f.baseSha,
+            }),
+          );
+        }
+        return execute(argv, scope);
+      };
+      const options = { issues: [1], runtime: "copilot" as const };
+      const lane =
+        mode === "operate"
+          ? (await operateRun(options, f.dependencies)).lanes[0]
+          : (
+              await runAgentStage(
+                { role: "builder", issue: 1, runtime: "copilot" },
+                f.dependencies,
+              )
+            ).observation;
+      expect(lane).toMatchObject({
+        reason: "spend-cap-reached",
+        phase: "needs-operator",
+        steps: 1,
+      });
+      expect(stages.map((stage) => stage.status)).toEqual([
+        "running",
+        "completed",
+      ]);
+      expect(stages[1]?.usage?.aiCredits).toEqual({
+        state: "present",
+        value: 2_000,
+      });
+      const args = JSON.parse(
+        await readFile(path.join(f.root, ".git", "credits-args.json"), "utf8"),
+      ) as string[];
+      expect(args[args.indexOf("--max-ai-credits") + 1]).toBe("1200");
+    },
+  );
 
   it("records runtime timeouts and missing runtimes as machinery rather than repair", async () => {
     for (const mode of ["timeout", "missing"]) {

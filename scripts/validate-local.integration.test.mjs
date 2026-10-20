@@ -61,5 +61,6 @@ test("validates a representative CLI edit end to end and reports timing", () => 
     assert.equal(vitest.testResults.length, 1);
     assert.ok(vitest.testResults[0].name.endsWith("/test/outcome.test.ts"));
   }
+  // The three-minute target is reported, not asserted, on shared hosts.
   console.log(`Local verification for ${file}: ${report.durationMs} ms`);
 });

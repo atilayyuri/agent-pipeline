@@ -37,7 +37,9 @@ for the local/CI boundary.
 `pnpm test:validation` covers routing, fail-closed inputs, failure propagation and
 complete registration of the split delivery suites. Both local and full
 validation include the unit regressions; full validation also runs a real local
-verification and checks its three-minute budget and selected test-file inventory.
+verification, reports its duration against the three-minute target without
+making it a CI gate, and checks the selected test-file inventory. The
+end-to-end check retains a 900-second safety timeout.
 On machines with at least six available CPUs, it benchmarks a CLI source edit
 and asserts that every built-CLI integration suite ran. Smaller runners benchmark
 a narrow CLI test edit to avoid duplicating all integrations before the full

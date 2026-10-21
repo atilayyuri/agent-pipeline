@@ -1023,14 +1023,6 @@ async function runLane(
       ...(route.pr === undefined ? {} : { pr: route.pr }),
       ...(route.headSha === undefined ? {} : { headSha: route.headSha }),
     };
-    const waitForRateLimit = (error: unknown) => {
-      const limit = rateLimitFromError(error);
-      if (limit === undefined) return;
-      report.phase = "waiting";
-      report.reason = "rate-limited";
-      report.resetAt = limit.resetAt;
-      report.next = null;
-    };
     if (
       [
         "repair-budget-spent",
@@ -1041,6 +1033,14 @@ async function runLane(
     ) {
       report.phase = "needs-operator";
     }
+  };
+  const waitForRateLimit = (error: unknown) => {
+    const limit = rateLimitFromError(error);
+    if (limit === undefined) return;
+    report.phase = "waiting";
+    report.reason = "rate-limited";
+    report.resetAt = limit.resetAt;
+    report.next = null;
   };
   try {
     let route =

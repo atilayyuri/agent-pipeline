@@ -180,7 +180,7 @@ describe("persisted epic plan inspection", () => {
     });
     expect(
       f.runner.requests.some(
-        (request) => request.args?.join(" ") === "api user",
+        (request) => request.args?.join(" ") === "api user --include",
       ),
     ).toBe(false);
   });

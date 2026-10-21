@@ -327,142 +327,137 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
         { issues: [1], runtime: "claude" },
         dependencies,
       );
-
-      it("reports a rate-limited routing read as waiting without transient retries", async () => {
-        const { dependencies } = await fixture();
-        const resetAt = new Date(Date.now() + 300_000).toISOString();
-        const execute = vi.fn(() =>
-          Promise.resolve(
-            new OutcomeError("RATE_LIMITED", "limited", { resetAt }).outcome,
-          ),
-        );
-        dependencies.execute = execute;
-        const outcome = await withRetryReporting(async () =>
-          success(
-            "scheduled",
-            await operateRun({ issues: [1], runtime: "claude" }, dependencies),
-          ),
-        );
-        expect(outcome.data?.lanes[0]).toMatchObject({
-          status: "parked",
-          phase: "waiting",
-          reason: "rate-limited",
-          resetAt,
-          next: null,
-          error: { code: "RATE_LIMITED", data: { resetAt } },
-          workers: [],
-        });
-        expect(execute).toHaveBeenCalledOnce();
-        expect(outcome.retries).toEqual({ count: 0, attempts: [] });
-      });
-
-      it("settles a rate-limited stage and releases its claim before the next attempt", async () => {
-        const { dependencies } = await fixture();
-        const resetAt = new Date(Date.now() - 1000).toISOString();
-        const limited = new OutcomeError("RATE_LIMITED", "limited", {
-          resetAt,
-        });
-        const config = testConfig();
-        const comments: GitHubComment[] = [];
-        const adapter = {
-          currentActor: () => Promise.resolve("builder"),
-          listIssueComments: () => Promise.resolve(comments),
-          listPullRequests: () => Promise.resolve([]),
-          postComment: (_issue: number, body: string) => {
-            const comment = {
-              id: comments.length + 1,
-              body,
-              author: "builder",
-              createdAt: new Date().toISOString(),
-            };
-            comments.push(comment);
-            return Promise.resolve(comment);
-          },
-          updateComment: (id: number, body: string) => {
-            const comment = comments.find((entry) => entry.id === id)!;
-            comment.body = body;
-            return Promise.resolve(comment);
-          },
-        };
-        let terminalCalls = 0;
-        dependencies.retryStage = async (update) => {
-          if (update.status !== "running" && ++terminalCalls === 1)
-            throw limited;
-          await recordRetryStage(adapter, config, update, new Date());
-        };
-        dependencies.workerEnvironment = () => {
-          throw limited;
-        };
-        const execute = dependencies.execute;
-        let releaseCalls = 0;
-        dependencies.execute = (argv, scope) => {
-          if (
-            argv[0] === "claim" &&
-            argv[1] === "release" &&
-            ++releaseCalls === 1
-          )
-            return Promise.resolve(limited.outcome);
-          return execute(argv, scope);
-        };
-        const report = await operateRun(
-          { issues: [1], runtime: "claude" },
-          dependencies,
-        );
-        expect(report.lanes[0]).toMatchObject({
-          status: "parked",
-          phase: "waiting",
-          reason: "rate-limited",
-          resetAt,
-          claimRelease: "OK",
-          error: { code: "RATE_LIMITED" },
-        });
-        expect(terminalCalls).toBe(2);
-        expect(releaseCalls).toBe(2);
-        expect(comments).toHaveLength(1);
-        expect(decodeArtifact(comments[0]!.body, "retry-stage")).toMatchObject({
-          status: "stopped",
-          code: "RATE_LIMITED",
-        });
-        const budget = await readRetryBudget(adapter, 1, config);
-        expect(budget).toMatchObject({
-          state: "present",
-          value: { machineryLaps: { used: 0 }, repairRounds: { used: 0 } },
-        });
-        expect(retryBudgetStop(budget)).toBeUndefined();
-      });
-
-      it("also retries a rate-limited successful stage's terminal write", async () => {
-        const { dependencies } = await fixture();
-        const updates: RetryStageUpdate[] = [];
-        let terminalCalls = 0;
-        dependencies.retryStage = (update) => {
-          if (update.status !== "running" && ++terminalCalls === 1)
-            throw new OutcomeError("RATE_LIMITED", "limited", {
-              resetAt: new Date(Date.now() - 1000).toISOString(),
-            });
-          updates.push(update);
-          return Promise.resolve();
-        };
-        const report = await operateRun(
-          { issues: [1], runtime: "claude" },
-          dependencies,
-        );
-        expect(report.lanes[0]).toMatchObject({
-          reason: "done",
-          claimRelease: "OK",
-        });
-        expect(terminalCalls).toBe(2);
-        expect(updates.map((update) => update.status)).toEqual([
-          "running",
-          "completed",
-        ]);
-        expect(updates[0]?.stageId).toBe(updates[1]?.stageId);
-      });
       expect(report.workerCount).toBe(0);
       expect(report.lanes[0]?.error?.code).toBe(code);
       expect(calls).toBe(code === "TRANSIENT" ? 3 : 1);
     },
   );
+
+  it("reports a rate-limited routing read as waiting without transient retries", async () => {
+    const { dependencies } = await fixture();
+    const resetAt = new Date(Date.now() + 300_000).toISOString();
+    const execute = vi.fn(() =>
+      Promise.resolve(
+        new OutcomeError("RATE_LIMITED", "limited", { resetAt }).outcome,
+      ),
+    );
+    dependencies.execute = execute;
+    const outcome = await withRetryReporting(async () =>
+      success(
+        "scheduled",
+        await operateRun({ issues: [1], runtime: "claude" }, dependencies),
+      ),
+    );
+    expect(outcome.data?.lanes[0]).toMatchObject({
+      status: "parked",
+      phase: "waiting",
+      reason: "rate-limited",
+      resetAt,
+      next: null,
+      error: { code: "RATE_LIMITED", data: { resetAt } },
+      workers: [],
+    });
+    expect(execute).toHaveBeenCalledOnce();
+    expect(outcome.retries).toEqual({ count: 0, attempts: [] });
+  });
+
+  it("settles a rate-limited stage and releases its claim before the next attempt", async () => {
+    const { dependencies } = await fixture();
+    const resetAt = new Date(Date.now() - 1000).toISOString();
+    const limited = new OutcomeError("RATE_LIMITED", "limited", {
+      resetAt,
+    });
+    const config = testConfig();
+    const comments: GitHubComment[] = [];
+    const adapter = {
+      currentActor: () => Promise.resolve("builder"),
+      listIssueComments: () => Promise.resolve(comments),
+      listPullRequests: () => Promise.resolve([]),
+      postComment: (_issue: number, body: string) => {
+        const comment = {
+          id: comments.length + 1,
+          body,
+          author: "builder",
+          createdAt: new Date().toISOString(),
+        };
+        comments.push(comment);
+        return Promise.resolve(comment);
+      },
+      updateComment: (id: number, body: string) => {
+        const comment = comments.find((entry) => entry.id === id)!;
+        comment.body = body;
+        return Promise.resolve(comment);
+      },
+    };
+    let terminalCalls = 0;
+    dependencies.retryStage = async (update) => {
+      if (update.status !== "running" && ++terminalCalls === 1) throw limited;
+      await recordRetryStage(adapter, config, update, new Date());
+    };
+    dependencies.workerEnvironment = () => {
+      throw limited;
+    };
+    const execute = dependencies.execute;
+    let releaseCalls = 0;
+    dependencies.execute = (argv, scope) => {
+      if (argv[0] === "claim" && argv[1] === "release" && ++releaseCalls === 1)
+        return Promise.resolve(limited.outcome);
+      return execute(argv, scope);
+    };
+    const report = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    expect(report.lanes[0]).toMatchObject({
+      status: "parked",
+      phase: "waiting",
+      reason: "rate-limited",
+      resetAt,
+      claimRelease: "OK",
+      error: { code: "RATE_LIMITED" },
+    });
+    expect(terminalCalls).toBe(2);
+    expect(releaseCalls).toBe(2);
+    expect(comments).toHaveLength(1);
+    expect(decodeArtifact(comments[0]!.body, "retry-stage")).toMatchObject({
+      status: "stopped",
+      code: "RATE_LIMITED",
+    });
+    const budget = await readRetryBudget(adapter, 1, config);
+    expect(budget).toMatchObject({
+      state: "present",
+      value: { machineryLaps: { used: 0 }, repairRounds: { used: 0 } },
+    });
+    expect(retryBudgetStop(budget)).toBeUndefined();
+  });
+
+  it("also retries a rate-limited successful stage's terminal write", async () => {
+    const { dependencies } = await fixture();
+    const updates: RetryStageUpdate[] = [];
+    let terminalCalls = 0;
+    dependencies.retryStage = (update) => {
+      if (update.status !== "running" && ++terminalCalls === 1)
+        throw new OutcomeError("RATE_LIMITED", "limited", {
+          resetAt: new Date(Date.now() - 1000).toISOString(),
+        });
+      updates.push(update);
+      return Promise.resolve();
+    };
+    const report = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+    expect(report.lanes[0]).toMatchObject({
+      reason: "done",
+      claimRelease: "OK",
+    });
+    expect(terminalCalls).toBe(2);
+    expect(updates.map((update) => update.status)).toEqual([
+      "running",
+      "completed",
+    ]);
+    expect(updates[0]?.stageId).toBe(updates[1]?.stageId);
+  });
 
   it("returns cancelled reports for every lane when already aborted", async () => {
     const { dependencies, calls } = await fixture();

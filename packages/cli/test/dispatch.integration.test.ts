@@ -99,7 +99,7 @@ describe("compiled dispatch process boundary", () => {
       (await f.calls()).some(
         (call) =>
           call.command === "gh" &&
-          JSON.stringify(call.args) === '["api","user"]' &&
+          JSON.stringify(call.args) === '["api","user","--include"]' &&
           call.ambient === false,
       ),
     ).toBe(true);
@@ -185,7 +185,9 @@ describe("compiled dispatch process boundary", () => {
     });
     const github = calls.filter((call) => call.command === "gh");
     expect(
-      github.some((call) => JSON.stringify(call.args) === '["api","user"]'),
+      github.some(
+        (call) => JSON.stringify(call.args) === '["api","user","--include"]',
+      ),
     ).toBe(true);
     expect(github.length).toBeGreaterThanOrEqual(2);
     expect(github.every((call) => call.assigned === true)).toBe(true);

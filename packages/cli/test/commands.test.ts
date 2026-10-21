@@ -4258,7 +4258,7 @@ describe("release-blocking command integrity", () => {
     expect(runner.requests[mergeIndex]?.args).toContain("--match-head-commit");
     expect(runner.requests[mergeIndex]?.args).toContain(headSha);
     expect(runner.requests[mergeIndex - 1]?.args?.join(" ")).toBe(
-      "api repos/owner/repo/pulls/7",
+      "api repos/owner/repo/pulls/7 --include",
     );
     expect(outcome.data).not.toHaveProperty("retirement");
     expect(
@@ -4412,7 +4412,8 @@ describe("release-blocking command integrity", () => {
     ).toBe(false);
     expect(
       runner.requests.filter(
-        (request) => request.args?.join(" ") === "api repos/owner/repo/pulls/7",
+        (request) =>
+          request.args?.join(" ") === "api repos/owner/repo/pulls/7 --include",
       ),
     ).toHaveLength(3);
   });

@@ -649,6 +649,8 @@ An absent file is reported as absent rather than as a failure. A file that exist
 
 The global decision corpus resolves from `AGENT_PIPELINE_DECISIONS`, then the optional `globalDecisions` key, then by discovery from the installed pipeline. Discovery deliberately stops at a `node_modules` boundary: an installed copy must never adopt the host project's `.decisions/` as the law governing the pipeline.
 
+Without `--tier`, `decide show` and `decide list` treat byte-identical same-id records in both tiers as one decision, represented by the global copy. This also applies inside managed worktrees of this repository. Different contents still require `decide show --tier global|project` to resolve the conflict; explicit tier reads and id allocation remain tier-specific.
+
 Preview supported mutations without writing:
 
 ```bash

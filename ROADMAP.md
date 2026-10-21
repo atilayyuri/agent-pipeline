@@ -27,6 +27,7 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | # | What | Where |
 | --- | --- | --- |
 | — | Decision corpus, two tiers, writes refused to agents | ADR 0001, 0002 |
+| #206 | Deduplicate byte-identical same-id decisions across tiers in unscoped `decide show` and `decide list`, including managed worktrees; preserve conflicts for differing contents and explicit tier reads | Decision corpus commands |
 | — | The rule that makes it accumulate: rule and record | ADR 0003 |
 | — | Operator skills: `grilling`, `graduate`, `adr`, `handoff` | ADR 0004 |
 | — | Renewable claims; a lapsed claim is a proven negative | ADR 0005 |

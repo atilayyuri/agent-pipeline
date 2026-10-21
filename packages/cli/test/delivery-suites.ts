@@ -1734,6 +1734,7 @@ if (pr) {
   const file = ${JSON.stringify(f.statePath)};
   const state = JSON.parse(readFileSync(file,'utf8'));
   state.prs[pr].headSha = prepared.data.sha;
+  state.prs[pr].baseSha = state.baseSha;
   writeFileSync(file,JSON.stringify(state));
   invoke('verify','write','--pr',pr,'--evidence',evidence.data.output,'--lane-nonce',lane);
 } else {
@@ -1797,10 +1798,13 @@ process.stdout.write('{"result":"published"}\\n');
             target: { kind: "pull-request", number: 7, issue: 9, sha: before },
             next: "builder",
             stop: null,
-            reason: expect.stringContaining("build sync"),
             blocked: { code: "STALE", data: { baseSha: base } },
           },
         });
+        expect(routed).toHaveProperty(
+          "data.reason",
+          expect.stringContaining("build sync"),
+        );
       }
       for (const role of ["reviewer", "shipper"]) {
         await f.update({ actor: role });
@@ -1866,7 +1870,7 @@ process.stdout.write('{"result":"published"}\\n');
         (await readFile(workerLog, "utf8"))
           .trim()
           .split("\n")
-          .map((line) => JSON.parse(line)),
+          .map((line): unknown => JSON.parse(line)),
       ).toEqual([{ pr: null }, { pr: "7" }]);
     }, 180_000);
 

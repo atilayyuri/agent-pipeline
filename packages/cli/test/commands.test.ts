@@ -612,6 +612,15 @@ describe("shipping against the current base", () => {
           }),
         );
       }
+      if (
+        joined ===
+        "api --paginate --slurp repos/owner/repo/pulls?state=all&per_page=100"
+      )
+        return result(
+          JSON.stringify([
+            [prJson(encodeArtifact("build-record", built.build))],
+          ]),
+        );
       if (joined === "api repos/owner/repo/commits/main")
         return result(JSON.stringify({ sha: liveBase }));
       if (joined === comparePath(liveBase))
@@ -644,13 +653,16 @@ describe("shipping against the current base", () => {
         data: {
           next: "builder",
           stop: null,
-          reason: expect.stringContaining("build sync"),
           blocked: {
             code: "STALE",
             data: { sha: headSha, baseSha: advancedBase },
           },
         },
       });
+      expect(routed).toHaveProperty(
+        "data.reason",
+        expect.stringContaining("build sync"),
+      );
       expect(
         f.runner.requests.some((request) =>
           request.args?.some((argument) => argument.includes("/check-runs")),
@@ -699,20 +711,22 @@ describe("shipping against the current base", () => {
         return result(JSON.stringify({ merge_base_commit: { sha: baseSha } }));
       return await f.runner.run(request);
     });
-    expect(
-      await executeCommand(["operate", "next-state", "--pr", "7"], {
-        cwd: f.root,
-        runner,
-      }),
-    ).toMatchObject({
+    const routed = await executeCommand(
+      ["operate", "next-state", "--pr", "7"],
+      { cwd: f.root, runner },
+    );
+    expect(routed).toMatchObject({
       ok: true,
       data: {
         next: "builder",
         stop: null,
-        reason: expect.stringContaining("build sync"),
         blocked: { code: "STALE", data: { baseSha: advancedBase } },
       },
     });
+    expect(routed).toHaveProperty(
+      "data.reason",
+      expect.stringContaining("build sync"),
+    );
     expect(baseReads).toBe(2);
   });
 

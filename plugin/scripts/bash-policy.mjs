@@ -15,6 +15,7 @@ export const roleCommands = Object.freeze({
     // same issue, which is two builders on one lane.
     "claim renew",
     "build prepare",
+    "build ci-findings",
     "build sync",
     "build commit",
     "build push",

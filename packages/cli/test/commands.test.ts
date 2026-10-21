@@ -888,6 +888,9 @@ describe("builder repair findings", () => {
       prBody?: string;
       localSha?: string;
       diverged?: boolean;
+      ciResponse?: ReturnType<typeof result>;
+      ciJobsResponse?: ReturnType<typeof result>;
+      ciLogResponse?: ReturnType<typeof result>;
     } = {};
     let prReads = 0;
     const runner = new RoutingRunner(async (request) => {
@@ -914,6 +917,19 @@ describe("builder repair findings", () => {
           return result(options.localSha ?? headSha);
         if (joined === "branch --show-current") return result("feature");
       }
+      if (args.includes("--log-failed") && options.ciLogResponse !== undefined)
+        return options.ciLogResponse;
+      if (
+        joined.includes("/actions/runs/55/attempts/1/jobs?") &&
+        options.ciJobsResponse !== undefined
+      )
+        return options.ciJobsResponse;
+      if (
+        joined ===
+          `api --paginate --slurp repos/owner/repo/commits/${headSha}/check-runs?per_page=100` &&
+        options.ciResponse !== undefined
+      )
+        return options.ciResponse;
       if (
         joined ===
           "api --paginate --slurp repos/owner/repo/issues/7/comments?per_page=100" &&
@@ -951,6 +967,25 @@ describe("builder repair findings", () => {
         ],
         environment,
       );
+    const ciFindings = (
+      sha = headSha,
+      laneNonce = "11111111-1111-4111-8111-111111111111",
+    ) =>
+      executeCommand(
+        [
+          "build",
+          "ci-findings",
+          "--issue",
+          "9",
+          "--pr",
+          "7",
+          "--lane-nonce",
+          laneNonce,
+          "--sha",
+          sha,
+        ],
+        environment,
+      );
     const write = async (summary: string, dryRun = false) => {
       const evidencePath = path.join(root, "evidence.json");
       await writeFile(evidencePath, JSON.stringify(fixture.verification));
@@ -971,8 +1006,135 @@ describe("builder repair findings", () => {
         environment,
       );
     };
-    return { ...fixture, options, config, prepare, write };
+    return {
+      ...fixture,
+      options,
+      config,
+      prepare,
+      write,
+      ciFindings,
+      requests: runner.requests,
+    };
   }
+
+  it.each(["present", "empty", "unreadable"] as const)(
+    "reads %s CI through the claimed builder CLI at the exact PR head",
+    async (state) => {
+      const f = await repairFixture();
+      f.options.ciResponse = result(
+        JSON.stringify([
+          {
+            check_runs:
+              state === "empty"
+                ? []
+                : [
+                    {
+                      id: 91,
+                      name: "Validate",
+                      status: "completed",
+                      conclusion: "failure",
+                      details_url:
+                        "https://github.com/owner/repo/actions/runs/55/job/91",
+                    },
+                  ],
+          },
+        ]),
+      );
+      f.options.ciJobsResponse = result(
+        JSON.stringify([
+          {
+            jobs: [
+              {
+                id: 91,
+                run_id: 55,
+                head_sha: headSha,
+                name: "Validate",
+                steps: [
+                  {
+                    number: 2,
+                    name: "pnpm validate",
+                    status: "completed",
+                    conclusion: "failure",
+                  },
+                ],
+              },
+            ],
+          },
+        ]),
+      );
+      f.options.ciLogResponse =
+        state === "unreadable"
+          ? result("", 1, "gh: Not Found (HTTP 404)")
+          : result(
+              "Validate\tpnpm validate\tunsupported CLI command handoff claim",
+            );
+      expect(await f.ciFindings()).toMatchObject({
+        ok: true,
+        data: {
+          issue: 9,
+          pr: 7,
+          sha: headSha,
+          ciFindings: { state, sha: headSha },
+        },
+      });
+    },
+  );
+
+  it("reads CI before synchronization without adopting or mutating local commits", async () => {
+    const f = await repairFixture();
+    f.options.diverged = true;
+    f.options.localSha = "e".repeat(40);
+    expect(await f.ciFindings()).toMatchObject({
+      ok: true,
+      data: { ciFindings: { state: "empty" } },
+    });
+    expect(
+      f.requests.filter(
+        (request) =>
+          request.command === "git" &&
+          ["fetch", "merge", "merge-base", "cat-file"].includes(
+            request.args?.[0] ?? "",
+          ),
+      ),
+    ).toEqual([]);
+  });
+
+  it.each([
+    { sha: "invalid", code: "INVALID_INPUT" },
+    { sha: "f".repeat(40), code: "STALE" },
+  ] as const)(
+    "rejects a nonmatching CI target: $code",
+    async ({ sha, code }) => {
+      const f = await repairFixture();
+      await expect(f.ciFindings(sha)).rejects.toMatchObject({
+        outcome: { code },
+      });
+    },
+  );
+
+  it("stops the CI read when the PR moves during collection", async () => {
+    const f = await repairFixture();
+    f.options.moveHeadAtRead = 3;
+    await expect(f.ciFindings()).rejects.toMatchObject({
+      outcome: { code: "STALE" },
+    });
+  });
+
+  it("rejects CI reads outside the claimed issue's PR", async () => {
+    const f = await repairFixture();
+    const build = decodeArtifact(f.comments[0]!.body, "build-record")!;
+    f.options.prBody = encodeArtifact("build-record", { ...build, issue: 10 });
+    await expect(f.ciFindings()).rejects.toMatchObject({
+      outcome: { code: "BLOCKED" },
+    });
+  });
+
+  it("requires the unique live builder claim for a CI read", async () => {
+    const f = await repairFixture();
+    await expect(
+      f.ciFindings(headSha, "99999999-9999-4999-8999-999999999999"),
+    ).rejects.toMatchObject({ outcome: { code: "UNAUTHORIZED" } });
+  });
 
   it("returns the latest current trusted verdict per namespace with untrusted summaries", async () => {
     const f = await repairFixture();
@@ -1007,6 +1169,7 @@ describe("builder repair findings", () => {
         sha: f.options.localSha,
         setup: { state: "not-configured" },
         untrustedContract: { title: "Original issue" },
+        ciFindings: { state: "empty", sha: headSha, failures: [] },
         repair: {
           pr: 7,
           publishedHeadSha: headSha,
@@ -1051,6 +1214,22 @@ describe("builder repair findings", () => {
           localHeadSha: headSha,
           state: "at-pr-head",
           commits: [],
+        },
+      },
+    });
+  });
+
+  it("passes unreadable CI through preparation instead of claiming no failures", async () => {
+    const f = await repairFixture();
+    f.options.ciResponse = result("", 1, "gh: Forbidden (HTTP 403)");
+    expect(await f.prepare()).toMatchObject({
+      ok: true,
+      data: {
+        ciFindings: {
+          state: "unreadable",
+          sha: headSha,
+          reason: "UNAUTHORIZED: GitHub CLI request failed",
+          failures: [],
         },
       },
     });

@@ -925,6 +925,18 @@ describe("credential-aware command dispatch", () => {
     ["agent", "run", "--role", "reviewer", "--pr", "7"],
     ["build", "push", "--issue", "9", "--lane-nonce", nonce],
     ["build", "sync", "--issue", "9", "--lane-nonce", nonce],
+    [
+      "build",
+      "ci-findings",
+      "--issue",
+      "9",
+      "--lane-nonce",
+      nonce,
+      "--pr",
+      "7",
+      "--sha",
+      headSha,
+    ],
   ])(
     "requires scoped credentials before any process for %j",
     async (...args) => {

@@ -106,6 +106,7 @@ const cliCommands = new Set([
   "verify commands",
   "verify write",
   "build prepare",
+  "build ci-findings",
   "build sync",
   "build commit",
   "build push",

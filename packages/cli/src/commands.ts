@@ -147,6 +147,7 @@ import {
   type RetryBudget,
 } from "./retry-budget.js";
 import { readLaneSpend, spendCapReached, type LaneSpend } from "./spend.js";
+import { latestChecks, readBuildCiFindings } from "./ci-findings.js";
 
 export interface CommandEnvironment {
   cwd: string;
@@ -1032,18 +1033,6 @@ function independentRangeReviewer(
   return policy.config.authentication?.mode === "shared-login"
     ? independentWorker(reviewer, verified.record, "reviewer")
     : !rangeParticipantActors(verified).has(reviewer.actor);
-}
-
-function latestChecks(
-  checks: readonly GitHubCheck[],
-): Map<string, GitHubCheck> {
-  const result = new Map<string, GitHubCheck>();
-  for (const check of checks) {
-    const current = result.get(check.name);
-    if (current === undefined || check.id > current.id)
-      result.set(check.name, check);
-  }
-  return result;
 }
 
 async function inspectRepository(
@@ -3513,21 +3502,7 @@ async function repairBuildState(
   pull?: GitHubPullRequest,
 ) {
   pull ??= await ready.github.getPullRequest(prNumber);
-  const build = decodeArtifact(pull.body, "build-record");
-  if (
-    pull.state.toLowerCase() !== "open" ||
-    pull.author !== ready.actor ||
-    pull.headRef !== ready.branch ||
-    pull.baseRef !== ready.policy.refName ||
-    build?.issue !== ready.issue.number ||
-    build.builder !== ready.actor ||
-    build.laneNonce !== ready.claim.laneNonce
-  ) {
-    throw new OutcomeError(
-      "BLOCKED",
-      "PR identity does not match the claimed issue branch",
-    );
-  }
+  assertRepairPullIdentity(ready, pull);
   if (!(await commandContext.git.hasCommit(pull.headSha))) {
     if (!fetchMissing) {
       throw new OutcomeError(
@@ -3571,12 +3546,88 @@ async function repairBuildState(
   };
 }
 
+function assertRepairPullIdentity(
+  ready: Awaited<ReturnType<typeof assertBuildReady>>,
+  pull: GitHubPullRequest,
+): void {
+  const build = decodeArtifact(pull.body, "build-record");
+  if (
+    pull.state.toLowerCase() !== "open" ||
+    pull.author !== ready.actor ||
+    pull.headRef !== ready.branch ||
+    pull.baseRef !== ready.policy.refName ||
+    build?.issue !== ready.issue.number ||
+    build.builder !== ready.actor ||
+    build.laneNonce !== ready.claim.laneNonce
+  ) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "PR identity does not match the claimed issue branch",
+    );
+  }
+}
+
+function assertRepairPullUnchanged(
+  pull: GitHubPullRequest,
+  observed: GitHubPullRequest,
+): void {
+  if (
+    observed.headSha !== pull.headSha ||
+    observed.baseSha !== pull.baseSha ||
+    observed.baseRef !== pull.baseRef ||
+    observed.headRef !== pull.headRef ||
+    observed.author !== pull.author ||
+    observed.state !== pull.state ||
+    observed.body !== pull.body
+  ) {
+    throw new OutcomeError(
+      "STALE",
+      "PR identity, head or trusted base changed while reading repair findings",
+    );
+  }
+}
+
+async function commandBuildCiFindings(
+  commandContext: CommandContext,
+  parsed: ParsedArguments,
+): Promise<Outcome> {
+  rejectUnknownOptions(parsed, ["issue", "lane-nonce", "pr", "sha"]);
+  const expectedSha = requiredOption(parsed, "sha");
+  if (!/^[0-9a-f]{40}$/.test(expectedSha))
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "CI findings require an exact head SHA",
+    );
+  const prNumber = integerOption(parsed, "pr");
+  // This read must work before synchronization, including when the base moved.
+  const ready = await assertBuildReady(
+    commandContext,
+    integerOption(parsed, "issue"),
+    requiredOption(parsed, "lane-nonce"),
+    prNumber,
+    "sync",
+  );
+  const pull = await ready.github.getPullRequest(prNumber);
+  assertRepairPullIdentity(ready, pull);
+  if (pull.headSha !== expectedSha)
+    throw new OutcomeError("STALE", "CI findings PR head moved");
+  const ciFindings = await readBuildCiFindings(ready.github, expectedSha);
+  assertRepairPullUnchanged(pull, await ready.github.getPullRequest(prNumber));
+  return success("Builder CI findings read", {
+    issue: ready.issue.number,
+    pr: prNumber,
+    sha: expectedSha,
+    ciFindings,
+  });
+}
+
 async function buildRepairContext(
   commandContext: CommandContext,
   ready: Awaited<ReturnType<typeof assertBuildReady>>,
   prNumber: number | undefined,
 ) {
   const reviewVerdicts: BuildReviewVerdict[] = [];
+  let ciFindings: Awaited<ReturnType<typeof readBuildCiFindings>> | undefined;
   let repair: Awaited<ReturnType<typeof repairBuildState>> | undefined;
   if (prNumber !== undefined) {
     const pull = await ready.github.getPullRequest(prNumber);
@@ -3605,23 +3656,17 @@ async function buildRepairContext(
         untrustedSummary: artifact.summary,
       });
     }
-    const observed = await ready.github.getPullRequest(prNumber);
-    if (
-      observed.headSha !== pull.headSha ||
-      observed.baseSha !== pull.baseSha ||
-      observed.baseRef !== pull.baseRef ||
-      observed.headRef !== pull.headRef ||
-      observed.author !== pull.author ||
-      observed.state !== pull.state ||
-      observed.body !== pull.body
-    ) {
-      throw new OutcomeError(
-        "STALE",
-        "PR identity, head or trusted base changed while reading review findings",
-      );
-    }
+    ciFindings = await readBuildCiFindings(ready.github, pull.headSha);
+    assertRepairPullUnchanged(
+      pull,
+      await ready.github.getPullRequest(prNumber),
+    );
   }
-  return { reviewVerdicts, ...(repair === undefined ? {} : { repair }) };
+  return {
+    reviewVerdicts,
+    ...(ciFindings === undefined ? {} : { ciFindings }),
+    ...(repair === undefined ? {} : { repair }),
+  };
 }
 
 async function commandBuildPrepare(
@@ -6930,6 +6975,8 @@ async function executeCommandOnce(
   if (group === "verify" && second === "write")
     return await commandVerifyWrite(commandContext, parsed);
   if (group === "build") {
+    if (second === "ci-findings" && third === undefined)
+      return await commandBuildCiFindings(commandContext, parsed);
     if (second === "sync") {
       if (third !== undefined)
         throw new OutcomeError(

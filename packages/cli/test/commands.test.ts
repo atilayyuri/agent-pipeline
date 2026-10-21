@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { ESLint } from "eslint";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { createServer } from "node:net";
@@ -60,6 +61,18 @@ afterEach(async () => {
 });
 
 describe("repository ignore rules", () => {
+  it("ignores interrupted test workspaces during linting without excluding CLI sources", async () => {
+    const eslint = new ESLint();
+    expect(
+      await eslint.isPathIgnored(
+        path.resolve("test/.work/interrupted/src/resumed.ts"),
+      ),
+    ).toBe(true);
+    expect(await eslint.isPathIgnored(path.resolve("src/commands.ts"))).toBe(
+      false,
+    );
+  });
+
   it("keeps interrupted test workspaces out of Git status", async () => {
     const directory = await workspace("interrupted-workspace");
     try {

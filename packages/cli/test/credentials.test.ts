@@ -1380,6 +1380,79 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
     },
   );
 
+  it.each([
+    {
+      command: "git",
+      args: ["read-tree", "HEAD"],
+      githubAuth: false,
+      indexAllowed: true,
+    },
+    {
+      command: "git",
+      args: ["add", "--all"],
+      githubAuth: false,
+      indexAllowed: true,
+    },
+    {
+      command: "git",
+      args: ["write-tree"],
+      githubAuth: false,
+      indexAllowed: true,
+    },
+    {
+      command: "git",
+      args: ["config", "--list"],
+      githubAuth: false,
+      indexAllowed: false,
+    },
+    {
+      command: "git",
+      args: ["fetch", "origin"],
+      githubAuth: true,
+      indexAllowed: false,
+    },
+    {
+      command: "gh",
+      args: ["api", "user"],
+      githubAuth: true,
+      indexAllowed: false,
+    },
+    {
+      command: "node",
+      args: ["verification.js"],
+      githubAuth: false,
+      indexAllowed: false,
+    },
+  ])(
+    "forwards an explicit snapshot index only to snapshot Git operations: $command $args",
+    async ({ command, args, githubAuth, indexAllowed }) => {
+      const base = new FakeProcessRunner(
+        command === "git" && githubAuth
+          ? [result("", 1), result()]
+          : [result()],
+      );
+      const index = "/fixture/repo/.git/agent-pipeline-sync-index";
+      await withRoleCredentials(
+        base,
+        resolveRoleCredential("builder", config, environment),
+      ).run({
+        command,
+        args,
+        githubAuth,
+        env: { GIT_INDEX_FILE: index },
+      });
+      expect(base.requests.at(-1)?.env?.GIT_INDEX_FILE).toBe(
+        indexAllowed ? index : undefined,
+      );
+      if (githubAuth) {
+        expect(base.requests[0]?.env?.GIT_INDEX_FILE).toBeUndefined();
+      } else {
+        expect(base.requests[0]?.env?.GH_TOKEN).toBeUndefined();
+        expect(base.requests[0]?.env?.PIPELINE_BUILDER_TOKEN).toBeUndefined();
+      }
+    },
+  );
+
   it.each(["add", "commit", "diff", "status", "config", "show"])(
     "keeps normal local author configuration without role credentials for git %s",
     async (verb) => {
@@ -1387,6 +1460,7 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
       const source = {
         ...environment,
         GIT_CONFIG_GLOBAL: "/fixture/author-config",
+        GIT_INDEX_FILE: "/fixture/ambient-index",
       };
       await withRoleCredentials(
         base,
@@ -1394,7 +1468,12 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
       ).run({
         command: "git",
         args: ["-c", "user.name=Fixture", verb],
-        inheritEnv: ["GIT_CONFIG_GLOBAL", "GH_TOKEN", "GITHUB_TOKEN"],
+        inheritEnv: [
+          "GIT_CONFIG_GLOBAL",
+          "GIT_INDEX_FILE",
+          "GH_TOKEN",
+          "GITHUB_TOKEN",
+        ],
         env: createWorkerEnvironment(
           resolveRoleCredential("builder", config, source),
         ),
@@ -1404,6 +1483,7 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
         Object.keys(env).filter((name) => /TOKEN|SECRET/.test(name)),
       ).toEqual([]);
       expect(env.GIT_CONFIG_GLOBAL).toBe("/fixture/author-config");
+      expect(env.GIT_INDEX_FILE).toBeUndefined();
       expect(env.GIT_CONFIG_COUNT).toBeUndefined();
       expect(env.AGENT_PIPELINE_ROLE).toBe("builder");
     },

@@ -454,6 +454,11 @@ function scopedRequest(
       ["fetch", "push", "ls-remote"].includes(
         gitSubcommand(request.args ?? []) ?? "",
       ));
+  const snapshotIndexOperation =
+    gitOperation &&
+    ["read-tree", "add", "write-tree"].includes(
+      gitSubcommand(request.args ?? []) ?? "",
+    );
   if (githubOperation && request.githubAuth !== true) {
     throw new OutcomeError(
       "UNAUTHORIZED",
@@ -482,9 +487,11 @@ function scopedRequest(
     ...inherited,
     ...selectEnvironment(
       request.env ?? {},
-      githubOperation || gitOperation
+      githubOperation || (gitOperation && !snapshotIndexOperation)
         ? allowed
-        : [...allowed, ...workerRequestEnvironmentNames],
+        : gitOperation
+          ? [...allowed, "GIT_INDEX_FILE"]
+          : [...allowed, ...workerRequestEnvironmentNames],
       secret.tokenNames,
     ),
   };

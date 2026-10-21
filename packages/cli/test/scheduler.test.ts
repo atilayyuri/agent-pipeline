@@ -1139,6 +1139,58 @@ console.log(JSON.stringify({type:'session.usage_record',data:{totalNanoAiu:20000
     );
   });
 
+  it.each(["returned", "thrown"])(
+    "routes a %s saved-sync conflict to the same dirty builder worktree",
+    async (delivery) => {
+      const { dependencies, calls } = await fixture({
+        noProgress: 1,
+        progressAfter: 1,
+      });
+      const first = await operateRun(
+        { issues: [1], runtime: "claude" },
+        dependencies,
+      );
+      const worktree = first.lanes[0]!.worktrees[0]!;
+      await writeFile(path.join(worktree, "tracked.txt"), "retained work\n");
+      const conflict = new OutcomeError("BLOCKED", "Saved work conflicts", {
+        issue: 1,
+        syncWork: true,
+        kept: true,
+        restored: false,
+        conflicts: ["tracked.txt"],
+        preservedPaths: ["tracked.txt"],
+        snapshotRef: `refs/agent-pipeline/sync/${randomUUID()}`,
+        untrustedContract: { title: "Issue", body: "Contract" },
+        reviewVerdicts: [],
+      });
+      const execute = dependencies.execute;
+      dependencies.execute = (argv, scope) => {
+        if (argv[0] === "build" && argv[1] === "sync") {
+          calls.push({ argv, cwd: scope.cwd, role: scope.role });
+          return delivery === "thrown"
+            ? Promise.reject(conflict)
+            : Promise.resolve(conflict.outcome);
+        }
+        return execute(argv, scope);
+      };
+      const resumed = await operateRun(
+        { issues: [1], runtime: "claude" },
+        dependencies,
+      );
+      expect(resumed.lanes[0]?.status).toBe("completed");
+      expect(resumed.workerCount).toBe(1);
+      expect(resumed.lanes[0]?.worktrees).toEqual(first.lanes[0]?.worktrees);
+      expect(
+        calls
+          .filter((call) => call.argv[0] === "build")
+          .map((call) => call.argv[1]),
+      ).toEqual(["sync"]);
+      expect(await readFile(path.join(worktree, "tracked.txt"), "utf8")).toBe(
+        "retained work\n",
+      );
+    },
+  );
+
   it.each(
     ["present", "empty", "unreadable"].flatMap((state) =>
       [false, true].map((dirty) => ({ state, dirty })),
@@ -1274,43 +1326,46 @@ console.log(JSON.stringify({type:'session.usage_record',data:{totalNanoAiu:20000
     },
   );
 
-  it("does not launch a dirty worker when preparation preflight fails", async () => {
-    const { dependencies, log, calls } = await fixture({
-      noProgress: 1,
-      progressAfter: 2,
-    });
-    const first = await operateRun(
-      { issues: [1], runtime: "claude" },
-      dependencies,
-    );
-    const worktree = first.lanes[0]!.worktrees[0]!;
-    await writeFile(path.join(worktree, "tracked.txt"), "dirty\n");
-    const execute = dependencies.execute;
-    dependencies.execute = (argv, scope) =>
-      argv[0] === "build" && argv[1] === "prepare"
-        ? Promise.reject(new OutcomeError("BLOCKED", "preflight failed"))
-        : execute(argv, scope);
-    const startsBefore = (await readFile(log, "utf8")).match(
-      /"event":"start"/g,
-    )?.length;
-    const result = await operateRun(
-      { issues: [1], runtime: "claude" },
-      dependencies,
-    );
-    expect(result.lanes[0]?.reason).toBe("BLOCKED");
-    expect(
-      (await readFile(log, "utf8")).match(/"event":"start"/g)?.length,
-    ).toBe(startsBefore);
-    const renewalsAfterFailure = calls.filter(
-      (call) => call.argv[0] === "claim" && call.argv[1] === "renew",
-    ).length;
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(
-      calls.filter(
+  it.each(["sync", "prepare"])(
+    "does not launch a dirty worker when %s preflight fails",
+    async (action) => {
+      const { dependencies, log, calls } = await fixture({
+        noProgress: 1,
+        progressAfter: 2,
+      });
+      const first = await operateRun(
+        { issues: [1], runtime: "claude" },
+        dependencies,
+      );
+      const worktree = first.lanes[0]!.worktrees[0]!;
+      await writeFile(path.join(worktree, "tracked.txt"), "dirty\n");
+      const execute = dependencies.execute;
+      dependencies.execute = (argv, scope) =>
+        argv[0] === "build" && argv[1] === action
+          ? Promise.reject(new OutcomeError("BLOCKED", "preflight failed"))
+          : execute(argv, scope);
+      const startsBefore = (await readFile(log, "utf8")).match(
+        /"event":"start"/g,
+      )?.length;
+      const result = await operateRun(
+        { issues: [1], runtime: "claude" },
+        dependencies,
+      );
+      expect(result.lanes[0]?.reason).toBe("BLOCKED");
+      expect(
+        (await readFile(log, "utf8")).match(/"event":"start"/g)?.length,
+      ).toBe(startsBefore);
+      const renewalsAfterFailure = calls.filter(
         (call) => call.argv[0] === "claim" && call.argv[1] === "renew",
-      ),
-    ).toHaveLength(renewalsAfterFailure);
-  });
+      ).length;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(
+        calls.filter(
+          (call) => call.argv[0] === "claim" && call.argv[1] === "renew",
+        ),
+      ).toHaveLength(renewalsAfterFailure);
+    },
+  );
 
   it.each([undefined, {}, [{ verdict: "request-changes" }]])(
     "blocks dirty continuations with missing or malformed review findings",

@@ -109,6 +109,43 @@ test("builder uses only its contract and repository files for implementation fac
   assert.match(brief, /Do not run unlisted commands as context probes\./);
 });
 
+test("builder fails closed on older CLIs without CI diagnostics support", async () => {
+  const brief = await readFile(path.join(plugin, "agents/builder.md"), "utf8");
+  assert.match(
+    brief,
+    /Use the supervisor's CI output or `data\.ciFindings` when supplied\./,
+  );
+  assert.match(
+    brief,
+    /If both are missing, do not infer `empty`: read the build command inventory with `agent-pipeline build prepare --help` before attempting a separate CI read\./,
+  );
+  assert.equal(
+    evaluatePipelineArguments(["build", "prepare", "--help"], "builder", {})
+      .allowed,
+    true,
+  );
+  assert.match(
+    brief,
+    /Invoke `build ci-findings` only if help advertises it and the supervisor's stage allowlist permits it\./,
+  );
+  assert.match(
+    brief,
+    /If either condition is unmet, report `CI findings unreadable: installed CLI or stage permissions do not support CI diagnostics`/,
+  );
+  assert.match(
+    brief,
+    /On a CI `build-repair` stage, stop for an operator to align the CLI and plugin; do not spend a no-change verification run or push without diagnostics\./,
+  );
+  assert.match(
+    brief,
+    /A review-only repair may continue with its trusted review findings, explicitly reporting unavailable CI diagnostics\./,
+  );
+  assert.match(
+    brief,
+    /Never use `gh` or another GitHub read as a fallback, and any nonzero CLI outcome still stops the stage\./,
+  );
+});
+
 test("builder permits only bounded, diagnosed commit-scope and verification repair loops", async () => {
   const brief = await readFile(path.join(plugin, "agents/builder.md"), "utf8");
   assert.match(

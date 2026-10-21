@@ -216,6 +216,28 @@ export async function readCorpus(
   return records;
 }
 
+export async function distinctDecisions(
+  records: readonly DecisionRecord[],
+): Promise<DecisionRecord[]> {
+  const firstById = new Map<string, DecisionRecord>();
+  const distinct: DecisionRecord[] = [];
+  for (const record of records) {
+    const first = firstById.get(record.id);
+    if (first === undefined) {
+      firstById.set(record.id, record);
+    } else {
+      // Metadata alone cannot prove that two governing rulings are identical.
+      const [firstText, text] = await Promise.all([
+        readFile(first.path),
+        readFile(record.path),
+      ]);
+      if (firstText.equals(text)) continue;
+    }
+    distinct.push(record);
+  }
+  return distinct;
+}
+
 export function nextDecisionId(records: readonly DecisionRecord[]): string {
   const highest = records.reduce(
     (accumulator, record) => Math.max(accumulator, Number(record.id)),

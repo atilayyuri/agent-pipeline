@@ -680,6 +680,8 @@ There's no keyword to remember. It asks you one question:
 
 Pipeline rules go into the `agent-pipeline` repo and apply to every project. Project rules stay in that project.
 
+When both tiers contain a byte-identical rule with the same id, `decide list` lists it once and `decide show --id 0003` reads the global copy without a conflict, including inside this repository's managed worktrees. Different contents still return `CONFLICT`; use `--tier global` or `--tier project` to read the intended rule. Explicit tier reads remain available even for identical copies.
+
 Each rule has a status: `proposed` (written, you haven't decided), `accepted` (you decided, it's binding), `implemented` (the code actually enforces it).
 
 **`accepted` does not mean the code enforces it.** That gap is deliberate — a rule can be agreed before the tooling catches up.

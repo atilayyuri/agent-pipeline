@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { executeCommand, type CommandEnvironment } from "../src/commands.js";
 import {
   decisionFilename,
   nextDecisionId,
@@ -13,7 +14,7 @@ import {
   splitFrontmatter,
 } from "../src/decisions.js";
 import { OutcomeError } from "../src/outcome.js";
-import { cleanup, workspace } from "./helpers.js";
+import { cleanup, result, RoutingRunner, workspace } from "./helpers.js";
 
 function decision(id: string, overrides: Partial<Record<string, string>> = {}) {
   return renderDecision({
@@ -238,4 +239,163 @@ describe("decision corpus", () => {
     expect(slugify("A".repeat(200)).length).toBeLessThanOrEqual(72);
     expect(() => slugify("...")).toThrow(OutcomeError);
   });
+});
+
+describe("decide commands with overlapping tiers", () => {
+  let directory: string;
+  let globalCorpus: string;
+  let projectCorpus: string;
+  let environment: CommandEnvironment;
+
+  beforeEach(async () => {
+    directory = await workspace("decide-overlap");
+    const repo = path.join(
+      directory,
+      ".git",
+      "agent-pipeline",
+      "worktrees",
+      "issue-206",
+    );
+    globalCorpus = path.join(directory, "installed", ".decisions");
+    projectCorpus = path.join(repo, ".decisions");
+    await Promise.all([
+      mkdir(globalCorpus, { recursive: true }),
+      mkdir(projectCorpus, { recursive: true }),
+    ]);
+    await Promise.all([
+      writeFile(
+        path.join(globalCorpus, "0003-global-copy.md"),
+        decision("0003"),
+      ),
+      writeFile(
+        path.join(projectCorpus, "0003-project-copy.md"),
+        decision("0003"),
+      ),
+    ]);
+    environment = {
+      cwd: repo,
+      environment: {
+        AGENT_PIPELINE_CONFIG_HOME: path.join(directory, "config"),
+        AGENT_PIPELINE_DECISIONS: globalCorpus,
+      },
+      runner: new RoutingRunner((request) =>
+        request.command === "git" &&
+        request.args?.join(" ") === "rev-parse --show-toplevel"
+          ? result(repo)
+          : result("", 1, "unexpected command"),
+      ),
+    };
+  });
+
+  afterEach(async () => {
+    await cleanup(directory);
+  });
+
+  it.each(["copied", "same directory"])(
+    "shows ADR 0003 with OK when the project corpus is %s",
+    async (corpus) => {
+      if (corpus === "same directory") {
+        environment.environment = {
+          ...environment.environment,
+          AGENT_PIPELINE_DECISIONS: projectCorpus,
+        };
+      }
+      const outcome = await executeCommand(
+        ["decide", "show", "--id", "0003"],
+        environment,
+      );
+      expect(outcome).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: { id: "0003", tier: "global", text: decision("0003") },
+      });
+    },
+  );
+
+  it("lists identical copies once without hiding unique or conflicting decisions", async () => {
+    await Promise.all([
+      writeFile(path.join(globalCorpus, "0001-global.md"), decision("0001")),
+      writeFile(path.join(projectCorpus, "0002-project.md"), decision("0002")),
+      writeFile(path.join(globalCorpus, "0004-global.md"), decision("0004")),
+      writeFile(
+        path.join(projectCorpus, "0004-project.md"),
+        decision("0004").replace("\nwhat\n", "\na different ruling\n"),
+      ),
+    ]);
+    const outcome = await executeCommand(["decide", "list"], environment);
+    expect(outcome).toMatchObject({
+      ok: true,
+      code: "OK",
+      data: {
+        global: globalCorpus,
+        project: projectCorpus,
+        count: 5,
+        decisions: [
+          { id: "0001", tier: "global" },
+          { id: "0003", tier: "global" },
+          { id: "0004", tier: "global" },
+          { id: "0002", tier: "project" },
+          { id: "0004", tier: "project" },
+        ],
+      },
+    });
+  });
+
+  it.each([
+    ["body", "\nwhat\n", "\na different ruling\n"],
+    ["title", "title: Decision 0003", "title: Different"],
+    ["status", "status: accepted", "status: superseded"],
+    ["tags", "tags: [governance]", "tags: [project]"],
+  ])("keeps CONFLICT when the %s differs", async (_field, from, to) => {
+    await writeFile(
+      path.join(projectCorpus, "0003-project-copy.md"),
+      decision("0003").replace(from, to),
+    );
+    await expect(
+      executeCommand(["decide", "show", "--id", "0003"], environment),
+    ).rejects.toMatchObject({
+      outcome: {
+        ok: false,
+        code: "CONFLICT",
+        data: {
+          candidates: [
+            { id: "0003", tier: "global" },
+            { id: "0003", tier: "project" },
+          ],
+        },
+      },
+    });
+  });
+
+  it.each(["global", "project"])(
+    "preserves explicit %s tier reads and id allocation",
+    async (tier) => {
+      const corpus = tier === "global" ? globalCorpus : projectCorpus;
+      const filename = `0003-${tier}-copy.md`;
+      expect(
+        await executeCommand(["decide", "list", "--tier", tier], environment),
+      ).toMatchObject({
+        code: "OK",
+        data: {
+          count: 1,
+          decisions: [{ id: "0003", tier, path: path.join(corpus, filename) }],
+        },
+      });
+      expect(
+        await executeCommand(
+          ["decide", "show", "--id", "0003", "--tier", tier],
+          environment,
+        ),
+      ).toMatchObject({
+        code: "OK",
+        data: { id: "0003", tier, path: path.join(corpus, filename) },
+      });
+      expect(
+        await executeCommand(["decide", "next", "--tier", tier], environment),
+      ).toMatchObject({
+        code: "OK",
+        data: { id: "0004", highest: "0003", tier, directory: corpus },
+      });
+    },
+  );
 });

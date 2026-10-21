@@ -1938,7 +1938,7 @@ async function runLane(
         report.claimRelease = outcome.code;
       } catch (error) {
         report.claimRelease = reason(error);
-        waitForRateLimit(error);
+        if (report.phase !== "needs-operator") waitForRateLimit(error);
       }
     }
     for (const tree of stageWorktrees) {

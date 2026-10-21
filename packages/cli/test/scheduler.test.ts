@@ -459,6 +459,96 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     expect(updates[0]?.stageId).toBe(updates[1]?.stageId);
   });
 
+  it.each(["before-worker", "after-worker"])(
+    "fails closed when %s settlement and claim release exceed the rate-limit cleanup bound",
+    async (failureAt) => {
+      const { dependencies } = await fixture();
+      const limited = new OutcomeError("RATE_LIMITED", "limited", {
+        resetAt: new Date(Date.now() + 66 * 60_000).toISOString(),
+      });
+      const persisted: RetryStageUpdate[] = [];
+      const terminal = vi.fn(() => Promise.reject(limited));
+      dependencies.retryStage = (update) => {
+        if (update.status !== "running") return terminal();
+        persisted.push(update);
+        return Promise.resolve();
+      };
+      if (failureAt === "before-worker")
+        dependencies.workerEnvironment = () => {
+          throw limited;
+        };
+      const execute = dependencies.execute;
+      const release = vi.fn(() => Promise.resolve(limited.outcome));
+      dependencies.execute = (argv, scope) =>
+        argv[0] === "claim" && argv[1] === "release"
+          ? release()
+          : execute(argv, scope);
+
+      const report = await operateRun(
+        { issues: [1], runtime: "claude" },
+        dependencies,
+      );
+
+      expect(report.lanes[0]).toMatchObject({
+        status: "parked",
+        phase: "needs-operator",
+        reason: "retry-budget-unreadable",
+        claimRelease: "RATE_LIMITED",
+        error: { code: "RATE_LIMITED" },
+      });
+      expect(report.lanes[0]?.resetAt).toBeUndefined();
+      expect(persisted.map(({ status }) => status)).toEqual(["running"]);
+      expect(terminal).toHaveBeenCalledOnce();
+      expect(release).toHaveBeenCalledOnce();
+      if (failureAt === "before-worker")
+        expect(report.lanes[0]?.error?.message).toBe(
+          "Stage outcome could not be persisted",
+        );
+    },
+  );
+
+  it.each([
+    "repair-budget-spent",
+    "machinery-budget-spent",
+    "retry-budget-unreadable",
+    "spend-cap-reached",
+  ])("preserves %s when claim release remains rate limited", async (stop) => {
+    const { dependencies } = await fixture();
+    let settled = false;
+    dependencies.retryStage = (update) => {
+      settled = update.status !== "running";
+      return Promise.resolve();
+    };
+    const limited = new OutcomeError("RATE_LIMITED", "limited", {
+      resetAt: new Date(Date.now() + 66 * 60_000).toISOString(),
+    });
+    const release = vi.fn(() => Promise.resolve(limited.outcome));
+    const execute = dependencies.execute;
+    dependencies.execute = (argv, scope) => {
+      if (argv[0] === "claim" && argv[1] === "release") return release();
+      if (argv[0] === "operate" && settled)
+        return Promise.resolve(
+          success("stopped", { kind: "issue", number: 1, next: null, stop }),
+        );
+      return execute(argv, scope);
+    };
+
+    const report = await operateRun(
+      { issues: [1], runtime: "claude" },
+      dependencies,
+    );
+
+    expect(report.lanes[0]).toMatchObject({
+      status: "parked",
+      phase: "needs-operator",
+      reason: stop,
+      claimRelease: "RATE_LIMITED",
+      steps: 1,
+    });
+    expect(report.lanes[0]?.resetAt).toBeUndefined();
+    expect(release).toHaveBeenCalledOnce();
+  });
+
   it("preserves a worker's rate-limit stop without another routing read or machinery lap", async () => {
     const { dependencies, calls } = await fixture();
     const resetAt = new Date(Date.now() + 300_000).toISOString();

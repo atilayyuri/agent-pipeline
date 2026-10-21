@@ -414,7 +414,10 @@ Retry-stage settlement
 and claim release wait until the reported reset plus one second, or one minute
 when no reset is known, for at most 65 minutes per cleanup operation, independently
 of the worker deadline. If cleanup still fails, its failure remains explicit;
-unpersisted stage outcomes still fail closed. Resume the lane after reset;
+unpersisted stage outcomes still fail closed. A rate-limited claim release
+preserves an existing `needs-operator` stop, including unreadable retry history
+or exhausted retry/spend budgets; it does not turn that stop into `waiting`.
+Resume a waiting lane after reset;
 rate limits do not authorize skipping the failed operation or resetting budgets.
 If an unfinished reservation belongs to a proven lapsed or released claim lane,
 readers count it as a failed machinery lap without rewriting the original

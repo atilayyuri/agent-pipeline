@@ -1426,7 +1426,7 @@ async function runLane(
           let conflictContext: unknown;
           if (route.epic === undefined) {
             let synchronized = await preflight("sync");
-            const restored = synchronized.data;
+            const restored: unknown = synchronized.data;
             if (
               !synchronized.ok &&
               synchronized.code === "BLOCKED" &&
@@ -1440,7 +1440,7 @@ async function runLane(
               )
             )
               synchronized = await preflight("sync", true);
-            const data = synchronized.data;
+            const data: unknown = synchronized.data;
             if (
               !synchronized.ok &&
               synchronized.code === "BLOCKED" &&

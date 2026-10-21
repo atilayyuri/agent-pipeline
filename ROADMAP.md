@@ -85,6 +85,7 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | #192 | Route stale PR heads to a builder synchronization stage even without a current verdict | Check base freshness before CI/review routing; keep reviewer and shipping `STALE` refusals and the active merge-queue exception. |
 | #200 | Let an approved PR behind the base synchronize from `ready-to-ship` without human retriage | Require a clean published head and guarded sync, reopen `review` before builder changes, and require fresh approval on the published merge head; preserve merge-queue behaviour. |
 | #198 | Persist cancelled stage outcomes and count unfinished stages from lapsed or released claim lanes as machinery failures | Preserve strict v1 retry records, fail closed on live or ambiguous claims, and retain the machinery budget. |
+| #176 | Scan pull-request, merge-group and main-push commits with pinned, checksum-verified gitleaks | Read-only `Secret scan` job with redacted findings, tested fail-closed ranges and required aggregation. Local/full validation run `pnpm test:secret-scan`; no allowlist without full-history findings. The throwaway-PR check and any ruleset changes remain operator acts. |
 
 ---
 

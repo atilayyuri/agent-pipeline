@@ -868,6 +868,16 @@ Exceptions are exact strings scoped to one file with a written
 reason; the only initial exception is the deliberate launchd placeholder in
 `docs/operations/managed-runtime.md`. See [the scanner rules](scripts/README.md#machine-local-path-checks).
 
+The separate `Secret scan` CI job uses checksum-verified gitleaks v8.30.1 with
+fully redacted findings. Pull requests and merge groups scan merge-base-to-head
+commits; pushes to `main` scan the pushed range. Missing bases, empty ranges,
+findings and tool errors fail closed, and a failed or skipped scan fails
+`Required CI / Aggregate required checks`. Local and full validation run
+`pnpm test:secret-scan` regressions; the released binary runs in CI.
+See [secret scanning](scripts/README.md#secret-scanning) for finding triage,
+exact file-and-pattern exceptions and the operator-only throwaway-PR check.
+Changing the repository ruleset's required-check list remains an operator act.
+
 Start with whichever question you actually have.
 
 | Page | Answers |

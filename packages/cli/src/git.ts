@@ -827,6 +827,8 @@ export class GitAdapter {
         { snapshotRef },
       );
     await this.execute(["read-tree", tree]);
+    // read-tree leaves stat data empty; the guarded checkout needs a fresh index.
+    await this.execute(["update-index", "--refresh"]);
     await this.execute(["read-tree", "-u", "-m", tree, expected.sha]);
     await this.assertClean();
     return work;

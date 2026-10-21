@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
@@ -34,6 +35,8 @@ function fixture(t) {
   const root = mkdtempSync(path.join(workspace, "secret-scan-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(path.join(root, "package.json"), '{"type":"commonjs"}\n');
+  mkdirSync(path.join(root, "runtime"));
+  symlinkSync(process.execPath, path.join(root, "runtime/node"));
   const git = (...args) =>
     execFileSync(
       "git",
@@ -366,7 +369,7 @@ process.exit(${exitCode});
       cwd: root,
       env: {
         ...process.env,
-        PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH}`,
+        PATH: `${path.join(root, "runtime")}${path.delimiter}${process.env.PATH}`,
         GITHUB_EVENT_NAME: "push",
         GITHUB_EVENT_PATH: eventPath,
         GITLEAKS_BIN: binary,
@@ -415,7 +418,7 @@ test("CI stops before invoking gitleaks when range resolution fails", (t) => {
       cwd: root,
       env: {
         ...process.env,
-        PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH}`,
+        PATH: `${path.join(root, "runtime")}${path.delimiter}${process.env.PATH}`,
         GITHUB_EVENT_NAME: "push",
         GITHUB_EVENT_PATH: eventPath,
         GITLEAKS_BIN: path.join(root, "must-not-run"),

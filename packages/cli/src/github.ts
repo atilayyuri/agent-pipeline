@@ -2,6 +2,7 @@ import { z } from "zod";
 import { OutcomeError } from "./outcome.js";
 import type { ProcessRunner } from "./process.js";
 import { retryTransient } from "./transient-retry.js";
+import { CI_STEP_LOG_BYTE_CAP, type CiStepLog } from "./ci-findings.js";
 
 export function isTransientGitHubFailure(detail: string): boolean {
   if (
@@ -1458,6 +1459,114 @@ export class GitHubAdapter {
       conclusion: run.conclusion,
       attempt: run.attempt,
     };
+  }
+
+  async failedWorkflowStepLogs(
+    runId: number,
+    expectedSha: string,
+    expectedJobId: number,
+  ): Promise<CiStepLog[]> {
+    requireSha(expectedSha, "CI findings SHA");
+    const run = await this.getWorkflowRun(runId);
+    if (run.headSha !== expectedSha)
+      throw new OutcomeError("STALE", "CI workflow head does not match the PR");
+    if (run.status !== "completed")
+      throw new OutcomeError(
+        "GITHUB_FAILURE",
+        "CI workflow is not completed; failing step logs are not yet available",
+      );
+    const stepSchema = z.object({
+      name: z.string().min(1),
+      number: z.number().int().positive(),
+      status: z.string(),
+      conclusion: z.string().nullable(),
+    });
+    const jobSchema = z.object({
+      id: z.number().int().positive(),
+      run_id: z.number().int().positive(),
+      head_sha: z.string(),
+      name: z.string().min(1),
+      steps: z.array(stepSchema),
+    });
+    const pages = this.parse(
+      z.array(z.object({ jobs: z.array(jobSchema) })),
+      await this.gh([
+        "api",
+        "--paginate",
+        "--slurp",
+        `repos/${this.repository}/actions/runs/${runId}/attempts/${run.attempt!}/jobs?per_page=100`,
+      ]),
+      "CI workflow jobs",
+    );
+    const steps: CiStepLog[] = [];
+    for (const job of pages.flatMap((page) => page.jobs)) {
+      if (job.id !== expectedJobId) continue;
+      if (job.run_id !== runId || job.head_sha !== expectedSha)
+        throw new OutcomeError(
+          "STALE",
+          "CI job identity does not match the run",
+        );
+      const failedSteps = job.steps.filter(
+        (step) =>
+          step.status === "completed" &&
+          step.conclusion !== null &&
+          !["success", "skipped", "neutral"].includes(step.conclusion),
+      );
+      if (failedSteps.length === 0) continue;
+      const output = await this.gh([
+        "run",
+        "view",
+        String(runId),
+        "--repo",
+        this.repository,
+        "--attempt",
+        String(run.attempt!),
+        "--job",
+        String(job.id),
+        "--log-failed",
+      ]);
+      for (const step of failedSteps) {
+        const prefix = `${job.name}\t${step.name}\t`;
+        const log = output
+          .split("\n")
+          .filter((line) => line.startsWith(prefix))
+          .map((line) => line.slice(prefix.length))
+          .join("\n");
+        if (log.trim() === "")
+          throw new OutcomeError(
+            "GITHUB_FAILURE",
+            `No readable log for failing step ${step.name} in job ${job.name}`,
+          );
+        const bytes = Buffer.from(log, "utf8");
+        let start = Math.max(0, bytes.length - CI_STEP_LOG_BYTE_CAP);
+        while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80)
+          start += 1;
+        const nextLine = bytes.indexOf(0x0a, start);
+        if (start > 0 && nextLine >= start && nextLine < bytes.length - 1)
+          start = nextLine + 1;
+        steps.push({
+          jobId: job.id,
+          jobName: job.name,
+          stepNumber: step.number,
+          stepName: step.name,
+          log: bytes.subarray(start).toString("utf8"),
+          truncated: start > 0,
+        });
+      }
+    }
+    if (steps.length === 0)
+      throw new OutcomeError(
+        "GITHUB_FAILURE",
+        `Failing check job ${expectedJobId} has no readable failing step logs`,
+      );
+    const observed = await this.getWorkflowRun(runId);
+    if (
+      observed.headSha !== expectedSha ||
+      observed.attempt !== run.attempt ||
+      observed.status !== run.status
+    )
+      throw new OutcomeError("STALE", "CI workflow changed while reading logs");
+    return steps;
   }
 
   async rerunWorkflow(

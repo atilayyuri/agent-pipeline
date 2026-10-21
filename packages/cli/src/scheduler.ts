@@ -42,6 +42,7 @@ import type { RetryStageUpdate } from "./retry-budget.js";
 import type { WorkerUsage } from "./usage.js";
 import { absent, unreadable } from "./reading.js";
 import { retryTransient } from "./transient-retry.js";
+import { BuildCiFindingsSchema, type BuildCiFindings } from "./ci-findings.js";
 
 export const maximumConcurrency = 8;
 const GIT_DIAGNOSTIC_TAIL_CHARACTERS = 2_048;
@@ -164,6 +165,7 @@ interface Route {
   childBase?: string;
   branch?: string;
   range?: RangeTarget;
+  ciBuildRepair: boolean;
   fingerprint: string;
 }
 
@@ -364,6 +366,10 @@ function decodeRoute(
       ? target.branch
       : undefined;
   const range = decodeRange(target.range);
+  const ciBuildRepair =
+    object(value.ci) &&
+    value.ci.classification === "builder" &&
+    value.ci.action === "build-repair";
   if (
     (target.epic !== undefined && epic !== issue) ||
     (target.child !== undefined && child === undefined) ||
@@ -384,6 +390,10 @@ function decodeRoute(
       (pr === undefined || headSha === undefined)) ||
     (["ci-healer", "shipper"].includes(String(value.next)) &&
       (pr === undefined || headSha === undefined)) ||
+    (ciBuildRepair &&
+      (value.next !== "builder" ||
+        pr === undefined ||
+        headSha === undefined)) ||
     (range !== undefined && value.next !== "reviewer") ||
     (child !== undefined &&
       value.next !== null &&
@@ -424,6 +434,7 @@ function decodeRoute(
     ...(childBase === undefined ? {} : { childBase }),
     ...(branch === undefined ? {} : { branch }),
     ...(range === undefined ? {} : { range }),
+    ciBuildRepair,
     fingerprint: JSON.stringify([
       target.kind,
       target.number,
@@ -436,6 +447,7 @@ function decodeRoute(
       baseSha,
       policySha,
       value.configDigest,
+      ciBuildRepair,
       ...(epic === undefined
         ? []
         : [epic, child, childBase, branch, range ?? null]),
@@ -1217,6 +1229,7 @@ async function runLane(
         beforeWorker.next !== workerRole ||
         beforeWorker.pr !== route.pr ||
         beforeWorker.headSha !== route.headSha ||
+        beforeWorker.ciBuildRepair !== route.ciBuildRepair ||
         beforeWorker.child !== route.child ||
         JSON.stringify(beforeWorker.range) !== JSON.stringify(route.range)
       ) {
@@ -1341,6 +1354,7 @@ async function runLane(
       const laneNonce = metadata.nonce;
       let preparedIssueContract: { title: string; body: string } | undefined;
       let preparedReviewVerdicts: BuildReviewVerdict[] | undefined;
+      let preparedCiFindings: BuildCiFindings | undefined;
       let dirtyContinuation:
         | {
             paths: string[];
@@ -1414,6 +1428,15 @@ async function runLane(
             }
             return parsed.data;
           });
+          if (route.pr !== undefined) {
+            const ci = BuildCiFindingsSchema.safeParse(prepared.ciFindings);
+            if (!ci.success || ci.data.sha !== route.headSha)
+              throw new OutcomeError(
+                "MALFORMED",
+                "Build preparation returned no matching CI findings state",
+              );
+            preparedCiFindings = ci.data;
+          }
           const resumedGit = new GitAdapter(
             dependencies.gitRunner?.("builder") ?? dependencies.runner,
             cwd,
@@ -1424,6 +1447,45 @@ async function runLane(
               route.headSha ?? metadata.baseSha,
             ),
           };
+        }
+        if (
+          workerRole === "builder" &&
+          route.ciBuildRepair &&
+          !managedDirtyResume
+        ) {
+          const findings = checked(
+            await dependencies.execute(
+              [
+                "build",
+                "ci-findings",
+                "--issue",
+                String(scopeIssue),
+                "--lane-nonce",
+                laneNonce,
+                "--pr",
+                String(route.pr),
+                "--sha",
+                route.headSha!,
+              ],
+              { cwd, role: "builder", signal },
+            ),
+          );
+          const ci = BuildCiFindingsSchema.safeParse(
+            object(findings) ? findings.ciFindings : undefined,
+          );
+          if (
+            !object(findings) ||
+            findings.issue !== scopeIssue ||
+            findings.pr !== route.pr ||
+            findings.sha !== route.headSha ||
+            !ci.success ||
+            ci.data.sha !== route.headSha
+          )
+            throw new OutcomeError(
+              "MALFORMED",
+              "CI findings returned no matching head-bound findings state",
+            );
+          preparedCiFindings = ci.data;
         }
         await writeFile(
           path.join(owned.directory, "owner.json"),
@@ -1516,6 +1578,7 @@ async function runLane(
             ...(preparedReviewVerdicts === undefined
               ? {}
               : { preparedReviewVerdicts }),
+            ...(preparedCiFindings === undefined ? {} : { preparedCiFindings }),
             ...(dirtyContinuation === undefined ? {} : { dirtyContinuation }),
           },
           dependencies,

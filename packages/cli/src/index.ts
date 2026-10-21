@@ -4,6 +4,7 @@ export * from "./commands.js";
 export * from "./config.js";
 export * from "./bundled.js";
 export * from "./claims.js";
+export * from "./ci-findings.js";
 export * from "./cli-info.js";
 export * from "./credentials.js";
 export * from "./decisions.js";

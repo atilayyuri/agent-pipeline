@@ -16,6 +16,7 @@ const nonPathCode = new Set([
     "allowedStates",
     "assertedDigest",
     "authenticationMode",
+    "ciFindings",
     "commentId",
     "commits",
     "dirty",

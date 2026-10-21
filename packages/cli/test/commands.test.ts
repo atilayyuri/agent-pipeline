@@ -987,6 +987,113 @@ describe("repository doctor base enforcement", () => {
   );
 });
 
+describe("status alias setup inspection", () => {
+  it.each([
+    "    ready: unknown\n",
+    "    ready-for-agent: parked\n",
+    "    first: parked\n    second: parked\n",
+    "    busy: building\n",
+  ])("config validate refuses invalid aliases: %j", async (aliases) => {
+    const root = await workspace("invalid-status-alias");
+    directories.push(root);
+    await writeFile(
+      path.join(root, ".agent-pipeline.yml"),
+      `${configToYaml(policyConfig())}\nlifecycle:\n  statusAliases:\n${aliases}`,
+    );
+    await expect(
+      executeCommand(["config", "validate"], {
+        cwd: root,
+        runner: new RoutingRunner(() => {
+          throw new Error("Validation must not use GitHub");
+        }),
+      }),
+    ).rejects.toMatchObject({ outcome: { code: "CONFIG_INVALID" } });
+  });
+
+  it.each([
+    ["onboard", "inspect"],
+    ["repository", "doctor"],
+  ])(
+    "reports aliased labels without proposing canonical replacements through %j",
+    async (...argv) => {
+      const root = await workspace("status-alias-setup");
+      directories.push(root);
+      const config = policyConfig({
+        lifecycle: {
+          statusAliases: { ready: "ready-for-agent", blocked: "parked" },
+        },
+      });
+      await writeFile(
+        path.join(root, ".agent-pipeline.yml"),
+        configToYaml(config),
+      );
+      const runner = new RoutingRunner((request) => {
+        const policy = policyRoute(request, config);
+        if (policy !== undefined) return policy;
+        const joined = request.args?.join(" ");
+        if (
+          joined === "auth status" ||
+          joined === "status --porcelain=v1 --untracked-files=all"
+        )
+          return result();
+        if (joined === "rev-parse --show-toplevel") return result(root);
+        if (joined === "branch --show-current") return result("main");
+        if (
+          joined ===
+          "api --paginate --slurp repos/owner/repo/labels?per_page=100"
+        )
+          return result(
+            JSON.stringify([
+              [{ name: "status:ready" }],
+              [{ name: "status:blocked" }],
+            ]),
+          );
+        if (joined === "api repos/owner/repo/branches/main/protection")
+          return result("{}");
+        if (joined === "api repos/owner/repo/rulesets?includes_parents=true")
+          return result("[]");
+        if (
+          joined ===
+          "api --paginate --slurp repos/owner/repo/rules/branches/main?per_page=100"
+        )
+          return result("[[]]");
+        if (
+          joined === "api repos/owner/repo/contents/.github/CODEOWNERS?ref=main"
+        )
+          return result("", 1, "gh: Not Found (HTTP 404)");
+        throw new Error(`Unexpected request: ${request.command} ${joined}`);
+      });
+      const outcome = await executeCommand(argv, { cwd: root, runner });
+      expect(outcome.data).toMatchObject({
+        statusLabels: {
+          present: ["status:ready", "status:blocked"],
+          missing: [
+            "status:needs-triage",
+            "status:ready-for-human",
+            "status:claimed",
+            "status:planned",
+            "status:building",
+            "status:review",
+            "status:repair",
+            "status:ci-healing",
+            "status:ready-to-ship",
+            "status:merge-queued",
+            "status:merged",
+          ],
+        },
+      });
+      if (argv[0] === "onboard") {
+        expect(outcome.data).toMatchObject({
+          proposedConfig: { lifecycle: config.lifecycle },
+        });
+      }
+      await expect(
+        executeCommand(["config", "validate"], { cwd: root, runner }),
+      ).resolves.toMatchObject({ code: "OK" });
+    },
+  );
+});
+
 describe("builder repair findings", () => {
   async function repairFixture(overrides: Partial<PipelineConfig> = {}) {
     const root = await workspace("builder-repair");
@@ -1916,12 +2023,14 @@ describe("compact claim lifecycle commands", () => {
   const commentListRequest =
     "api --paginate --slurp repos/owner/repo/issues/9/comments?per_page=100";
 
-  async function fixture() {
+  async function fixture(
+    config = policyConfig(),
+    initialLabels = ["status:ready-for-agent"],
+  ) {
     const root = await workspace("compact-claims");
     directories.push(root);
-    const config = policyConfig();
     let time = Date.parse("2026-08-19T10:00:00.000Z");
-    let labels = ["status:ready-for-agent"];
+    let labels = initialLabels;
     const comments: Array<{
       id: number;
       body: string;
@@ -2045,11 +2154,46 @@ describe("compact claim lifecycle commands", () => {
       state,
       addRelease,
       run,
+      labels: () => labels,
       advance: (seconds: number) => {
         time += seconds * 1_000;
       },
     };
   }
+
+  it("claims an aliased ready issue and releases back to exactly the aliased label", async () => {
+    const f = await fixture(
+      policyConfig({
+        lifecycle: { statusAliases: { ready: "ready-for-agent" } },
+      }),
+      ["type:bug", "status:ready"],
+    );
+    await expect(f.run("acquire")).resolves.toMatchObject({ ok: true });
+    expect(f.labels()).toEqual(["type:bug", "status:claimed"]);
+    f.advance(1);
+    await expect(f.run("release")).resolves.toMatchObject({ ok: true });
+    expect(f.labels()).toEqual(["type:bug", "status:ready"]);
+    await expect(f.run("release")).resolves.toMatchObject({
+      data: { idempotent: true },
+    });
+    expect(f.labels()).toEqual(["type:bug", "status:ready"]);
+  });
+
+  it("refuses to claim an alias combined with its canonical label", async () => {
+    const f = await fixture(
+      policyConfig({
+        lifecycle: { statusAliases: { ready: "ready-for-agent" } },
+      }),
+      ["status:ready", "status:ready-for-agent"],
+    );
+    await expect(f.run("acquire")).rejects.toMatchObject({
+      outcome: { code: "MALFORMED" },
+    });
+    expect(f.comments).toEqual([]);
+    expect(
+      f.runner.requests.some((request) => request.args?.includes("PUT")),
+    ).toBe(false);
+  });
 
   it("bounds repeated runs to three readable comments per run, independent of heartbeat count", async () => {
     const f = await fixture();
@@ -3161,6 +3305,8 @@ describe("trusted evidence policy", () => {
   it.each([
     { label: "status:ready-for-human" },
     { label: "status:parked" },
+    { label: "status:blocked" },
+    { label: "status:decision" },
     { state: "closed" },
   ])(
     "blocks PR routing and merging for an inactive linked issue: %j",
@@ -3168,7 +3314,11 @@ describe("trusted evidence policy", () => {
       const cwd = await workspace("paused-pr");
       directories.push(cwd);
       const { runner } = shipRunner(
-        policyConfig(),
+        policyConfig({
+          lifecycle: {
+            statusAliases: { blocked: "parked", decision: "ready-for-human" },
+          },
+        }),
         "shipper",
         [],
         undefined,

@@ -111,6 +111,15 @@ Not code, so not on the numbered list. Two setup steps, both one-time:
 - [ ] Turn on `trivialTier` in one project and watch what it classifies, before handing over a batch.
 - [ ] Provision distinct role credentials and an appropriate execution boundary before managed work; see [managed runtime operations](docs/operations/managed-runtime.md).
 
+Repositories can retain their own status labels through reviewed
+`lifecycle.statusAliases` in `.agent-pipeline.yml` (#189). Readers resolve the
+aliases and writers use them without changing transitions or the one-status-label
+rule. `config validate` rejects ambiguous mappings and aliases for pipeline-owned
+states; `onboard inspect` and `repository doctor` report alias-aware present and
+missing labels. Update a copied bootstrap manifest to match before creating
+labels. This is opt-in; existing repositories without aliases are unchanged.
+See [the operator setup](OPERATOR.md#keep-your-repositorys-status-labels).
+
 ## A note on pushing workflow files
 
 The OAuth token `gh` holds lacks `workflow` scope, so an HTTPS push that touches

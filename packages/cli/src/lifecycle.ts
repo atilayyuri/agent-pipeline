@@ -18,6 +18,34 @@ export const lifecycleStates = [
 
 export type LifecycleState = (typeof lifecycleStates)[number];
 
+export const aliasableLifecycleStates = [
+  "needs-triage",
+  "ready-for-human",
+  "ready-for-agent",
+  "planned",
+  "parked",
+] as const satisfies readonly LifecycleState[];
+
+export type StatusAliases = Readonly<Record<string, LifecycleState>>;
+
+export function stateFromLabelSuffix(
+  suffix: string,
+  aliases: StatusAliases = {},
+): LifecycleState | undefined {
+  const canonical = lifecycleStates.find((state) => state === suffix);
+  return (
+    canonical ?? (Object.hasOwn(aliases, suffix) ? aliases[suffix] : undefined)
+  );
+}
+
+export function statusLabel(
+  state: LifecycleState,
+  aliases: StatusAliases = {},
+): string {
+  const alias = Object.entries(aliases).find(([, target]) => target === state);
+  return `status:${alias?.[0] ?? state}`;
+}
+
 export const triageApplySources = ["needs-triage"] as const;
 export const triageApplyTargets = [
   "ready-for-agent",
@@ -77,14 +105,17 @@ export function assertTransition(
   }
 }
 
-export function stateFromLabels(labels: readonly string[]): LifecycleState {
+export function stateFromLabels(
+  labels: readonly string[],
+  aliases: StatusAliases = {},
+): LifecycleState {
   const raw = labels
     .filter((label) => label.startsWith("status:"))
     .map((label) => label.slice("status:".length));
   if (raw.length === 0) return "needs-triage";
-  const states = raw.filter((state): state is LifecycleState =>
-    (lifecycleStates as readonly string[]).includes(state),
-  );
+  const states = raw
+    .map((suffix) => stateFromLabelSuffix(suffix, aliases))
+    .filter((state) => state !== undefined);
   if (states.length !== 1 || raw.length !== 1) {
     throw new OutcomeError(
       "MALFORMED",

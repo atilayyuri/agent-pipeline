@@ -369,6 +369,25 @@ Edit `.agent-pipeline.yml` to define:
 
 Commands are arrays of arguments rather than shell snippets. They may invoke `just`, Make, package scripts, `uv`, Docker Compose, or another repository-native task runner.
 
+Existing repository labels can be mapped without relabeling issues:
+
+```yaml
+lifecycle:
+  statusAliases:
+    ready: ready-for-agent
+    blocked: parked
+```
+
+This reviewed adapter option renames labels, not states or transitions. All
+readers accept the aliases, writers prefer them, and duplicate status labels
+remain malformed. `config validate` rejects canonical alias keys, duplicate
+targets, unknown states and aliases for pipeline-owned states. With aliases,
+`onboard inspect` and `repository doctor` report the effective label inventory in
+`data.statusLabels.present` and `.missing`, without proposing canonical labels
+for aliased states. No aliases means unchanged label behavior. See
+[status label compatibility](OPERATOR.md#keep-your-repositorys-status-labels)
+for allowed targets and setup details.
+
 Validate the adapter and local repository:
 
 ```bash
@@ -423,6 +442,8 @@ python3 .github/bootstrap-labels.py \
 ```
 
 The bootstrap creates or updates pipeline labels and leaves unrelated labels intact.
+If `lifecycle.statusAliases` is configured, replace the corresponding canonical
+names in the copied manifest with the alias names before running the bootstrap.
 
 ### 5. Configure GitHub protection
 

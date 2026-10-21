@@ -16,6 +16,39 @@ You are not in the middle of that. You show up at the start and at the end.
 
 An open issue without a `status:*` label counts as `needs-triage`, including one created through the GitHub API or command line. It routes to a triager, who applies the chosen status label before another role can work it.
 
+### Keep your repository's status labels
+
+Repositories that already use labels such as `status:ready` and `status:blocked`
+can keep them. Add this optional mapping to the reviewed `.agent-pipeline.yml`:
+
+```yaml
+lifecycle:
+  statusAliases:
+    ready: ready-for-agent
+    blocked: parked
+```
+
+Keys are label suffixes, without the `status:` prefix; values are existing
+lifecycle states. Readers, including `board`, `status`, `operate next-state`,
+triage and claims, interpret these labels as those states. Writers use the alias
+instead of the canonical label: releasing a claim writes only `status:ready`.
+Canonical labels remain readable, but an issue with both names (or any two
+status labels) is still malformed.
+
+Run `agent-pipeline config validate` after editing. Aliases may target
+`needs-triage`, `ready-for-human`, `ready-for-agent`, `planned` or `parked`, with
+only one alias per state. Canonical state names cannot be alias keys, and aliases
+for `claimed`, `building`, `review`, `repair`, `ci-healing`, `ready-to-ship`,
+`merge-queued` and `merged` are refused. No flag or environment variable can add
+an alias, and transitions and policy authority do not change.
+
+With aliases configured, `onboard inspect` preserves the existing adapter's
+mapping in its proposal. Both it and `repository doctor` return
+`data.statusLabels.present` and `data.statusLabels.missing`, using alias names
+rather than proposing canonical replacements. They do not create labels.
+Adjust a copied label bootstrap manifest to use the same alias names before
+running it. Repositories without aliases keep the existing label behavior.
+
 ---
 
 ## What it can do for you

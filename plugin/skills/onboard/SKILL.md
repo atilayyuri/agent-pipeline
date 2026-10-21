@@ -11,6 +11,24 @@ Run `agent-pipeline onboard inspect` first.
 
 Present both `data.proposedConfig` and `data.proposedAgents` for human approval.
 
+An existing reviewed adapter may declare `lifecycle.statusAliases`, for example
+`{ ready: ready-for-agent, blocked: parked }`. Keys are suffixes, not full
+`status:` labels. Onboarding preserves this mapping in its proposal and, when
+nonempty, reports `data.statusLabels.present` and `.missing` using the alias
+names. `repository doctor` reports the same inventory against trusted policy.
+Do not propose creating canonical labels for aliased states or relabel existing
+issues. Before using a copied bootstrap manifest, replace those canonical names
+with the aliases. Inspection does not create labels.
+
+`config validate` permits one alias per target among `needs-triage`,
+`ready-for-human`, `ready-for-agent`, `planned` and `parked`. It refuses canonical
+state names as keys, unknown targets, duplicate targets and aliases for
+pipeline-owned states (`claimed`, `building`, `review`, `repair`, `ci-healing`,
+`ready-to-ship`, `merge-queued`, `merged`). No CLI flag or environment variable
+can supply aliases. Readers accept canonical names too, but two status labels
+remain malformed even when both mean the same state. Writers use only the
+configured alias. Without aliases, label behavior is unchanged.
+
 Onboarding proposes `readFirst` entries for `AGENTS.md` and
 `.github/copilot-instructions.md` when those files already exist. Review that
 explicit list with the owner. Optional `externalSpecifications` entries name

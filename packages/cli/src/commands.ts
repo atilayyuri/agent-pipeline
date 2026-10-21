@@ -90,6 +90,7 @@ import {
   triageApproveTargets,
   routeState,
   stateFromLabels,
+  statusLabel,
   type LifecycleState,
   type NextOperation,
   type OperationTarget,
@@ -1150,11 +1151,28 @@ async function commandOnboard(
     inspection.projectName as string,
     inspection.repository as string | undefined,
   );
+  let configExists = false;
+  try {
+    await access(path.resolve(commandContext.cwd, ".agent-pipeline.yml"));
+    configExists = true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  if (configExists) {
+    const existing = await loadConfig(commandContext.cwd);
+    if (existing.config.lifecycle !== undefined)
+      proposedConfig.lifecycle = existing.config.lifecycle;
+  }
   const readFirst = await onboardingReading(commandContext.cwd);
   if (readFirst.length > 0) proposedConfig.readFirst = readFirst;
+  const statusLabels = await aliasedStatusLabels(
+    commandContext,
+    proposedConfig,
+  );
   return success("Repository inspected for onboarding", {
     inspection,
     proposedConfig,
+    ...(statusLabels === undefined ? {} : { statusLabels }),
     // Proposed for the SAME human approval as the adapter. It points at the
     // pipeline's contract rather than copying it, so the rules cannot drift
     // per project.
@@ -1163,6 +1181,22 @@ async function commandOnboard(
       text: renderProjectAgents(proposedConfig),
     },
   });
+}
+
+async function aliasedStatusLabels(
+  commandContext: CommandContext,
+  config: PipelineConfig,
+): Promise<{ present: string[]; missing: string[] } | undefined> {
+  const aliases = config.lifecycle?.statusAliases;
+  if (aliases === undefined || Object.keys(aliases).length === 0)
+    return undefined;
+  const adapter = await github(commandContext);
+  const existing = new Set(await adapter.listRepositoryLabels());
+  const expected = lifecycleStates.map((state) => statusLabel(state, aliases));
+  return {
+    present: expected.filter((label) => existing.has(label)),
+    missing: expected.filter((label) => !existing.has(label)),
+  };
 }
 
 async function onboardingReading(cwd: string): Promise<string[]> {
@@ -1386,6 +1420,7 @@ async function commandDoctor(
     );
   }
   const enforcement = await enforcementReport(githubAdapter, policy.refName);
+  const statusLabels = await aliasedStatusLabels(commandContext, policy.config);
   return success(
     credentials.warnings.length === 0
       ? "Repository doctor checks passed"
@@ -1399,6 +1434,7 @@ async function commandDoctor(
       // What the PLATFORM enforces, separate from what the pipeline enforces.
       // A pipeline gate holding is not evidence that a branch is guarded.
       enforcement,
+      ...(statusLabels === undefined ? {} : { statusLabels }),
       ...credentials,
     },
   );
@@ -1423,7 +1459,9 @@ async function commandReport(
   const request = {
     title,
     body: `## Report\n\n${body}\n\n_Reported through agent-pipeline v${CLI_VERSION}._`,
-    labels: ["status:needs-triage"],
+    labels: [
+      statusLabel("needs-triage", policy.config.lifecycle?.statusAliases),
+    ],
   };
   await assertPolicyCurrent(githubAdapter, policy);
   if (booleanOption(parsed, "dry-run")) {
@@ -1453,7 +1491,10 @@ async function commandTriageInspect(
       labels: issue.labels,
       untrustedBody: issue.body,
     },
-    currentState: stateFromLabels(issue.labels),
+    currentState: stateFromLabels(
+      issue.labels,
+      policy.config.lifecycle?.statusAliases,
+    ),
     policySha: policy.commitSha,
   });
 }
@@ -1492,7 +1533,10 @@ async function commandTriageApply(
       : policy.config.roles.triagers,
     humanApproval ? "human approver" : "triager",
   );
-  const current = stateFromLabels(issue.labels);
+  const current = stateFromLabels(
+    issue.labels,
+    policy.config.lifecycle?.statusAliases,
+  );
   if (!sources.includes(current) || !targets.includes(next)) {
     throw new OutcomeError(
       "UNAUTHORIZED",
@@ -1518,7 +1562,7 @@ async function commandTriageApply(
   const readBack = await githubAdapter.transitionStatusLabel(
     issueNumber,
     issue.labels,
-    `status:${next}`,
+    statusLabel(next, policy.config.lifecycle?.statusAliases),
   );
   return success("Triage transition completed", {
     issue: issueNumber,
@@ -1530,9 +1574,10 @@ async function commandTriageApply(
 
 function inactiveIssueReason(
   issue: Pick<GitHubIssue, "state" | "labels">,
+  config: PipelineConfig,
 ): string | undefined {
   if (issue.state.toLowerCase() !== "open") return "issue is closed";
-  const state = stateFromLabels(issue.labels);
+  const state = stateFromLabels(issue.labels, config.lifecycle?.statusAliases);
   if (state === "parked" || state === "ready-for-human")
     return "waiting on a human";
   return undefined;
@@ -1541,8 +1586,9 @@ function inactiveIssueReason(
 async function requireActiveIssue(
   adapter: GitHubAdapter,
   issue: number,
+  config: PipelineConfig,
 ): Promise<void> {
-  const reason = inactiveIssueReason(await adapter.getIssue(issue));
+  const reason = inactiveIssueReason(await adapter.getIssue(issue), config);
   if (reason !== undefined)
     throw new OutcomeError("BLOCKED", reason, { issue });
 }
@@ -1551,9 +1597,13 @@ async function recordIssueState(
   adapter: GitHubAdapter,
   issueNumber: number,
   next: LifecycleState,
+  config: PipelineConfig,
 ): Promise<void> {
   const issue = await adapter.getIssue(issueNumber);
-  const current = stateFromLabels(issue.labels);
+  const current = stateFromLabels(
+    issue.labels,
+    config.lifecycle?.statusAliases,
+  );
   if (current === next) return;
   if (current === "parked" || current === "ready-for-human") {
     throw new OutcomeError(
@@ -1564,7 +1614,7 @@ async function recordIssueState(
   await adapter.transitionStatusLabel(
     issueNumber,
     issue.labels,
-    `status:${next}`,
+    statusLabel(next, config.lifecycle?.statusAliases),
   );
 }
 
@@ -2116,7 +2166,12 @@ async function commandEpicMaterialize(
       const child = await githubAdapter.createIssue({
         title: task.title,
         body: epicChildBody(epic, planDigest, task),
-        labels: ["status:ready-for-human"],
+        labels: [
+          statusLabel(
+            "ready-for-human",
+            policy.config.lifecycle?.statusAliases,
+          ),
+        ],
       });
       issue = child.number;
       labels = child.labels;
@@ -2141,11 +2196,14 @@ async function commandEpicMaterialize(
         actor,
       );
     }
-    if (stateFromLabels(labels) === "ready-for-human") {
+    if (
+      stateFromLabels(labels, policy.config.lifecycle?.statusAliases) ===
+      "ready-for-human"
+    ) {
       await githubAdapter.transitionStatusLabel(
         issue,
         labels,
-        "status:ready-for-agent",
+        statusLabel("ready-for-agent", policy.config.lifecycle?.statusAliases),
       );
     }
     children.push({ taskId: task.id, issue });
@@ -2174,11 +2232,16 @@ async function commandEpicMaterialize(
   }
   // `check epic-plan` parks the epic for this human step; the epic lane can
   // only claim it once it is ready for an agent again.
-  if (stateFromLabels(epicIssue.labels) === "ready-for-human") {
+  if (
+    stateFromLabels(
+      epicIssue.labels,
+      policy.config.lifecycle?.statusAliases,
+    ) === "ready-for-human"
+  ) {
     await githubAdapter.transitionStatusLabel(
       epic,
       epicIssue.labels,
-      "status:ready-for-agent",
+      statusLabel("ready-for-agent", policy.config.lifecycle?.statusAliases),
     );
   }
   return success(
@@ -2338,7 +2401,12 @@ async function commandPlanEpicPropose(
     encodeArtifact("epic-plan", artifact),
     actor,
   );
-  await recordIssueState(githubAdapter, issueNumber, "ready-for-human");
+  await recordIssueState(
+    githubAdapter,
+    issueNumber,
+    "ready-for-human",
+    policy.config,
+  );
   return success("Epic plan posted", { artifact });
 }
 
@@ -2406,10 +2474,13 @@ async function commandPlanEpicApprove(
   await githubAdapter.transitionStatusLabel(
     issueNumber,
     issue.labels,
-    decision === "approve" &&
-      !(current.checked && current.plan?.artifact.planDigest === planDigest)
-      ? "status:ready-for-agent"
-      : "status:ready-for-human",
+    statusLabel(
+      decision === "approve" &&
+        !(current.checked && current.plan?.artifact.planDigest === planDigest)
+        ? "ready-for-agent"
+        : "ready-for-human",
+      policy.config.lifecycle?.statusAliases,
+    ),
   );
   return success("Epic approval recorded", { artifact });
 }
@@ -2475,7 +2546,12 @@ async function commandCheckEpicPlan(
     encodeArtifact("plan-verdict", artifact),
     actor,
   );
-  await recordIssueState(githubAdapter, issueNumber, "ready-for-human");
+  await recordIssueState(
+    githubAdapter,
+    issueNumber,
+    "ready-for-human",
+    policy.config,
+  );
   return success(
     "Epic plan validated; a human approver runs epic materialize to create its child issues",
     { artifact },
@@ -2559,7 +2635,8 @@ async function claimOperation(
     if (
       !booleanOption(parsed, "dry-run") &&
       prNumber === undefined &&
-      stateFromLabels(issue.labels) === "ready-for-agent"
+      stateFromLabels(issue.labels, policy.config.lifecycle?.statusAliases) ===
+        "ready-for-agent"
     ) {
       await githubAdapter.transitionStatusLabel(
         issueNumber,
@@ -2594,13 +2671,19 @@ async function claimOperation(
           prNumber === undefined &&
           live.length === 0 &&
           ["claimed", "building", "repair"].includes(
-            stateFromLabels(issue.labels),
+            stateFromLabels(
+              issue.labels,
+              policy.config.lifecycle?.statusAliases,
+            ),
           )
         ) {
           await githubAdapter.transitionStatusLabel(
             issueNumber,
             issue.labels,
-            "status:ready-for-agent",
+            statusLabel(
+              "ready-for-agent",
+              policy.config.lifecycle?.statusAliases,
+            ),
           );
         }
         return success("Claim release is already recorded", {
@@ -2656,13 +2739,15 @@ async function claimOperation(
     if (
       prNumber === undefined &&
       readBack.length === 0 &&
-      ["claimed", "building", "repair"].includes(stateFromLabels(issue.labels))
+      ["claimed", "building", "repair"].includes(
+        stateFromLabels(issue.labels, policy.config.lifecycle?.statusAliases),
+      )
     ) {
       await assertPolicyCurrent(githubAdapter, policy);
       await githubAdapter.transitionStatusLabel(
         issueNumber,
         issue.labels,
-        "status:ready-for-agent",
+        statusLabel("ready-for-agent", policy.config.lifecycle?.statusAliases),
       );
     }
     return success("Claim released", { issue: issueNumber, release });
@@ -2789,12 +2874,13 @@ async function claimOperation(
   // a lane, so its next claim needs no lapse to resume the repair.
   if (
     prNumber === undefined &&
-    stateFromLabels(issue.labels) !== "ready-for-agent" &&
+    stateFromLabels(issue.labels, policy.config.lifecycle?.statusAliases) !==
+      "ready-for-agent" &&
     !(
       (claimState.lapsed.length > 0 ||
         linkedEpicChild(comments, policy.config) !== undefined) &&
       ["claimed", "planned", "building", "repair"].includes(
-        stateFromLabels(issue.labels),
+        stateFromLabels(issue.labels, policy.config.lifecycle?.statusAliases),
       )
     ) &&
     live.length === 0
@@ -2942,7 +3028,7 @@ async function assertBuildReady(
   }
   if (
     !["claimed", "planned", "building", "repair", "review"].includes(
-      stateFromLabels(issue.labels),
+      stateFromLabels(issue.labels, policy.config.lifecycle?.statusAliases),
     )
   ) {
     throw new OutcomeError(
@@ -4189,9 +4275,16 @@ async function commandRangeVerifyWrite(
     const issue = await githubAdapter.getIssue(issueNumber);
     if (
       !booleanOption(parsed, "dry-run") &&
-      ["claimed", "building", "repair"].includes(stateFromLabels(issue.labels))
+      ["claimed", "building", "repair"].includes(
+        stateFromLabels(issue.labels, policy.config.lifecycle?.statusAliases),
+      )
     ) {
-      await recordIssueState(githubAdapter, issueNumber, "review");
+      await recordIssueState(
+        githubAdapter,
+        issueNumber,
+        "review",
+        policy.config,
+      );
     }
     return success("Range verification evidence is idempotently recorded", {
       shape: "range",
@@ -4223,7 +4316,7 @@ async function commandRangeVerifyWrite(
     body,
     actor,
   );
-  await recordIssueState(githubAdapter, issueNumber, "review");
+  await recordIssueState(githubAdapter, issueNumber, "review", policy.config);
   return success("Range verification evidence posted", {
     shape: "range",
     issue: issueNumber,
@@ -4355,9 +4448,19 @@ async function commandVerifyWrite(
     const issue = await githubAdapter.getIssue(evidence.issue);
     if (
       !booleanOption(parsed, "dry-run") &&
-      ["claimed", "building", "repair"].includes(stateFromLabels(issue.labels))
+      ["claimed", "building", "repair"].includes(
+        stateFromLabels(
+          issue.labels,
+          scope.policy.config.lifecycle?.statusAliases,
+        ),
+      )
     ) {
-      await recordIssueState(githubAdapter, evidence.issue, "review");
+      await recordIssueState(
+        githubAdapter,
+        evidence.issue,
+        "review",
+        scope.policy.config,
+      );
     }
     return success("Verification evidence is idempotently recorded", {
       pr: prNumber,
@@ -4402,7 +4505,12 @@ async function commandVerifyWrite(
       "Pull request head changed while evidence was posted",
     );
   }
-  await recordIssueState(githubAdapter, evidence.issue, "review");
+  await recordIssueState(
+    githubAdapter,
+    evidence.issue,
+    "review",
+    scope.policy.config,
+  );
   return success("Verification evidence posted", {
     pr: prNumber,
     sha: evidence.sha,
@@ -4589,7 +4697,12 @@ async function commandBuildOpenPr(
   }
   for (const link of assembly?.links ?? []) {
     const child = await ready.github.getIssue(link.issue);
-    if (stateFromLabels(child.labels) === "review") {
+    if (
+      stateFromLabels(
+        child.labels,
+        ready.policy.config.lifecycle?.statusAliases,
+      ) === "review"
+    ) {
       await ready.github.transitionStatusLabel(
         link.issue,
         child.labels,
@@ -5045,7 +5158,12 @@ async function commandRangeReviewPost(
     actor,
   );
   if (parsedVerdict.data.verdict === "request-changes") {
-    await recordIssueState(githubAdapter, scope.issue, "repair");
+    await recordIssueState(
+      githubAdapter,
+      scope.issue,
+      "repair",
+      scope.policy.config,
+    );
   }
   return success("Range verdict posted", {
     shape: "range",
@@ -5297,7 +5415,12 @@ async function commandReviewPost(
     );
   }
   if (parsedVerdict.data.verdict === "request-changes") {
-    await recordIssueState(githubAdapter, verified.build.issue, "repair");
+    await recordIssueState(
+      githubAdapter,
+      verified.build.issue,
+      "repair",
+      scope.policy.config,
+    );
   } else {
     let shipReady = false;
     try {
@@ -5312,6 +5435,7 @@ async function commandReviewPost(
         githubAdapter,
         verified.build.issue,
         "ready-to-ship",
+        scope.policy.config,
       );
   }
   return success("Review verdict posted", {
@@ -5596,7 +5720,11 @@ async function verifyShip(
   }
   const currentBase = await requireCurrentBase(githubAdapter, scope.pr);
   const verified = await verifiedBuild(githubAdapter, scope);
-  await requireActiveIssue(githubAdapter, verified.build.issue);
+  await requireActiveIssue(
+    githubAdapter,
+    verified.build.issue,
+    scope.policy.config,
+  );
   const checks = latestChecks(await githubAdapter.listChecks(scope.pr.headSha));
   const requiredChecks = [
     ...new Set([
@@ -5752,7 +5880,7 @@ async function recordEpicChildrenState(
       config,
     ).at(-1)?.artifact.children ?? [];
   for (const child of children) {
-    await recordIssueState(githubAdapter, child.issue, next);
+    await recordIssueState(githubAdapter, child.issue, next, config);
   }
   return children.map((child) => child.issue);
 }
@@ -5826,7 +5954,12 @@ async function commandShipEnqueue(
         mergeCommitSha: observed.mergeCommitSha,
       });
     }
-    await recordIssueState(githubAdapter, identity.issue, "merged");
+    await recordIssueState(
+      githubAdapter,
+      identity.issue,
+      "merged",
+      policy.config,
+    );
     const children = await recordEpicChildrenState(
       githubAdapter,
       policy.config,
@@ -5862,7 +5995,11 @@ async function commandShipEnqueue(
       "Requested head differs from verified head",
     );
   }
-  await requireActiveIssue(githubAdapter, verified.verified.build.issue);
+  await requireActiveIssue(
+    githubAdapter,
+    verified.verified.build.issue,
+    verified.scope.policy.config,
+  );
   const currentBase = await requireCurrentBase(
     githubAdapter,
     verified.scope.pr,
@@ -5912,6 +6049,7 @@ async function commandShipEnqueue(
     githubAdapter,
     verified.verified.build.issue,
     merged ? "merged" : "merge-queued",
+    verified.scope.policy.config,
   );
   const children = await recordEpicChildrenState(
     githubAdapter,
@@ -6217,7 +6355,10 @@ async function commandStatus(
         : {
             kind: "issue",
             number: resource.number,
-            state: stateFromLabels(resource.labels),
+            state: stateFromLabels(
+              resource.labels,
+              policy.config.lifecycle?.statusAliases,
+            ),
           },
     );
     return success("Pipeline status inspected", {
@@ -6258,7 +6399,10 @@ async function commandStatus(
           }),
     });
   }
-  const state = stateFromLabels(resource.labels);
+  const state = stateFromLabels(
+    resource.labels,
+    policy.config.lifecycle?.statusAliases,
+  );
   return success("Issue status inspected", {
     kind: "issue",
     number: resource.number,
@@ -6438,7 +6582,10 @@ async function routeEpic(
   if (issue.state.toLowerCase() !== "open") {
     return stop(`child #${child} is closed`, { child, ...located });
   }
-  const state = stateFromLabels(issue.labels);
+  const state = stateFromLabels(
+    issue.labels,
+    policy.config.lifecycle?.statusAliases,
+  );
   if (CHILD_BUILD_STATES.includes(state)) {
     return {
       next: "builder",
@@ -6508,8 +6655,11 @@ async function commandOperate(
     const githubAdapter = await github(commandContext);
     const resource = await githubAdapter.getIssueResource(Number(value));
     if (!resource.isPullRequest) {
-      const state = stateFromLabels(resource.labels);
       const policy = await resolveDefaultPolicy(githubAdapter);
+      const state = stateFromLabels(
+        resource.labels,
+        policy.config.lifecycle?.statusAliases,
+      );
       const target: OperationTarget = {
         kind: "issue",
         number: resource.number,
@@ -6706,11 +6856,12 @@ async function commandOperate(
     );
   }
   if (linkedIssue !== undefined) {
-    const reason = inactiveIssueReason(
-      await githubAdapter.getIssue(linkedIssue),
-    );
-    if (reason !== undefined) return answer(null, reason);
+    const issue = await githubAdapter.getIssue(linkedIssue);
+    if (issue.state.toLowerCase() !== "open")
+      return answer(null, "issue is closed");
     const policy = await resolvePullRequestBasePolicy(githubAdapter, live);
+    const reason = inactiveIssueReason(issue, policy.config);
+    if (reason !== undefined) return answer(null, reason);
     spend = await readLaneSpend(githubAdapter, linkedIssue, policy.config);
     if (spendCapReached(spend)) return answer(null, "spend-cap-reached");
     const retryBudget = await readRetryBudget(

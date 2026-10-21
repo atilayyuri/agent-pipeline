@@ -77,8 +77,7 @@ export interface OrchestratorGitHub {
 }
 
 /**
- * A board read needs the adapter; it needs the trusted policy only for the
- * deeper claim read, so `policy` is a thunk the caller invokes at most once.
+ * Policy is resolved lazily for aliases, spend and the deeper claim read.
  */
 export interface BoardAccess {
   adapter: GitHubAdapter;
@@ -207,7 +206,25 @@ export async function commandBoard(
       let resolvedPolicy: TrustedPolicy | undefined;
       const lanes: BoardLane[] = [];
       for (const resource of resources) {
-        const classification = classifyLane(resource.labels);
+        let classification = classifyLane(resource.labels);
+        if (
+          classification.kind === "malformed" &&
+          resource.labels.filter((label) => label.startsWith("status:"))
+            .length === 1
+        ) {
+          try {
+            resolvedPolicy ??= await policy();
+            classification = classifyLane(
+              resource.labels,
+              resolvedPolicy.config.lifecycle?.statusAliases,
+            );
+          } catch (error) {
+            classification = {
+              kind: "malformed",
+              reason: `${classification.reason}; status alias policy unreadable: ${reasonOf(error)}`,
+            };
+          }
+        }
         const lane: BoardLane = {
           number: resource.number,
           title: resource.title,

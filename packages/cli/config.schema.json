@@ -34,6 +34,30 @@
       ],
       "additionalProperties": false
     },
+    "lifecycle": {
+      "type": "object",
+      "properties": {
+        "statusAliases": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 43
+          },
+          "additionalProperties": {
+            "type": "string",
+            "enum": [
+              "needs-triage",
+              "ready-for-human",
+              "ready-for-agent",
+              "planned",
+              "parked"
+            ]
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "commands": {
       "default": {},
       "type": "object",

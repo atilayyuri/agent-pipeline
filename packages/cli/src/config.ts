@@ -6,6 +6,37 @@ import { z } from "zod";
 import { OutcomeError } from "./outcome.js";
 import { CLI_VERSION } from "./version.js";
 import { COPILOT_MIN_AI_CREDITS } from "./runtime-policy.js";
+import { aliasableLifecycleStates, lifecycleStates } from "./lifecycle.js";
+
+const statusAliasesSchema = z
+  .record(
+    z
+      .string()
+      .min(1)
+      .max(43)
+      .refine(
+        (suffix) => suffix.trim() === suffix && !/\p{Cc}/u.test(suffix),
+        "Status alias must be a nonempty label suffix without surrounding whitespace or control characters",
+      )
+      .refine(
+        (suffix) => !(lifecycleStates as readonly string[]).includes(suffix),
+        "Status alias must not equal a canonical lifecycle state",
+      ),
+    z.enum(aliasableLifecycleStates),
+  )
+  .superRefine((aliases, refinement) => {
+    const targets = new Set<string>();
+    for (const [alias, target] of Object.entries(aliases)) {
+      if (targets.has(target)) {
+        refinement.addIssue({
+          code: "custom",
+          path: [alias],
+          message: `Only one status alias may target ${target}`,
+        });
+      }
+      targets.add(target);
+    }
+  });
 
 const commandSchema = z
   .object({
@@ -88,6 +119,10 @@ export const PipelineConfigSchema = z
           .optional(),
       })
       .strict(),
+    lifecycle: z
+      .object({ statusAliases: statusAliasesSchema.optional() })
+      .strict()
+      .optional(),
     commands: z
       .record(z.string().regex(/^[a-z][a-z0-9:-]*$/), commandSchema)
       .default({}),

@@ -1166,6 +1166,8 @@ describe("builder repair findings", () => {
           return result(path.join(root, ".git"));
         if (joined === "rev-parse --show-toplevel") return result(root);
         if (args[0] === "fetch") return result();
+        if (joined === `rev-parse --verify ${baseSha}^{commit}`)
+          return result(baseSha);
         if (joined === "rev-parse HEAD")
           return result(options.localSha ?? headSha);
         if (joined === "branch --show-current") return result("feature");

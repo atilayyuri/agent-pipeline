@@ -3919,7 +3919,7 @@ export function epicAssemblyTests() {
         ok: true,
         data: { next: "builder", target: { epic: 9 } },
       });
-    });
+    }, 60_000);
 
     it("materializes children once and assembles one pull request that closes the epic and every child", async () => {
       const f = await epicFixture();

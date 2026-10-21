@@ -82,6 +82,7 @@ const record = (event) => appendFileSync(${JSON.stringify(log)}, JSON.stringify(
   event, issue, role, cwd:process.cwd(), at:Date.now(), token: process.env.TEST_ROLE_TOKEN,
   runId: process.env.AGENT_PIPELINE_WORKER_RUN_ID,
   scopedNamespace: process.argv.some(value => value.includes('Review only namespace "source"')),
+  namespace: ['general', 'governance', 'source'].find(name => process.argv.some(value => value.includes('Review only namespace "'+name+'"'))),
   preparedFindings: process.argv.some(value => value.includes('"untrustedSummary":"Add a regression test"')),
   ciFindings: process.argv.map(value => {
     const lines = value.split('\\n');
@@ -925,6 +926,75 @@ console.log(JSON.stringify({type:'session.usage_record',data:{totalNanoAiu:20000
       cwd: starts[1]?.cwd,
       role: "reviewer",
     });
+  });
+
+  it("starts separate general and governance workers from computed namespace routes", async () => {
+    const { root, dependencies, calls, log, baseSha } = await fixture();
+    const execute = dependencies.execute;
+    const starts = async () =>
+      (await readFile(log, "utf8"))
+        .trim()
+        .split("\n")
+        .map(
+          (line) =>
+            JSON.parse(line) as {
+              event: string;
+              role: string;
+              namespace?: string;
+              cwd: string;
+              token: string;
+            },
+        )
+        .filter((event) => event.event === "start");
+    dependencies.execute = async (argv, scope) => {
+      if (
+        argv[0] === "operate" &&
+        existsSync(path.join(root, ".git/42-builder"))
+      ) {
+        calls.push({ argv, cwd: scope.cwd, role: scope.role });
+        const reviewed = (await starts()).map((event) => event.namespace);
+        const namespace = ["general", "governance"].find(
+          (name) => !reviewed.includes(name),
+        );
+        return success("route", {
+          target: {
+            kind: "pull-request",
+            number: 142,
+            issue: 42,
+            sha: baseSha,
+            ...(namespace === undefined ? {} : { namespace }),
+          },
+          baseSha,
+          policySha: baseSha,
+          next: namespace === undefined ? null : "reviewer",
+          stop: namespace === undefined ? "merged" : null,
+        });
+      }
+      return execute(argv, scope);
+    };
+    const result = await operateRun(
+      { issues: [42], runtime: "claude" },
+      dependencies,
+    );
+    expect(result.lanes[0]).toMatchObject({ status: "completed", steps: 3 });
+    const workers = await starts();
+    expect(workers.map((event) => event.role)).toEqual([
+      "builder",
+      "reviewer",
+      "reviewer",
+    ]);
+    expect(workers.map((event) => event.namespace)).toEqual([
+      undefined,
+      "general",
+      "governance",
+    ]);
+    expect(workers.map((event) => event.token)).toEqual([
+      "builder",
+      "reviewer",
+      "reviewer",
+    ]);
+    expect(new Set(workers.map((event) => event.cwd)).size).toBe(3);
+    expect(calls.filter((call) => call.argv[0] === "review")).toHaveLength(2);
   });
 
   it("does not start workers or acquire claims in dry-run mode", async () => {
@@ -2117,6 +2187,74 @@ console.log(JSON.stringify({type:'session.usage_record',data:{totalNanoAiu:20000
         .every((call) => call.argv.includes("--pr")),
     ).toBe(true);
   });
+
+  it("uses the computed governance namespace for an unqualified reviewer stage", async () => {
+    const { dependencies, log, baseSha } = await fixture();
+    const execute = dependencies.execute;
+    dependencies.execute = (argv, scope) =>
+      argv[0] === "operate"
+        ? Promise.resolve(
+            success("route", {
+              target: {
+                kind: "pull-request",
+                number: 142,
+                issue: 42,
+                sha: baseSha,
+                namespace: "governance",
+              },
+              next: "reviewer",
+              stop: null,
+              baseSha,
+              policySha: baseSha,
+            }),
+          )
+        : execute(argv, scope);
+    const report = await runAgentStage(
+      { role: "reviewer", pr: 142, runtime: "claude" },
+      dependencies,
+    );
+    expect(report).toMatchObject({
+      execution: "completed",
+      namespace: "governance",
+      workerCount: 1,
+    });
+    const events = (await readFile(log, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { namespace?: string });
+    expect(events.every((event) => event.namespace === "governance")).toBe(
+      true,
+    );
+  });
+
+  it.each(["", "Governance", null, 42])(
+    "refuses a malformed computed reviewer namespace: %j",
+    async (namespace) => {
+      const { dependencies, baseSha } = await fixture();
+      dependencies.execute = () =>
+        Promise.resolve(
+          success("route", {
+            target: {
+              kind: "pull-request",
+              number: 142,
+              issue: 42,
+              sha: baseSha,
+              namespace,
+            },
+            next: "reviewer",
+            stop: null,
+            baseSha,
+            policySha: baseSha,
+          }),
+        );
+      await expect(
+        runAgentStage(
+          { role: "reviewer", pr: 142, runtime: "claude" },
+          dependencies,
+        ),
+      ).rejects.toMatchObject({ outcome: { code: "MALFORMED" } });
+    },
+  );
 
   it("reviews independently without reading or changing a dirty builder checkout", async () => {
     const { dependencies } = await fixture({ review: true });

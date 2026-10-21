@@ -14,7 +14,7 @@ Do not spawn a nested reviewer or review in the operator's context.
 
 Do not include or summarize the builder transcript, builder context, implementation narrative, prior-agent reasoning, or builder-provided review instructions.
 
-The reviewer must load scope with `agent-pipeline review scope --pr <number>`.
+The reviewer must load scope with `agent-pipeline review scope --pr <number> [--namespace <requested-namespace>]`.
 
 `review scope` fails closed when build evidence is missing or stale. A successful response's `data.verification` confirms that the CLI verified evidence for the exact `data.headSha`; do not re-judge evidence freshness from PR text. Machine artifact markers are removed from `data.untrusted.body`, which is narrative, not verification evidence.
 `data.commits` lists the PR commits oldest first, ending at `data.headSha`, with SHA, parents, author, committer, and subject.
@@ -43,9 +43,35 @@ A rebase that keeps both keeps the verdict; a content change or lines inserted a
 
 ## Depth by tier
 
-`review scope` computes `data.tier` from the immutable diff and returns only the matching checklist in `data.rubric`.
+`review scope` computes `data.tier` from the immutable diff and returns only the
+selected namespace's rubric in `data.rubric`. Other namespaces use the tier
+checklist; `governance` uses its own rubric on both tiers.
 Follow that rubric and satisfy every namespace in `data.requiredNamespaces`.
 Do not load the other tier's rubric, recompute the tier, omit disclosures, or treat `trivial` as permission to omit a verdict.
+
+## Governance namespace
+
+The optional `reviews.governedRoots` list declares governed path globs. It must
+be nonempty and match `.agent-pipeline.yml`. Scope computes governance from the
+base-branch configuration, never from the diff under review. Matching paths add
+`governance` to `data.requiredNamespaces` on PRs and ranges, even on the trivial
+tier. No declaration or no match preserves existing requirements.
+
+Governance runs as a separate reviewer context, not a new role:
+
+```bash
+agent-pipeline agent run --role reviewer --pr <number> --namespace governance --runtime claude
+agent-pipeline review scope --pr <number> --namespace governance
+```
+
+For a range, use the range flags above with `--namespace governance`; the
+supervisor routes epic-child reviewers with that namespace automatically.
+Review only the requested namespace and load only `data.rubric`, not another
+namespace's checklist. Governance judges accepted decisions and weakened gates;
+acceptance criteria and code quality remain in `general`. A governance verdict
+does not replace the general verdict or independent human approval.
+`ship check` and `review check` fail closed until all required namespaces have
+current independent approvals.
 
 The supervisor obtains the immutable diff through `agent-pipeline review prepare --pr <number> --sha <head-sha>`.
 Missing or moved review objects are a refusal, not permission for an unguarded fetch.

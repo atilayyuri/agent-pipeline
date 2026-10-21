@@ -165,6 +165,7 @@ interface Route {
   childBase?: string;
   branch?: string;
   range?: RangeTarget;
+  namespace?: string;
   ciBuildRepair: boolean;
   fingerprint: string;
 }
@@ -366,6 +367,19 @@ function decodeRoute(
       ? target.branch
       : undefined;
   const range = decodeRange(target.range);
+  const namespace =
+    target.namespace === undefined ? value.namespace : target.namespace;
+  if (
+    namespace !== undefined &&
+    (value.next !== "reviewer" ||
+      typeof namespace !== "string" ||
+      !/^[a-z][a-z0-9-]{0,62}$/.test(namespace))
+  ) {
+    throw new OutcomeError(
+      "MALFORMED",
+      "Routing returned an invalid review namespace",
+    );
+  }
   const ciBuildRepair =
     object(value.ci) &&
     value.ci.classification === "builder" &&
@@ -434,6 +448,7 @@ function decodeRoute(
     ...(childBase === undefined ? {} : { childBase }),
     ...(branch === undefined ? {} : { branch }),
     ...(range === undefined ? {} : { range }),
+    ...(namespace === undefined ? {} : { namespace }),
     ciBuildRepair,
     fingerprint: JSON.stringify([
       target.kind,
@@ -448,6 +463,7 @@ function decodeRoute(
       policySha,
       value.configDigest,
       ciBuildRepair,
+      ...(namespace === undefined ? [] : [namespace]),
       ...(epic === undefined
         ? []
         : [epic, child, childBase, branch, range ?? null]),
@@ -1510,6 +1526,7 @@ async function runLane(
           source: "runtime",
           aiCredits: unreadable("Runtime usage collection did not complete"),
         };
+        const namespace = options.namespace ?? route.namespace;
         const worker = await runRuntimeWorker(
           {
             ...(options.modelSelection === undefined
@@ -1565,9 +1582,7 @@ async function runLane(
               );
             },
             ...(review === undefined ? {} : { review }),
-            ...(options.namespace === undefined
-              ? {}
-              : { namespace: options.namespace }),
+            ...(namespace === undefined ? {} : { namespace }),
             ...(options.maxAiCredits === undefined
               ? {}
               : { maxAiCredits: options.maxAiCredits }),
@@ -1995,6 +2010,7 @@ export async function runAgentStage(
     );
   }
   const initialRoute = decodeRoute(value, issue, options.role);
+  const namespace = options.namespace ?? initialRoute.namespace;
   if (options.pr !== undefined && initialRoute.pr !== options.pr) {
     throw new OutcomeError(
       "MALFORMED",
@@ -2015,9 +2031,7 @@ export async function runAgentStage(
       timeoutMs: options.timeoutMs ?? 15 * 60_000,
       workerTimeoutMs: options.timeoutMs ?? 15 * 60_000,
       ...(options.pr === undefined ? {} : { routePr: options.pr }),
-      ...(options.namespace === undefined
-        ? {}
-        : { namespace: options.namespace }),
+      ...(namespace === undefined ? {} : { namespace }),
       ...(options.dryRun === undefined ? {} : { dryRun: options.dryRun }),
       ...(options.maxAiCredits === undefined
         ? {}
@@ -2043,9 +2057,7 @@ export async function runAgentStage(
     runtime: options.runtime,
     issue,
     ...(initialRoute.pr === undefined ? {} : { pr: initialRoute.pr }),
-    ...(options.namespace === undefined
-      ? {}
-      : { namespace: options.namespace }),
+    ...(namespace === undefined ? {} : { namespace }),
     execution,
     delivery:
       options.role === "builder" &&

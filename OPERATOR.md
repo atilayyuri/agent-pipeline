@@ -814,11 +814,58 @@ trivialTier:
     - "**/*.sql"
 ```
 
-**A small change still gets a real review** — one reviewer instead of several. Nothing is skipped.
+**A small change still gets a real review** — one tier namespace instead of several,
+plus a separate governance reviewer when governed roots match. Nothing is skipped.
 
 It refuses to call a change small if it touches pipeline config, CI, anything you marked high-risk, or a `neverTrivial` path; if it's over the limits; **or if it couldn't measure the size at all.** That last one matters: if it can't measure, it assumes big. Being wrong in the expensive direction is the safe way to be wrong.
 
 The limits are guesses. Change them once you've seen your real changes — it's config, so no release needed.
+
+### Governance review
+
+Opt in with an optional, nonempty `reviews.governedRoots` list of path globs:
+
+```yaml
+reviews:
+  namespaces:
+    - name: general
+      paths: ["**"]
+      required: true
+  governedRoots:
+    - .agent-pipeline.yml
+    - .decisions/**
+    - plugin/skills/**
+```
+
+The list must match `.agent-pipeline.yml`; `config validate` refuses an empty list
+or one that leaves that file ungoverned. Install a CLI and plugin supporting
+`governedRoots` before enabling it; older CLIs reject unknown adapter keys rather
+than silently bypassing governance.
+
+For pull requests and commit ranges, `review scope` uses the trusted base-branch
+configuration and changed-file inventory to add `governance` to
+`data.requiredNamespaces`. It survives trivial-tier reduction: the trivial
+namespace plus governance are both required. Absent roots or no matching paths
+leave the existing namespace requirements unchanged. Governance does not replace
+ordinary required path coverage or independent human approval.
+
+The supervisor routes each missing namespace to a separate fresh reviewer
+context when governance is required. To run only its pull-request reviewer:
+
+```bash
+agent-pipeline agent run --role reviewer --pr 456 --namespace governance --runtime claude
+```
+
+For an epic child, let `operate run` dispatch its namespace-scoped range reviewer.
+The equivalent scope read uses
+`review scope --issue 12 --branch epic/7 --base BASE_SHA --head HEAD_SHA --namespace governance`.
+Both shapes return the governance rubric in `data.rubric`, not the tier rubric.
+It judges only contradictions with accepted base-branch decisions and weakened
+gates, guards, required checks, role allowlists or fail-closed rules. An unreadable
+corpus or an unpermitted contradiction or weakening is `request-changes`.
+Acceptance criteria and code quality remain the general reviewer's job.
+`ship check` and `review check` refuse a missing current-head or current-range
+governance approval just like any other required namespace.
 
 ---
 

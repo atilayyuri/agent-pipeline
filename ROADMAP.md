@@ -123,9 +123,11 @@ missing labels. Update a copied bootstrap manifest to match before creating
 labels. This is opt-in; existing repositories without aliases are unchanged.
 See [the operator setup](OPERATOR.md#keep-your-repositorys-status-labels).
 
-Onboarding validates an existing adapter before preserving its aliases. An
-invalid adapter, including one without aliases, returns `CONFIG_INVALID` rather
-than a default proposal; correct its errors before running inspection again.
+Onboarding validates an existing adapter before preserving nonempty aliases.
+An invalid alias-bearing adapter returns `CONFIG_INVALID`; correct its errors
+before inspecting again. Without aliases (including an empty map), onboarding
+retains its existing default proposal even for invalid adapters; diagnose those
+separately with `config validate`.
 
 ## A note on pushing workflow files
 

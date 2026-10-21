@@ -50,9 +50,11 @@ Adjust a copied label bootstrap manifest to use the same alias names before
 running it. Repositories without aliases keep the existing label behavior.
 
 `onboard inspect` validates an existing `.agent-pipeline.yml` before carrying
-its mapping into a proposal. An invalid adapter returns `CONFIG_INVALID`, even
-without aliases; correct the reported configuration errors before inspecting
-again. Inspection does not silently replace invalid policy with defaults.
+nonempty aliases into a proposal. An invalid alias-bearing adapter returns
+`CONFIG_INVALID`; correct the reported configuration errors before inspecting
+again. Without aliases (including an empty map), inspection keeps its existing
+default-proposal behavior, even for an invalid adapter. Use `config validate`
+to diagnose those adapters.
 
 ---
 

@@ -9,6 +9,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
+import YAML from "yaml";
 import {
   BuildRecordSchema,
   CiRerunSchema,
@@ -70,6 +71,7 @@ import {
   configToYaml,
   createDefaultConfig,
   loadConfig,
+  parseConfigText,
   pipelineConfigJsonSchema,
   type PipelineConfig,
 } from "./config.js";
@@ -1140,17 +1142,37 @@ async function commandOnboard(
     inspection.projectName as string,
     inspection.repository as string | undefined,
   );
-  let configExists = false;
+  const configPath = path.resolve(commandContext.cwd, ".agent-pipeline.yml");
+  let configText: string | undefined;
   try {
-    await access(path.resolve(commandContext.cwd, ".agent-pipeline.yml"));
-    configExists = true;
+    configText = await readFile(configPath, "utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-  if (configExists) {
-    const existing = await loadConfig(commandContext.cwd);
-    if (existing.config.lifecycle !== undefined)
-      proposedConfig.lifecycle = existing.config.lifecycle;
+  if (configText !== undefined) {
+    // Inspect nodes without validating alias-free adapters, which historically
+    // receive a default proposal even when their existing config is invalid.
+    const document = YAML.parseDocument(configText, {
+      strict: true,
+      uniqueKeys: true,
+    });
+    const configuredLifecycle = YAML.isMap(document.contents)
+      ? document.contents.get("lifecycle", true)
+      : undefined;
+    const lifecycle = YAML.isAlias(configuredLifecycle)
+      ? configuredLifecycle.resolve(document)
+      : configuredLifecycle;
+    if (YAML.isMap(lifecycle) && lifecycle.has("statusAliases")) {
+      const configuredAliases = lifecycle.get("statusAliases", true);
+      const aliases = YAML.isAlias(configuredAliases)
+        ? configuredAliases.resolve(document)
+        : configuredAliases;
+      if (!YAML.isMap(aliases) || aliases.items.length > 0)
+        proposedConfig.lifecycle = parseConfigText(
+          configText,
+          configPath,
+        ).lifecycle;
+    }
   }
   const readFirst = await onboardingReading(commandContext.cwd);
   if (readFirst.length > 0) proposedConfig.readFirst = readFirst;

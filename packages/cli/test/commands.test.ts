@@ -24,6 +24,7 @@ import {
 import {
   configDigest,
   configToYaml,
+  createDefaultConfig,
   type PipelineConfig,
 } from "../src/config.js";
 import { resolveClaimState } from "../src/claims.js";
@@ -989,19 +990,19 @@ describe("repository doctor base enforcement", () => {
 
 describe("status alias setup inspection", () => {
   it.each([
-    undefined,
-    { statusAliases: { ready: "ready-for-agent" as const } },
+    "lifecycle:\n  statusAliases: null\n",
+    "lifecycle:\n  statusAliases: { ready: unknown }\n",
+    "lifecycle:\n  statusAliases: { ready: ready-for-agent }\n",
+    "aliases: &aliases { ready: ready-for-agent }\nlifecycle:\n  statusAliases: *aliases\n",
+    "mapping: &mapping { statusAliases: { ready: ready-for-agent } }\nlifecycle: *mapping\n",
   ])(
     "onboard inspect reports an invalid existing adapter with lifecycle %j",
-    async (lifecycle) => {
+    async (lifecycleYaml) => {
       const root = await workspace("onboard-invalid-adapter");
       directories.push(root);
       await writeFile(
         path.join(root, ".agent-pipeline.yml"),
-        configToYaml(policyConfig({ lifecycle })).replace(
-          "schemaVersion: 1",
-          "schemaVersion: 2",
-        ),
+        `${configToYaml(policyConfig()).replace("schemaVersion: 1", "schemaVersion: 2")}\n${lifecycleYaml}`,
       );
       const runner = new RoutingRunner((request) => {
         const joined = request.args?.join(" ");
@@ -1016,6 +1017,56 @@ describe("status alias setup inspection", () => {
       await expect(
         executeCommand(["onboard", "inspect"], { cwd: root, runner }),
       ).rejects.toMatchObject({ outcome: { code: "CONFIG_INVALID" } });
+    },
+  );
+
+  it.each([
+    ["no lifecycle", ""],
+    ["empty lifecycle", "lifecycle: {}\n"],
+    ["invalid lifecycle without aliases", "lifecycle: false\n"],
+    ["empty aliases", "lifecycle:\n  statusAliases: {}\n"],
+    [
+      "empty aliases through a YAML reference",
+      "empty: &empty {}\nlifecycle:\n  statusAliases: *empty\n",
+    ],
+    [
+      "empty lifecycle through a YAML reference",
+      "empty: &empty {}\nlifecycle: *empty\n",
+    ],
+    ["malformed YAML without aliases", "project: [unfinished\n"],
+  ])(
+    "onboard inspect keeps its default proposal for an invalid adapter with %s",
+    async (_name, lifecycleYaml) => {
+      const root = await workspace("onboard-no-aliases");
+      directories.push(root);
+      await writeFile(
+        path.join(root, ".agent-pipeline.yml"),
+        `${configToYaml(policyConfig()).replace("schemaVersion: 1", "schemaVersion: 2")}\n${lifecycleYaml}`,
+      );
+      const runner = new RoutingRunner((request) => {
+        const joined = request.args?.join(" ");
+        if (joined === "rev-parse --show-toplevel") return result(root);
+        if (joined === "remote get-url origin")
+          return result("https://github.com/owner/repo.git");
+        if (joined === "branch --show-current") return result("main");
+        if (joined === "status --porcelain=v1 --untracked-files=all")
+          return result();
+        throw new Error(`Unexpected request: ${request.command} ${joined}`);
+      });
+      const outcome = await executeCommand(["onboard", "inspect"], {
+        cwd: root,
+        runner,
+      });
+      expect(outcome).toMatchObject({
+        ok: true,
+        code: "OK",
+      });
+      expect(outcome.data).toHaveProperty(
+        "proposedConfig",
+        createDefaultConfig(path.basename(root), "owner/repo"),
+      );
+      expect(outcome.data).not.toHaveProperty("statusLabels");
+      expect(outcome.data).toHaveProperty("proposedAgents");
     },
   );
 

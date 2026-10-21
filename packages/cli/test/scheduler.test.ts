@@ -459,6 +459,44 @@ describe("bounded managed scheduling with real git worktrees and workers", () =>
     expect(updates[0]?.stageId).toBe(updates[1]?.stageId);
   });
 
+  it("preserves a worker's rate-limit stop without another routing read or machinery lap", async () => {
+    const { dependencies, calls } = await fixture();
+    const resetAt = new Date(Date.now() + 300_000).toISOString();
+    const limited = new OutcomeError("RATE_LIMITED", "limited", { resetAt });
+    dependencies.runner = {
+      run: (request) =>
+        request.command === process.execPath
+          ? Promise.reject(limited)
+          : runner.run(request),
+    };
+    const stages: RetryStageUpdate[] = [];
+    dependencies.retryStage = (update) => {
+      stages.push(update);
+      return Promise.resolve();
+    };
+    const outcome = await withRetryReporting(async () =>
+      success(
+        "scheduled",
+        await operateRun({ issues: [1], runtime: "claude" }, dependencies),
+      ),
+    );
+    expect(outcome.data?.lanes[0]).toMatchObject({
+      status: "parked",
+      phase: "waiting",
+      reason: "rate-limited",
+      resetAt,
+      next: null,
+      claimRelease: "OK",
+      error: { code: "RATE_LIMITED" },
+      workers: [{ failure: "RATE_LIMITED" }],
+    });
+    expect(stages.map(({ status }) => status)).toEqual(["running", "stopped"]);
+    expect(stages[1]).toMatchObject({ code: "RATE_LIMITED" });
+    expect(stages[1]?.stageId).toBe(stages[0]?.stageId);
+    expect(calls.filter(({ argv }) => argv[0] === "operate")).toHaveLength(3);
+    expect(outcome.retries).toEqual({ count: 0, attempts: [] });
+  });
+
   it("returns cancelled reports for every lane when already aborted", async () => {
     const { dependencies, calls } = await fixture();
     const operator = new AbortController();

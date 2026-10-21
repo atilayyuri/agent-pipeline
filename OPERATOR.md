@@ -408,7 +408,9 @@ GitHub primary and secondary rate limits return `RATE_LIMITED` (exit 23) with
 the `resetAt` field in `data` from `x-ratelimit-reset` or `retry-after`, or `null` when no
 valid reset is supplied. They never use the 250/500 ms transient retry schedule.
 The supervisor reports a rate-limited lane as `phase: waiting`, with reason
-`rate-limited` and `resetAt`, rather than `needs-operator`. Retry-stage settlement
+`rate-limited` and `resetAt`, rather than `needs-operator`. A worker-reported
+`RATE_LIMITED` stop retains its reset time without another routing read.
+Retry-stage settlement
 and claim release wait until the reported reset plus one second, or one minute
 when no reset is known, for at most 65 minutes per cleanup operation, independently
 of the worker deadline. If cleanup still fails, its failure remains explicit;

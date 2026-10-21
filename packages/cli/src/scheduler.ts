@@ -1702,6 +1702,16 @@ async function runLane(
                 (worker.timedOut ? "worker-timeout" : "worker-failed"))
               : undefined),
         );
+        if (
+          renewalFailure === undefined &&
+          worker.stopReason?.code === "RATE_LIMITED"
+        ) {
+          throw new OutcomeError(
+            "RATE_LIMITED",
+            worker.stopReason.message,
+            worker.stopReason.data,
+          );
+        }
         const after = await readRoute(
           { ...dependencies, execute: originalExecute },
           issue,

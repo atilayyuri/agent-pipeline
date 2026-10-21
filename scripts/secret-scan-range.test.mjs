@@ -366,6 +366,7 @@ process.exit(${exitCode});
       cwd: root,
       env: {
         ...process.env,
+        PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH}`,
         GITHUB_EVENT_NAME: "push",
         GITHUB_EVENT_PATH: eventPath,
         GITLEAKS_BIN: binary,
@@ -375,7 +376,7 @@ process.exit(${exitCode});
       timeout: 30_000,
     });
     if (result.error) throw result.error;
-    assert.equal(result.status, exitCode === 0 ? 0 : 1);
+    assert.equal(result.status, exitCode === 0 ? 0 : 1, result.stderr);
     assert.deepEqual(JSON.parse(readFileSync(argsPath, "utf8")), [
       "git",
       "--redact=100",
@@ -414,6 +415,7 @@ test("CI stops before invoking gitleaks when range resolution fails", (t) => {
       cwd: root,
       env: {
         ...process.env,
+        PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH}`,
         GITHUB_EVENT_NAME: "push",
         GITHUB_EVENT_PATH: eventPath,
         GITLEAKS_BIN: path.join(root, "must-not-run"),
@@ -422,7 +424,7 @@ test("CI stops before invoking gitleaks when range resolution fails", (t) => {
       timeout: 30_000,
     });
     if (result.error) throw result.error;
-    assert.equal(result.status, 1);
+    assert.equal(result.status, 1, result.stderr);
     assert.match(result.stderr, /::error::/);
     assert.doesNotMatch(result.stdout, /Secret scan passed/);
     assert.doesNotMatch(result.stderr, /must-not-run/);

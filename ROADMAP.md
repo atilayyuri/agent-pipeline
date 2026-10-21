@@ -147,6 +147,16 @@ Onboard the target adapter, configure the identities and external protections, a
 
 Changes to operator-visible verbs, flags, labels, roles, skills, limits, or setup steps must update this file, [OPERATOR.md](OPERATOR.md), and [README.md](README.md) together. Builders make those updates; reviewers request changes when they are missing, including in the trivial tier. Required CI checks tracked Markdown link targets and operator/agent repository-path pointers with `pnpm docs:check`, failing closed on empty file inventories.
 
+Full and local validation run `pnpm leaks:check` immediately after `docs:check`
+to reject machine-local macOS, Linux and Windows home paths throughout the tracked
+tree, including code fences. It reports file, line and shape, counts NUL-byte
+binary skips, and fails closed on empty inventories or unreadable tracked files.
+Windows drive letters require a non-letter boundary; scheme- or hostname-prefixed
+macOS home paths retain their macOS classification.
+Exceptions require an exact string, one file and a reason; only the launchd
+placeholder in `docs/operations/managed-runtime.md` is initially exempt.
+See [the scanner rules](scripts/README.md#machine-local-path-checks).
+
 Reordering is a decision, and decisions get recorded. An item moves because something was learned, and the learning goes in `.decisions/` with the move — the way parallel dispatch landed behind epic assembly, and the way the board moved ahead of epic assembly in [ADR 0006](.decisions/0006-burst-correctness-ships-before-burst-throughput.md)'s amendment.
 
 An item is finished when its issue closes. It moves to **Done** with a pointer to what recorded it.

@@ -82,6 +82,7 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | #170 | Governance gate: a computed `governance` review namespace with its own reviewer | Required for diffs under declared governed roots on both tiers and both review shapes; judges only contradiction with accepted decisions and weakened gates. See [ADR 0014](.decisions/0014-governance-is-a-computed-review-namespace-with-its-own-reviewer.md). |
 | #192 | Route stale PR heads to a builder synchronization stage even without a current verdict | Check base freshness before CI/review routing; keep reviewer and shipping `STALE` refusals and the active merge-queue exception. |
 | #200 | Let an approved PR behind the base synchronize from `ready-to-ship` without human retriage | Require a clean published head and guarded sync, reopen `review` before builder changes, and require fresh approval on the published merge head; preserve merge-queue behaviour. |
+| #198 | Persist cancelled stage outcomes and count unfinished stages from lapsed or released claim lanes as machinery failures | Preserve strict v1 retry records, fail closed on live or ambiguous claims, and retain the machinery budget. |
 
 ---
 

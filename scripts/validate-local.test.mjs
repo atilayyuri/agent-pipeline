@@ -193,6 +193,7 @@ test("existing top-level documentation skips only CLI tests, not required static
     commands.map((argv) => argv.slice(1)),
     [
       ["docs:check"],
+      ["leaks:check"],
       ["format:check"],
       ["lint"],
       ["typecheck"],
@@ -368,6 +369,29 @@ test("runs the selected tests and propagates failures without successful evidenc
   );
 });
 
+test("runs whole-tree leak checks after documentation and propagates their failures", () => {
+  for (const files of [["OPERATOR.md"], [unit], ["scripts/check-leaks.mjs"]]) {
+    const commands = [];
+    assert.throws(
+      () =>
+        validateLocal(files, {
+          run: (argv) => {
+            commands.push(argv);
+            if (argv.includes("leaks:check")) {
+              throw new Error("home-path leak");
+            }
+          },
+          plan: (files) => testPlan(files, options),
+        }),
+      /home-path leak/,
+    );
+    assert.deepEqual(commands, [
+      ["pnpm", "docs:check"],
+      ["pnpm", "leaks:check"],
+    ]);
+  }
+});
+
 test("registers every split delivery suite exactly once", () => {
   const directory = new URL("../packages/cli/test/", import.meta.url);
   const file = ts.createSourceFile(
@@ -451,8 +475,14 @@ test("keeps full validation required in CI and shipping while builders use the l
   );
   assert.match(workflow, /needs: \[integrity\]/);
   const full = read("scripts/validate.mjs");
+  assert.match(full, /"docs:check",\s*"leaks:check",/);
+  assert.equal(
+    JSON.parse(read("package.json")).scripts["leaks:check"],
+    "node --test scripts/check-leaks.test.mjs && node scripts/check-leaks.mjs",
+  );
   for (const step of [
     "docs:check",
+    "leaks:check",
     "format:check",
     "lint",
     "typecheck",

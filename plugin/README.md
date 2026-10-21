@@ -20,7 +20,7 @@ The CLI and GitHub are workflow authority; plugin prompts never replace CLI poli
 From any target repository, start Claude Code with:
 
 ```sh
-claude --plugin-dir /Users/U10084849/agent-pipeline/plugin
+claude --plugin-dir <path-to-agent-pipeline>/plugin
 ```
 
 After editing plugin agents, hooks, or metadata, run:
@@ -36,7 +36,7 @@ Use `/reload-plugins --force` if Claude Code reports that the conversation must 
 Inside Claude Code, add the repository root as a local marketplace and install the plugin:
 
 ```text
-/plugin marketplace add /Users/U10084849/agent-pipeline
+/plugin marketplace add <path-to-agent-pipeline>
 /plugin install agent-pipeline@ai-native-pipeline
 ```
 

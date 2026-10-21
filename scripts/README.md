@@ -22,6 +22,38 @@ The scan reports how many such exceptions it encountered.
 Builders must keep operator-facing documentation aligned with behavioral changes, and reviewers must request changes when the required updates are missing.
 This is a semantic review responsibility; successful path checks alone cannot prove the prose is current.
 
+## Machine-local path checks
+
+Run `pnpm leaks:check` for the fixture-repository tests and the
+`scripts/check-leaks.mjs` scanner. Both `pnpm validate` and the changed-files path
+of `pnpm validate:local` run it immediately after `docs:check`.
+The scanner uses `git ls-files -z` to scan the whole tracked tree, regardless of
+file extension or which files changed, including code fences and source code.
+It reports every match as `path:line: <shape>` and exits nonzero on matches.
+
+The shapes are `macOS home path` (the `/Users/` prefix, a username and a trailing
+slash), `Linux home path` (the `/home/` prefix, a username and a trailing slash),
+and `Windows profile path` (a drive letter, `Users`, a username and a trailing
+separator, using forward slashes or backslashes). Escaped backslashes in source
+strings are detected too. A Windows drive path inside a `file:` URL is a Windows
+match, not a macOS match. Drive letters must start at a non-letter boundary;
+a macOS home path after a scheme or hostname keeps its macOS classification.
+Temporary paths are outside this guard's scope.
+
+Files containing a NUL byte are treated as binary and skipped; the summary
+reports their count, including when text matches fail the scan. An empty tracked
+inventory, a failed Git inventory command or an unreadable tracked file fails
+closed. Untracked and ignored files are not scanned.
+
+Exceptions in `scripts/check-leaks.mjs` must specify an exact matched string,
+one exact repository-relative file and a written reason, never directories or
+globs. The only initial exception is the `/Users/` prefix followed by `you/`,
+scoped to `docs/operations/managed-runtime.md` for its deliberate launchd plist
+placeholder. The scanner's summary counts applied exceptions. Test fixtures are
+created beneath the test process's working directory and removed afterward;
+their path examples are assembled at runtime so no extra exceptions are needed.
+The Markdown check's treatment of absolute paths is unchanged.
+
 ## Validation routing and timing
 
 `pnpm validate:local` is the builder adapter command. Run it through
@@ -29,7 +61,8 @@ This is a semantic review responsibility; successful path checks alone cannot pr
 inventory, including through credential-scoped execution. Without the variable,
 it reports a fallback and runs the complete `pnpm validate` for compatibility
 with older installed CLIs; malformed or empty inventories still fail. It always runs
-documentation, format, lint, typecheck, selector regressions and plugin tests.
+documentation, whole-tree home-path checks, format, lint, typecheck, selector
+regressions and plugin tests.
 CLI source/test changes use Vitest's related-test graph, with built-CLI
 integration tests included explicitly for source edits. Documentation-only
 changes need no CLI tests. Deleted or unmapped code, shared fixtures and global

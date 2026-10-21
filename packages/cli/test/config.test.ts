@@ -29,14 +29,14 @@ describe("configuration", () => {
   });
 
   it.each([
-    [],
-    [".decisions/**"],
-    ["!.agent-pipeline.yml"],
-    [""],
-    null,
-    " **",
-    [42],
-  ])("rejects invalid governed roots: %j", (governedRoots) => {
+    { governedRoots: [] },
+    { governedRoots: [".decisions/**"] },
+    { governedRoots: ["!.agent-pipeline.yml"] },
+    { governedRoots: [""] },
+    { governedRoots: null },
+    { governedRoots: " **" },
+    { governedRoots: [42] },
+  ])("rejects invalid governed roots: $governedRoots", ({ governedRoots }) => {
     const config = testConfig();
     expect(() =>
       PipelineConfigSchema.parse({

@@ -13,7 +13,7 @@ import {
 
 const plugin = fileURLToPath(new URL("../", import.meta.url));
 
-test("validator accepts the read-only test-audit skill", () => {
+test("validator accepts the read-only audit skills", () => {
   const result = spawnSync(
     process.execPath,
     [path.join(plugin, "scripts/validate-plugin.mjs")],
@@ -22,41 +22,44 @@ test("validator accepts the read-only test-audit skill", () => {
   assert.equal(result.status, 0, result.stderr);
 });
 
-for (const [label, tools] of [
-  ...["Edit", "Write", "MultiEdit", "NotebookEdit", "Write(**)"].map((tool) => [
-    tool,
-    `allowed-tools: Bash Read Grep Glob ${tool}\n`,
-  ]),
-  ["Write in a YAML list", "allowed-tools:\n  - Bash\n  - Read\n  - Write\n"],
-]) {
-  test(`validator rejects a read-only skill allowing ${label}`, async () => {
-    const directory = await mkdtemp(
-      path.join(os.tmpdir(), "pipeline-read-only-skill-"),
-    );
-    try {
-      const copy = path.join(directory, "plugin");
-      await cp(plugin, copy, { recursive: true });
-      const file = path.join(copy, "skills/test-audit/SKILL.md");
-      const source = await readFile(file, "utf8");
-      assert.match(source, /allowed-tools: Bash Read Grep Glob\n/);
-      await writeFile(
-        file,
-        source.replace("allowed-tools: Bash Read Grep Glob\n", tools),
+for (const skill of ["test-audit", "architecture-audit"]) {
+  for (const [label, tools] of [
+    ...["Edit", "Write", "MultiEdit", "NotebookEdit", "Write(**)"].map(
+      (tool) => [tool, `allowed-tools: Bash Read Grep Glob ${tool}\n`],
+    ),
+    ["Write in a YAML list", "allowed-tools:\n  - Bash\n  - Read\n  - Write\n"],
+  ]) {
+    test(`validator rejects ${skill} allowing ${label}`, async () => {
+      const directory = await mkdtemp(
+        path.join(os.tmpdir(), "pipeline-read-only-skill-"),
       );
-      const result = spawnSync(
-        process.execPath,
-        [path.join(copy, "scripts/validate-plugin.mjs")],
-        { encoding: "utf8", env: { PATH: process.env.PATH } },
-      );
-      assert.equal(result.status, 1, result.stdout);
-      assert.match(
-        result.stderr,
-        /skills\/test-audit\/SKILL\.md: read-only skills must not allow/,
-      );
-    } finally {
-      await rm(directory, { recursive: true });
-    }
-  });
+      try {
+        const copy = path.join(directory, "plugin");
+        await cp(plugin, copy, { recursive: true });
+        const file = path.join(copy, "skills", skill, "SKILL.md");
+        const source = await readFile(file, "utf8");
+        assert.match(source, /allowed-tools: Bash Read Grep Glob\n/);
+        await writeFile(
+          file,
+          source.replace("allowed-tools: Bash Read Grep Glob\n", tools),
+        );
+        const result = spawnSync(
+          process.execPath,
+          [path.join(copy, "scripts/validate-plugin.mjs")],
+          { encoding: "utf8", env: { PATH: process.env.PATH } },
+        );
+        assert.equal(result.status, 1, result.stdout);
+        assert.ok(
+          result.stderr.includes(
+            `skills/${skill}/SKILL.md: read-only skills must not allow`,
+          ),
+          result.stderr,
+        );
+      } finally {
+        await rm(directory, { recursive: true });
+      }
+    });
+  }
 }
 
 test("builder command documentation exactly matches the Bash policy", async () => {

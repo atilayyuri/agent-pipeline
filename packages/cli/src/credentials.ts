@@ -482,9 +482,11 @@ function scopedRequest(
     ...inherited,
     ...selectEnvironment(
       request.env ?? {},
-      githubOperation || gitOperation
+      githubOperation
         ? allowed
-        : [...allowed, ...workerRequestEnvironmentNames],
+        : gitOperation
+          ? [...allowed, "GIT_INDEX_FILE"]
+          : [...allowed, ...workerRequestEnvironmentNames],
       secret.tokenNames,
     ),
   };

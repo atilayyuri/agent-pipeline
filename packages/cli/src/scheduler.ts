@@ -266,6 +266,13 @@ function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function stringPaths(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.every((file: unknown) => typeof file === "string" && file !== "")
+  );
+}
+
 function missing(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
@@ -1414,11 +1421,8 @@ async function runLane(
               synchronized.code === "BLOCKED" &&
               object(restored) &&
               restored.restored === true &&
-              Array.isArray(restored.conflicts) &&
+              stringPaths(restored.conflicts) &&
               restored.conflicts.length > 0 &&
-              restored.conflicts.every(
-                (file) => typeof file === "string" && file !== "",
-              ) &&
               typeof restored.snapshotRef === "string" &&
               /^refs\/agent-pipeline\/sync\/[0-9a-f-]{36}$/.test(
                 restored.snapshotRef,
@@ -1434,15 +1438,9 @@ async function runLane(
               data.issue === scopeIssue &&
               data.kept === true &&
               data.restored === false &&
-              Array.isArray(data.conflicts) &&
+              stringPaths(data.conflicts) &&
               data.conflicts.length > 0 &&
-              data.conflicts.every(
-                (file) => typeof file === "string" && file !== "",
-              ) &&
-              Array.isArray(data.preservedPaths) &&
-              data.preservedPaths.every(
-                (file) => typeof file === "string" && file !== "",
-              ) &&
+              stringPaths(data.preservedPaths) &&
               typeof data.snapshotRef === "string" &&
               /^refs\/agent-pipeline\/sync\/[0-9a-f-]{36}$/.test(
                 data.snapshotRef,

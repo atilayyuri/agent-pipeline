@@ -915,7 +915,13 @@ export class GitAdapter {
     actor: { login: string; id: number },
     scope: SyncWorkScope,
     keepConflicts = false,
-  ) {
+  ): Promise<{
+    sha: string;
+    idempotent: boolean;
+    snapshotRef?: string;
+    preservedPaths?: string[];
+    indexRestored?: boolean;
+  }> {
     const pending = await this.pendingSyncWork(baseSha, expected, scope);
     if (pending !== undefined) throw this.syncConflict(pending);
     if (await this.isClean())
@@ -980,7 +986,13 @@ export class GitAdapter {
     expected: { sha: string; branch: string },
     actor: { login: string; id: number },
     scope: SyncWorkScope,
-  ) {
+  ): Promise<{
+    sha: string;
+    resolved: string[];
+    snapshotRef?: string;
+    preservedPaths?: string[];
+    indexRestored?: boolean;
+  }> {
     const work = await this.pendingSyncWork(baseSha, expected, scope);
     if (work === undefined)
       return await this.completeTrustedBaseMerge(baseSha, expected, actor);

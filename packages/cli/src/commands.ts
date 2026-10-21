@@ -3395,7 +3395,7 @@ async function commandBuildSync(
     } catch (error) {
       if (!(error instanceof OutcomeError) || error.outcome.code !== "BLOCKED")
         throw error;
-      const data = error.outcome.data;
+      const data: unknown = error.outcome.data;
       if (
         typeof data !== "object" ||
         data === null ||

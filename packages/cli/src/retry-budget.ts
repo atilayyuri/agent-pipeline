@@ -273,6 +273,8 @@ export async function readRetryBudget(
       },
     });
   } catch (error) {
+    if (error instanceof OutcomeError && error.outcome.code === "RATE_LIMITED")
+      throw error;
     const failure = failureFromUnknown(error);
     return unreadable(`${failure.code}: ${failure.message}`);
   }

@@ -18,7 +18,7 @@ appendFileSync(
 );
 if (command === "git" && args.join(" ") === "remote get-url origin") {
   process.stdout.write("https://github.com/owner/repo.git\n");
-} else if (command === "gh" && args.join(" ") === "api user") {
+} else if (command === "gh" && args.join(" ") === "api user --include") {
   process.stdout.write(
     JSON.stringify({ login: assigned ? "triager" : "human" }),
   );

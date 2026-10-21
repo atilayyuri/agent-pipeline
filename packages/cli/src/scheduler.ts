@@ -43,6 +43,7 @@ import type { WorkerUsage } from "./usage.js";
 import { absent, unreadable } from "./reading.js";
 import { retryTransient } from "./transient-retry.js";
 import { BuildCiFindingsSchema, type BuildCiFindings } from "./ci-findings.js";
+import { rateLimitFromError, retryRateLimitedCleanup } from "./rate-limit.js";
 
 export const maximumConcurrency = 8;
 const GIT_DIAGNOSTIC_TAIL_CHARACTERS = 2_048;
@@ -118,7 +119,8 @@ export interface LaneReport {
   commit?: { before: string; after: string };
   pullRequest?: { number: number; before?: string; after: string };
   claimRelease?: string;
-  phase?: "needs-operator";
+  phase?: "needs-operator" | "waiting";
+  resetAt?: string | null;
   error?: { code: string; message: string; data?: unknown };
   observed?: {
     next: WorkerRole | null;
@@ -998,7 +1000,7 @@ async function runLane(
   ) => {
     if (activeStage === undefined) return;
     settlingStage = true;
-    await cleanupDependencies.retryStage({
+    const update: RetryStageUpdate = {
       ...activeStage,
       status,
       usage: stageUsage ?? {
@@ -1006,7 +1008,8 @@ async function runLane(
         aiCredits: absent("Stage has no runtime usage record"),
       },
       ...(code === undefined ? {} : { code }),
-    });
+    };
+    await retryRateLimitedCleanup(() => cleanupDependencies.retryStage(update));
     activeStage = undefined;
     stageReserved = false;
     settlingStage = false;
@@ -1030,6 +1033,14 @@ async function runLane(
     ) {
       report.phase = "needs-operator";
     }
+  };
+  const waitForRateLimit = (error: unknown) => {
+    const limit = rateLimitFromError(error);
+    if (limit === undefined) return;
+    report.phase = "waiting";
+    report.reason = "rate-limited";
+    report.resetAt = limit.resetAt;
+    report.next = null;
   };
   try {
     let route =
@@ -1672,8 +1683,9 @@ async function runLane(
           worker.exitCode !== 0 ||
           worker.stopReason !== undefined;
         const machineryFailure =
-          deadline.signal.aborted ||
-          renewalFailure !== undefined ||
+          (renewalFailure !== undefined
+            ? renewalFailure.code !== "RATE_LIMITED"
+            : deadline.signal.aborted) ||
           (renewalFailure === undefined &&
             failed &&
             !worker.cancelled &&
@@ -1690,6 +1702,16 @@ async function runLane(
                 (worker.timedOut ? "worker-timeout" : "worker-failed"))
               : undefined),
         );
+        if (
+          renewalFailure === undefined &&
+          worker.stopReason?.code === "RATE_LIMITED"
+        ) {
+          throw new OutcomeError(
+            "RATE_LIMITED",
+            worker.stopReason.message,
+            worker.stopReason.data,
+          );
+        }
         const after = await readRoute(
           { ...dependencies, execute: originalExecute },
           issue,
@@ -1736,6 +1758,13 @@ async function runLane(
               ? {}
               : { data: renewalFailure.data }),
           };
+          waitForRateLimit(
+            new OutcomeError(
+              renewalFailure.code,
+              renewalFailure.message,
+              renewalFailure.data,
+            ),
+          );
           return report;
         }
         if (failed) {
@@ -1839,9 +1868,11 @@ async function runLane(
       try {
         const failure = failureFromUnknown(error);
         await settleStage(
-          deadline.signal.aborted ||
-            renewalFailure !== undefined ||
-            (!options.signal?.aborted && machineryOutcome(failure))
+          rateLimitFromError(error) === undefined &&
+            renewalFailure?.code !== "RATE_LIMITED" &&
+            (deadline.signal.aborted ||
+              renewalFailure !== undefined ||
+              (!options.signal?.aborted && machineryOutcome(failure)))
             ? "machinery-failed"
             : "stopped",
           failure.code,
@@ -1862,14 +1893,29 @@ async function runLane(
       report.reason = "retry-budget-unreadable";
       report.phase = "needs-operator";
     }
+    if (report.phase !== "needs-operator") {
+      waitForRateLimit(error);
+      if (renewalFailure !== undefined)
+        waitForRateLimit(
+          new OutcomeError(
+            renewalFailure.code,
+            renewalFailure.message,
+            renewalFailure.data,
+          ),
+        );
+    }
   } finally {
     cancelDeadline();
     if (metadata !== undefined) {
       for (const child of childLeases.keys()) {
         try {
-          await originalExecute(
-            childClaimArgs("release", child, metadata.nonce),
-            { cwd: metadata.worktree, role: "builder" },
+          await retryRateLimitedCleanup(async () =>
+            checked(
+              await originalExecute(
+                childClaimArgs("release", child, metadata!.nonce),
+                { cwd: metadata!.worktree, role: "builder" },
+              ),
+            ),
           );
         } catch {
           // The child's claim lapses on its own; the epic claim release below reports.
@@ -1878,16 +1924,21 @@ async function runLane(
     }
     if (lease !== undefined && metadata !== undefined) {
       try {
-        const outcome = await originalExecute(
-          claimArgs("release", lease, metadata.nonce),
-          {
-            cwd: metadata.worktree,
-            role: "builder",
-          },
-        );
+        const outcome = await retryRateLimitedCleanup(async () => {
+          const result = await originalExecute(
+            claimArgs("release", lease!, metadata!.nonce),
+            {
+              cwd: metadata!.worktree,
+              role: "builder",
+            },
+          );
+          if (!result.ok && result.code === "RATE_LIMITED") checked(result);
+          return result;
+        });
         report.claimRelease = outcome.code;
       } catch (error) {
         report.claimRelease = reason(error);
+        if (report.phase !== "needs-operator") waitForRateLimit(error);
       }
     }
     for (const tree of stageWorktrees) {

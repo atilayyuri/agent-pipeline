@@ -377,20 +377,20 @@ describe("credential-aware command dispatch", () => {
         { kind: "external", repository: "owner/spec", commitSha: headSha },
       ]);
       expect(
-        runner.requests.some(
-          (request) =>
-            request.args?.at(-1) ===
+        runner.requests.some((request) =>
+          request.args?.includes(
             `repos/owner/repo/contents/.agent-pipeline.yml?ref=${headSha}`,
+          ),
         ),
       ).toBe(false);
       expect(
         runner.requests.some((request) => request.args?.includes("POST")),
       ).toBe(false);
       expect(
-        runner.requests.filter(
-          (request) =>
-            request.args?.at(-1) ===
+        runner.requests.filter((request) =>
+          request.args?.includes(
             `repos/owner/repo/contents/.agent-pipeline.yml?ref=${baseSha}`,
+          ),
         ),
       ).toHaveLength(1);
     } finally {
@@ -538,24 +538,24 @@ describe("credential-aware command dispatch", () => {
         await chmod(path.join(stage, "reading"), 0o700);
       }
       expect(
-        runner.requests.filter(
-          (request) =>
-            request.args?.at(-1) ===
+        runner.requests.filter((request) =>
+          request.args?.includes(
             `repos/owner/repo/contents/.agent-pipeline.yml?ref=${policySha}`,
+          ),
         ),
       ).toHaveLength(1);
       expect(
-        runner.requests.some(
-          (request) =>
-            request.args?.at(-1) ===
+        runner.requests.some((request) =>
+          request.args?.includes(
             `repos/owner/repo/contents/.agent-pipeline.yml?ref=${role === "builder" ? baseSha : liveSha}`,
+          ),
         ),
       ).toBe(false);
       expect(
-        runner.requests.some(
-          (request) =>
-            request.args?.at(-1) ===
+        runner.requests.some((request) =>
+          request.args?.includes(
             `repos/owner/repo/contents/.agent-pipeline.yml?ref=${headSha}`,
+          ),
         ),
       ).toBe(false);
     },
@@ -1467,7 +1467,9 @@ describe("configured credential expiry reporting", () => {
       },
     });
     expect(
-      runner.requests.filter((request) => request.args?.includes("--include")),
+      runner.requests.filter(
+        (request) => request.args?.join(" ") === "api --include user",
+      ),
     ).toHaveLength(2);
   });
 
@@ -1579,7 +1581,9 @@ describe("configured credential expiry reporting", () => {
       },
     });
     expect(
-      runner.requests.filter((request) => request.args?.includes("--include")),
+      runner.requests.filter(
+        (request) => request.args?.join(" ") === "api --include user",
+      ),
     ).toHaveLength(1);
   });
 

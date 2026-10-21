@@ -3,8 +3,10 @@ import { OutcomeError } from "./outcome.js";
 import type { ProcessRunner } from "./process.js";
 import { retryTransient } from "./transient-retry.js";
 import { CI_STEP_LOG_BYTE_CAP, type CiStepLog } from "./ci-findings.js";
+import { gitHubRateLimit, stripResponseHeaders } from "./rate-limit.js";
 
 export function isTransientGitHubFailure(detail: string): boolean {
+  if (gitHubRateLimit(detail) !== undefined) return false;
   if (
     /\b401\b|\b404\b|bad credentials|authentication failed|permission denied|unauthorized/i.test(
       detail,
@@ -12,7 +14,7 @@ export function isTransientGitHubFailure(detail: string): boolean {
     (/\b403\b|forbidden/i.test(detail) && !/rate limit/i.test(detail))
   )
     return false;
-  return /timeout|timed out|temporar|rate limit|502|503|504|connection reset|connection refused|no such host|network is unreachable|unexpected EOF|broken pipe|error connecting to/i.test(
+  return /timeout|timed out|deadline exceeded|temporar|502|503|504|connection reset|connection refused|no such host|network is unreachable|unexpected EOF|broken pipe|error connecting to/i.test(
     detail,
   );
 }
@@ -263,7 +265,7 @@ export class GitHubAdapter {
       command: "gh",
       githubAuth: true,
       githubRepository: this.repository,
-      args,
+      args: args[0] === "api" ? [...args, "--include"] : args,
       cwd: this.cwd,
       inheritEnv: [
         "PATH",
@@ -290,6 +292,17 @@ export class GitHubAdapter {
     }
     if (result.exitCode !== 0) {
       const detail = result.stderr.trim().slice(0, 2_000);
+      const limit =
+        result.signal === null
+          ? gitHubRateLimit(detail, result.stdout)
+          : undefined;
+      if (limit !== undefined) {
+        throw new OutcomeError(
+          "RATE_LIMITED",
+          "GitHub request was rate limited; wait before trying again",
+          { operation: args[0], detail, ...limit },
+        );
+      }
       const unauthorized = /\b401\b|\b403\b|unauthorized|forbidden/i.test(
         detail,
       );
@@ -309,7 +322,9 @@ export class GitHubAdapter {
         transient,
       );
     }
-    return result.stdout.trim();
+    return (
+      args[0] === "api" ? stripResponseHeaders(result.stdout) : result.stdout
+    ).trim();
   }
 
   private async ghWrite(
@@ -320,6 +335,7 @@ export class GitHubAdapter {
       return await this.ghOnce(args, input);
     } catch (error) {
       if (error instanceof OutcomeError) {
+        if (error.outcome.code === "RATE_LIMITED") throw error;
         throw new OutcomeError(
           "UNKNOWN",
           "GitHub mutation result is unknown and requires read-back",

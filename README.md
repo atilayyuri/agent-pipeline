@@ -27,6 +27,8 @@ The project is inspired by the MIT-licensed [kamp.us fabrika](https://github.com
 - **An opt-in trivial tier**: a small, low-risk diff is reviewed under one namespace instead of several, routed default-deny by a pure function and never by an agent.
 - Renewable lane claims, with a lapsed claim reported as distinct from an unclaimed issue, so an abandoned lane is findable.
 - Durable retry outcomes even when a supervisor cancels a stage or loses its claim. An unfinished stage tied unambiguously to a lapsed or released claim counts against the machinery budget; live or ambiguous stages still fail closed.
+- GitHub primary and secondary rate limits return `RATE_LIMITED` with `resetAt` when available, without sub-second retries. Managed lanes, including worker-reported rate-limit stops, report `waiting`; bounded reset-aware cleanup settles retry records and releases claims before returning. If cleanup remains rate limited, unpersisted stage outcomes and existing retry/spend operator stops stay `needs-operator`.
+- An HTTP 429 status, not a resource number in a request URL, identifies a rate limit. Network timeouts (including `context deadline exceeded`) retain transient read retries and ambiguous-write read-back.
 - GitHub-backed stage AI credits with a repository lane cap (2,000 credits by default), an 80% warning in `status`/`board`, and `spend-cap-reached` parking at 100%. Unknown stage costs stay incomplete, not under budget; optional repository builder/reviewer credit limits apply to Copilot workers unless the flag overrides them. Usage is stored separately from unchanged retry records so older CLIs can still read retry history; spend checks require a spend-aware CLI. See [spend settings](OPERATOR.md#lane-spend-and-worker-limits).
 - Trusted base-branch policy loading rather than pull-request-controlled policy.
 - **A two-tier decision corpus.** Rulings that govern pipeline behaviour live in [`.decisions/`](.decisions/README.md) here and apply to every repository; project-specific choices stay in that project. Recording one is refused to every role agent.
@@ -292,7 +294,7 @@ The installer:
 Override the pinned release or checkout location only when testing a reviewed upgrade:
 
 ```bash
-AGENT_PIPELINE_REF=v0.3.10 \
+AGENT_PIPELINE_REF=v0.3.11 \
 AGENT_PIPELINE_HOME="$HOME/.local/share/agent-pipeline" \
 ~/.dotfiles/install-agent-pipeline.sh
 ```
@@ -305,7 +307,7 @@ Authenticate GitHub and clone the private repository:
 gh auth status
 gh repo clone atilayyuri/agent-pipeline ~/.local/share/agent-pipeline
 cd ~/.local/share/agent-pipeline
-git checkout --detach v0.3.10
+git checkout --detach v0.3.11
 ```
 
 Install and build the pinned source:
@@ -337,8 +339,8 @@ claude plugin list --json \
   | jq '.[] | select(.id == "agent-pipeline@ai-native-pipeline")'
 ```
 
-The expected CLI version for this release is `0.3.10`.
-The plugin record must report version `0.3.10` and `enabled: true`.
+The expected CLI version for this release is `0.3.11`.
+The plugin record must report version `0.3.11` and `enabled: true`.
 The CLI package includes its own documents, decision corpus, plugin, and integration resources, including when installed from a release tarball.
 For role credential setup, bounded execution, and opt-in Copilot/Claude hooks, see [managed runtime operations](docs/operations/managed-runtime.md).
 Installing without those credentials leaves managed execution blocked.

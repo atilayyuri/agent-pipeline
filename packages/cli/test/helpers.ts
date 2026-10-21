@@ -26,7 +26,12 @@ export class RoutingRunner implements ProcessRunner {
   run(request: ProcessRequest): Promise<ProcessResult> {
     const index = this.requests.length;
     this.requests.push(request);
-    return Promise.resolve(this.route(request, index));
+    // Response formatting does not change an API endpoint's fixture route.
+    const routed =
+      request.command === "gh" && request.args?.at(-1) === "--include"
+        ? { ...request, args: request.args.slice(0, -1) }
+        : request;
+    return Promise.resolve(this.route(routed, index));
   }
 }
 

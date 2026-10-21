@@ -251,6 +251,18 @@ function stageEnvironment(stage: RetryStageUpdate) {
 }
 
 describe("GitHub-backed lane retry budgets", () => {
+  it("preserves rate-limit reset evidence instead of reporting unreadable budgets or spend", async () => {
+    const f = fixture();
+    const resetAt = "2026-10-21T13:32:00.000Z";
+    const error = new OutcomeError("RATE_LIMITED", "limited", { resetAt });
+    const adapter = {
+      ...f.adapter,
+      listIssueComments: () => Promise.reject(error),
+    };
+    await expect(readRetryBudget(adapter, 9, f.config)).rejects.toBe(error);
+    await expect(readLaneSpend(adapter, 9, f.config)).rejects.toBe(error);
+  });
+
   it.each(["completed", "machinery-failed", "stopped"] as const)(
     "keeps %s stage records readable by the released strict v1 reader",
     async (status) => {

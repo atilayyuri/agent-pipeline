@@ -1,5 +1,6 @@
 import path from "node:path";
 import { isTransientGitHubFailure } from "./github.js";
+import { gitHubRateLimit, stripResponseHeaders } from "./rate-limit.js";
 import { OutcomeError } from "./outcome.js";
 import { retryTransient } from "./transient-retry.js";
 import type {
@@ -833,7 +834,7 @@ async function validateRoleCredentialOnce(
 ): Promise<string> {
   const result = await withRoleCredentials(runner, credential).run({
     command: "gh",
-    args: ["api", "user"],
+    args: ["api", "user", "--include"],
     githubAuth: true,
     ...(cwd === undefined ? {} : { cwd }),
     inheritEnv: runtimeEnvironmentNames,
@@ -848,6 +849,17 @@ async function validateRoleCredentialOnce(
   }
   if (result.exitCode !== 0 || result.signal !== null) {
     const detail = result.stderr.trim().slice(0, 2_000);
+    const limit =
+      result.signal === null
+        ? gitHubRateLimit(detail, result.stdout)
+        : undefined;
+    if (limit !== undefined) {
+      throw new OutcomeError(
+        "RATE_LIMITED",
+        "GitHub rate limit prevents role identity verification",
+        { detail, ...limit },
+      );
+    }
     if (result.signal === null && isTransientGitHubFailure(detail)) {
       throw new OutcomeError(
         "TRANSIENT",
@@ -863,7 +875,7 @@ async function validateRoleCredentialOnce(
   }
   let identity: unknown;
   try {
-    identity = JSON.parse(result.stdout);
+    identity = JSON.parse(stripResponseHeaders(result.stdout));
   } catch {
     throw new OutcomeError(
       "MALFORMED",

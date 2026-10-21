@@ -219,13 +219,15 @@ describe("required reading snapshots", () => {
     ]);
     expect(
       f.external.requests.filter((request) =>
-        request.args?.at(-1)?.includes("/commits/"),
+        request.args?.some((arg) => arg.includes("/commits/")),
       ),
     ).toHaveLength(1);
     expect(
       f.external.requests
-        .filter((request) => request.args?.at(-1)?.includes("/contents/"))
-        .every((request) => request.args?.at(-1)?.endsWith(specSha)),
+        .filter((request) =>
+          request.args?.some((arg) => arg.includes("/contents/")),
+        )
+        .every((request) => request.args?.some((arg) => arg.endsWith(specSha))),
     ).toBe(true);
     expect(
       f.external.requests.every(
@@ -279,7 +281,7 @@ describe("required reading snapshots", () => {
     );
     const prepared = await f.prepare();
     expect(prepared.readingList.sources[1]!.commitSha).toBe(pinnedSha);
-    expect(f.external.requests[0]!.args?.at(-1)).toBe(
+    expect(f.external.requests[0]!.args).toContain(
       `repos/owner/spec/commits/${pinnedSha}`,
     );
     const changed = structuredClone(prepared.readingList);
@@ -382,7 +384,7 @@ describe("required reading snapshots", () => {
     );
     const github = new GitHubAdapter(runner, "owner/spec", root);
     await github.getFileAtRef("docs/a ?ref=evil#.md", policySha);
-    expect(runner.requests[0]!.args?.at(-1)).toBe(
+    expect(runner.requests[0]!.args).toContain(
       `repos/owner/spec/contents/docs/a%20%3Fref%3Devil%23.md?ref=${policySha}`,
     );
     await expect(

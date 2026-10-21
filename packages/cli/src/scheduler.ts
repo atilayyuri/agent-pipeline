@@ -317,7 +317,11 @@ function checked(outcome: Outcome): unknown {
   return outcome.data;
 }
 
-function decodeRoute(value: unknown, issue: number): Route {
+function decodeRoute(
+  value: unknown,
+  issue: number,
+  requestedRole?: WorkerRole,
+): Route {
   if (!object(value)) {
     throw new OutcomeError("MALFORMED", "Routing returned no state");
   }
@@ -405,6 +409,16 @@ function decodeRoute(value: unknown, issue: number): Route {
       "MALFORMED",
       "Routing omitted a required target or stop reason",
     );
+  }
+  if (
+    (requestedRole === "reviewer" || requestedRole === "shipper") &&
+    value.next === "builder" &&
+    object(value.blocked) &&
+    value.blocked.ok === false &&
+    value.blocked.code === "STALE" &&
+    typeof value.blocked.message === "string"
+  ) {
+    throw new OutcomeError("STALE", value.blocked.message, value.blocked.data);
   }
 
   return {
@@ -911,6 +925,7 @@ async function readRoute(
       ),
     ),
     issue,
+    role,
   );
 }
 
@@ -1973,7 +1988,7 @@ export async function runAgentStage(
       "The PR has no verified issue identity for an isolated role stage",
     );
   }
-  const initialRoute = decodeRoute(value, issue);
+  const initialRoute = decodeRoute(value, issue, options.role);
   if (options.pr !== undefined && initialRoute.pr !== options.pr) {
     throw new OutcomeError(
       "MALFORMED",

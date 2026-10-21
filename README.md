@@ -121,7 +121,7 @@ A failed review or deterministic code failure returns work to repair. An unknown
 
 ### The orchestrator's seat
 
-The stages above are run by role agents. Four more skills are run by the person steering them, and they are the operator's own working surface rather than part of the delivery chain.
+The stages above are run by role agents. Seven more skills are run by the person steering them, and they are the operator's own working surface rather than part of the delivery chain.
 
 | Skill | What you say | What it does |
 | --- | --- | --- |
@@ -129,6 +129,9 @@ The stages above are run by role agents. Four more skills are run by the person 
 | `graduate` | "graduate this", "this is decided, write it up" | Turns one cleared trail into exactly one buildable issue. Refuses while a question is open. |
 | `adr` | "rule on this", "record that decision" | Records a ruling into the decision corpus. |
 | `handoff` | "let's get ready for compaction", "I'm running out of context" | Seals the session onto the issue so a fresh one resumes from the issue number alone. |
+| `test-audit` | "audit these tests", "find low-value tests" | Inspects explicit test files or one test folder without edits or test runs. Presents evidence and files only operator-selected, ready findings after a report dry-run. |
+| `architecture-audit` | "architecture audit", "audit this folder" | Inspects one explicit repository-relative folder through three architectural lenses without edits. Presents source-backed findings and files one issue per explicit operator pick after a report dry-run. |
+| `deslop-comments` | "deslop comments", "audit these comments", "clean up comments" | Audits comments in explicit files or one folder without edits. Uses CUT, COLLAPSE, REHOME, and KEEP verdicts; files only operator-picked comment-only cleanup groups after a report dry-run, with unhoused reasons routed to `adr` first. |
 
 The shape of a working session is **fog → `grilling` → `graduate` → issue → delegate → walk away**: heavily involved at the front, absent in the middle, present again only at release.
 
@@ -183,6 +186,8 @@ Suppose issue `#123` requests an API endpoint and React screen.
 7. An external deployment system executes deployment, and the CLI reconciles its evidence and production authorization without deploying anything itself.
 
 If another commit is pushed at step 5 or 6, the old evidence and verdicts become stale and cannot authorize the new code.
+
+If the base branch advances, `operate next-state` routes an unqueued stale PR to a builder `build sync` stage before CI or review routing, even with no verdict on its head. `agent run --role builder --issue <number>` can perform that stage; an explicitly requested reviewer stage and `ship check` still refuse the stale head with `STALE`. The existing active merge-queue exception is unchanged.
 
 If `build sync` reports a conflict and confirms a clean restoration, the builder retries once with `--keep-conflicts`, resolves only the reported conflicted files while preserving both changes, and completes the merge with `--continue`. It then prepares the new head and reruns required verification without reusing old evidence. A resolution that would expand the issue's scope or alter the base change's behaviour stops for the operator instead; raw Git merge, rebase, and force push are never permitted.
 
@@ -521,6 +526,9 @@ The operator's own skills are usually reached by saying what you want rather tha
 /agent-pipeline:graduate
 /agent-pipeline:adr
 /agent-pipeline:handoff 123
+/agent-pipeline:test-audit <test files or one test folder>
+/agent-pipeline:architecture-audit <one repository-relative folder>
+/agent-pipeline:deslop-comments <files or one repository-relative folder>
 /agent-pipeline:orchestrate 12 34 56
 ```
 

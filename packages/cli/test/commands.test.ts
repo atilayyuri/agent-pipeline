@@ -592,6 +592,7 @@ describe("shipping against the current base", () => {
       rules?: unknown[];
       rulesResponse?: ReturnType<typeof result>;
       config?: PipelineConfig;
+      queued?: boolean;
     } = {},
   ) {
     const root = await workspace("ship-current-base");
@@ -600,6 +601,26 @@ describe("shipping against the current base", () => {
     const liveBase = options.liveBase ?? advancedBase;
     const runner = new RoutingRunner(async (request) => {
       const joined = request.args?.join(" ");
+      if (
+        options.queued === false &&
+        request.args?.[1] === "graphql" &&
+        request.args.some((argument) => argument.includes("mergeQueueEntry"))
+      ) {
+        return result(
+          JSON.stringify({
+            data: { repository: { pullRequest: { mergeQueueEntry: null } } },
+          }),
+        );
+      }
+      if (
+        joined ===
+        "api --paginate --slurp repos/owner/repo/pulls?state=all&per_page=100"
+      )
+        return result(
+          JSON.stringify([
+            [prJson(encodeArtifact("build-record", built.build))],
+          ]),
+        );
       if (joined === "api repos/owner/repo/commits/main")
         return result(JSON.stringify({ sha: liveBase }));
       if (joined === comparePath(liveBase))
@@ -616,6 +637,98 @@ describe("shipping against the current base", () => {
     });
     return { ...built, runner, root };
   }
+
+  it.each([false, true])(
+    "routes a green PR behind main to builder sync with a current verdict: %s",
+    async (hasVerdict) => {
+      const f = await fixture({ queued: false });
+      if (!hasVerdict) f.comments.splice(2, 1);
+      const routed = await executeCommand(
+        ["operate", "next-state", "--pr", "7"],
+        { cwd: f.root, runner: f.runner },
+      );
+      expect(routed).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: {
+          next: "builder",
+          stop: null,
+          blocked: {
+            code: "STALE",
+            data: { sha: headSha, baseSha: advancedBase },
+          },
+        },
+      });
+      expect(routed).toHaveProperty(
+        "data.reason",
+        expect.stringContaining("build sync"),
+      );
+      expect(
+        f.runner.requests.some((request) =>
+          request.args?.some((argument) => argument.includes("/check-runs")),
+        ),
+      ).toBe(false);
+    },
+  );
+
+  it.each([false, true])(
+    "preserves effective merge-queue routing with a current verdict: %s",
+    async (hasVerdict) => {
+      const f = await fixture({
+        queued: false,
+        rules: [{ type: "merge_queue" }, checksRule],
+      });
+      if (!hasVerdict) f.comments.splice(2, 1);
+      expect(
+        await executeCommand(["operate", "next-state", "--pr", "7"], {
+          cwd: f.root,
+          runner: f.runner,
+        }),
+      ).toMatchObject({
+        ok: true,
+        data: { next: hasVerdict ? "shipper" : "reviewer", stop: null },
+      });
+    },
+  );
+
+  it("routes builder sync if the base advances after the initial freshness check", async () => {
+    const f = await fixture({
+      queued: false,
+      liveBase: baseSha,
+      mergeBase: baseSha,
+    });
+    f.comments.splice(2, 1);
+    let baseReads = 0;
+    const runner = new RoutingRunner(async (request) => {
+      const joined = request.args?.join(" ");
+      if (joined === "api repos/owner/repo/commits/main") {
+        baseReads += 1;
+        return result(
+          JSON.stringify({ sha: baseReads === 1 ? baseSha : advancedBase }),
+        );
+      }
+      if (joined === comparePath(advancedBase))
+        return result(JSON.stringify({ merge_base_commit: { sha: baseSha } }));
+      return await f.runner.run(request);
+    });
+    const routed = await executeCommand(
+      ["operate", "next-state", "--pr", "7"],
+      { cwd: f.root, runner },
+    );
+    expect(routed).toMatchObject({
+      ok: true,
+      data: {
+        next: "builder",
+        stop: null,
+        blocked: { code: "STALE", data: { baseSha: advancedBase } },
+      },
+    });
+    expect(routed).toHaveProperty(
+      "data.reason",
+      expect.stringContaining("build sync"),
+    );
+    expect(baseReads).toBe(2);
+  });
 
   it.each([baseSha, advancedBase])(
     "refuses green CI and review when live base %s is not an ancestor, even with a recorded PR base",

@@ -122,6 +122,10 @@ missing labels. Update a copied bootstrap manifest to match before creating
 labels. This is opt-in; existing repositories without aliases are unchanged.
 See [the operator setup](OPERATOR.md#keep-your-repositorys-status-labels).
 
+Onboarding validates an existing adapter before preserving its aliases. An
+invalid adapter, including one without aliases, returns `CONFIG_INVALID` rather
+than a default proposal; correct its errors before running inspection again.
+
 ## A note on pushing workflow files
 
 The OAuth token `gh` holds lacks `workflow` scope, so an HTTPS push that touches

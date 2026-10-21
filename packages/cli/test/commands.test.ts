@@ -989,6 +989,37 @@ describe("repository doctor base enforcement", () => {
 
 describe("status alias setup inspection", () => {
   it.each([
+    undefined,
+    { statusAliases: { ready: "ready-for-agent" as const } },
+  ])(
+    "onboard inspect reports an invalid existing adapter with lifecycle %j",
+    async (lifecycle) => {
+      const root = await workspace("onboard-invalid-adapter");
+      directories.push(root);
+      await writeFile(
+        path.join(root, ".agent-pipeline.yml"),
+        configToYaml(policyConfig({ lifecycle })).replace(
+          "schemaVersion: 1",
+          "schemaVersion: 2",
+        ),
+      );
+      const runner = new RoutingRunner((request) => {
+        const joined = request.args?.join(" ");
+        if (joined === "rev-parse --show-toplevel") return result(root);
+        if (joined === "remote get-url origin")
+          return result("https://github.com/owner/repo.git");
+        if (joined === "branch --show-current") return result("main");
+        if (joined === "status --porcelain=v1 --untracked-files=all")
+          return result();
+        throw new Error(`Unexpected request: ${request.command} ${joined}`);
+      });
+      await expect(
+        executeCommand(["onboard", "inspect"], { cwd: root, runner }),
+      ).rejects.toMatchObject({ outcome: { code: "CONFIG_INVALID" } });
+    },
+  );
+
+  it.each([
     "    ready: unknown\n",
     "    ready-for-agent: parked\n",
     "    first: parked\n    second: parked\n",
@@ -1133,10 +1164,14 @@ describe("builder repair findings", () => {
           return result();
         if (joined === "rev-parse --absolute-git-dir")
           return result(path.join(root, ".git"));
+        if (joined === "rev-parse --show-toplevel") return result(root);
+        if (args[0] === "fetch") return result();
         if (joined === "rev-parse HEAD")
           return result(options.localSha ?? headSha);
         if (joined === "branch --show-current") return result("feature");
       }
+      if (request.command === "gh" && joined === "api user")
+        return result(JSON.stringify({ login: "builder", id: 25 }));
       if (
         joined ===
           "api --paginate --slurp repos/owner/repo/issues/7/comments?per_page=100" &&
@@ -1160,11 +1195,11 @@ describe("builder repair findings", () => {
       runner,
       clock: { now: () => new Date("2026-08-19T09:59:59.000Z") },
     };
-    const prepare = () =>
+    const build = (action: "prepare" | "sync") =>
       executeCommand(
         [
           "build",
-          "prepare",
+          action,
           "--issue",
           "9",
           "--pr",
@@ -1194,17 +1229,29 @@ describe("builder repair findings", () => {
         environment,
       );
     };
-    return { ...fixture, options, config, prepare, write };
+    return {
+      ...fixture,
+      options,
+      config,
+      prepare: () => build("prepare"),
+      sync: () => build("sync"),
+      write,
+    };
   }
 
   it.each(["status:planned", "status:scheduled"])(
-    "prepares a builder from %s with a configured planned alias",
+    "prepares and synchronizes a builder from %s with a configured planned alias",
     async (label) => {
       const f = await repairFixture(
         { lifecycle: { statusAliases: { scheduled: "planned" } } },
         label,
       );
       expect(await f.prepare()).toMatchObject({ ok: true, code: "OK" });
+      expect(await f.sync()).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: { sha: headSha, idempotent: true },
+      });
     },
   );
 

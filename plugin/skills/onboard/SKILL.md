@@ -20,6 +20,10 @@ Do not propose creating canonical labels for aliased states or relabel existing
 issues. Before using a copied bootstrap manifest, replace those canonical names
 with the aliases. Inspection does not create labels.
 
+Inspection validates any existing `.agent-pipeline.yml`, even without aliases.
+An invalid adapter returns `CONFIG_INVALID`, not a default proposal. Report the
+configuration errors for correction before inspecting again; do not bypass them.
+
 `config validate` permits one alias per target among `needs-triage`,
 `ready-for-human`, `ready-for-agent`, `planned` and `parked`. It refuses canonical
 state names as keys, unknown targets, duplicate targets and aliases for

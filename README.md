@@ -391,6 +391,10 @@ for aliased states. No aliases means unchanged label behavior. See
 [status label compatibility](OPERATOR.md#keep-your-repositorys-status-labels)
 for allowed targets and setup details.
 
+`onboard inspect` validates any existing adapter, with or without aliases.
+Invalid configuration returns `CONFIG_INVALID` instead of a default proposal;
+correct the reported errors before retrying.
+
 Validate the adapter and local repository:
 
 ```bash

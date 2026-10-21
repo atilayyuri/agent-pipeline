@@ -3545,7 +3545,12 @@ async function commandBuildSync(
       "Dirty managed worktrees can resume synchronization only when they already contain the trusted base",
     );
   }
-  if (stateFromLabels(checked.issue.labels) === "ready-to-ship") {
+  if (
+    stateFromLabels(
+      checked.issue.labels,
+      checked.policy.config.lifecycle?.statusAliases,
+    ) === "ready-to-ship"
+  ) {
     if (checkedRepair?.state !== "at-pr-head") {
       throw new OutcomeError(
         "BLOCKED",

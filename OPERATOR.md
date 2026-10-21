@@ -349,9 +349,14 @@ retryBudgets:
 `status <n>` reports both used counts and limits. `operate next-state` stops at
 `repair-budget-spent` or `machinery-budget-spent`; the supervisor parks the lane
 as `needs-operator` without launching another worker. Unreadable history or an
-interrupted stage with no durable terminal outcome stops at
-`retry-budget-unreadable`, never at an assumed zero. A stage reservation is
-written before launching the runtime, then completed on GitHub.
+interrupted stage whose claim is still live or cannot be tied unambiguously to
+a claim stops at `retry-budget-unreadable`, never at an assumed zero. A stage
+reservation is written before launching the runtime, then completed on GitHub,
+including when the supervisor cancels or fails the stage after claim loss.
+If an unfinished reservation belongs to a proven lapsed or released claim lane,
+readers count it as a failed machinery lap without rewriting the original
+record. A claim-renewal failure also spends one machinery lap; restarting does
+not require a human reset unless a budget is exhausted or history is unreadable.
 
 Only a configured human approver can reset both counters, with an audit reason:
 

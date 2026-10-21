@@ -4,7 +4,8 @@ import {
   RetryStageSchema,
   type RetryStage,
 } from "./artifacts.js";
-import type { PipelineConfig } from "./config.js";
+import { resolveClaimState, type ClaimState } from "./claims.js";
+import { configDigest, type PipelineConfig } from "./config.js";
 import type {
   GitHubAdapter,
   GitHubComment,
@@ -94,6 +95,27 @@ function latestRetryReset(
   return reset;
 }
 
+function abandonedStage(stage: RetryStage, claims: ClaimState): boolean {
+  const started = Date.parse(stage.createdAt);
+  const candidates = [
+    ...claims.live,
+    ...claims.lapsed,
+    ...claims.released.filter(
+      (claim) => started <= Date.parse(claim.releasedAt),
+    ),
+  ].filter(
+    (claim) =>
+      (stage.role !== "builder" || claim.actor === stage.actor) &&
+      Date.parse(claim.createdAt) <= started &&
+      started < Date.parse(claim.expiresAt),
+  );
+  // V1 stages have no lane nonce. Only an unambiguous acquisition window
+  // can tie an interrupted stage to a claim without changing the wire format.
+  if (candidates.length !== 1) return false;
+  const claim = candidates[0]!;
+  return !claims.live.some((live) => live.laneNonce === claim.laneNonce);
+}
+
 export async function readRetryBudget(
   adapter: Pick<GitHubAdapter, "listIssueComments" | "listPullRequests">,
   issue: number,
@@ -101,6 +123,7 @@ export async function readRetryBudget(
   cached: {
     comments?: readonly GitHubComment[];
     pullRequests?: readonly GitHubPullRequest[];
+    now?: Date;
   } = {},
 ): Promise<Reading<RetryBudget>> {
   try {
@@ -124,6 +147,7 @@ export async function readRetryBudget(
     const afterReset = (comment: GitHubComment) =>
       reset === undefined || compareComments(comment, reset) > 0;
     const stages = new Map<string, RetryStage>();
+    let claims: ClaimState | undefined;
     for (const comment of comments) {
       if (
         !Object.values(config.roles).some((actors) =>
@@ -145,13 +169,29 @@ export async function readRetryBudget(
         throw new OutcomeError("CONFLICT", "Duplicate retry stage records");
       }
       if (stage.status === "running") {
-        throw new OutcomeError(
-          "UNKNOWN",
-          "A stage has no durable terminal outcome",
-          {
-            stageId: stage.stageId,
-          },
+        // Claim provenance is checked by canonical config digest, not base SHA.
+        claims ??= resolveClaimState(
+          comments,
+          root,
+          config,
+          "",
+          configDigest(config),
+          cached.now ?? new Date(),
         );
+        if (!abandonedStage(stage, claims)) {
+          throw new OutcomeError(
+            "UNKNOWN",
+            "A stage has no durable terminal outcome",
+            {
+              stageId: stage.stageId,
+            },
+          );
+        }
+        stages.set(stage.stageId, {
+          ...stage,
+          status: "machinery-failed",
+        });
+        continue;
       }
       stages.set(stage.stageId, stage);
     }
@@ -318,6 +358,7 @@ export async function recordRetryStage(
   if (update.status === "running") {
     const budget = await readRetryBudget(adapter, update.issue, config, {
       comments,
+      now,
     });
     const stop = retryBudgetStop(budget);
     if (stop !== undefined)

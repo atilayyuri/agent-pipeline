@@ -68,7 +68,7 @@ if (args[0] === "api" && args[1] === "graphql") {
             nodes: [],
             pageInfo: { hasNextPage: false, endCursor: null },
           },
-          mergeQueueEntry: null,
+          mergeQueueEntry: state.mergeQueueEntry ?? null,
         },
       },
     },
@@ -244,6 +244,8 @@ else if (endpoint?.startsWith("repos/owner/repo/compare/")) {
   ]);
 } else if (endpoint?.includes("/pulls?")) {
   emit([Object.values(state.prs).map(prJson)]);
+} else if (endpoint?.includes("/rules/branches/")) {
+  emit([state.branchRules ?? []]);
 } else if (/\/pulls\/\d+$/.test(endpoint ?? "")) {
   emit(prJson(state.prs[endpoint.split("/").at(-1)]));
 } else if (endpoint?.includes("/deployments?")) {

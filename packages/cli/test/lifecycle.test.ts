@@ -10,6 +10,7 @@ import {
 describe("lifecycle", () => {
   it("allows only explicit transitions", () => {
     expect(allowedTransitions("ready-for-agent")).toContain("claimed");
+    expect(allowedTransitions("ready-to-ship")).toContain("review");
     expect(() => assertTransition("ready-for-agent", "merged")).toThrow(
       /not allowed/,
     );

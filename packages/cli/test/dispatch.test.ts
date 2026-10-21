@@ -1430,7 +1430,9 @@ describe("configured credential expiry reporting", () => {
       },
     });
     expect(
-      runner.requests.filter((request) => request.args?.includes("--include")),
+      runner.requests.filter(
+        (request) => request.args?.join(" ") === "api --include user",
+      ),
     ).toHaveLength(2);
   });
 
@@ -1542,7 +1544,9 @@ describe("configured credential expiry reporting", () => {
       },
     });
     expect(
-      runner.requests.filter((request) => request.args?.includes("--include")),
+      runner.requests.filter(
+        (request) => request.args?.join(" ") === "api --include user",
+      ),
     ).toHaveLength(1);
   });
 

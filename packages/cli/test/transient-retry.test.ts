@@ -9,7 +9,7 @@ describe("bounded transient retries", () => {
   it.each([
     "TLS handshake timeout",
     "connection reset",
-    "HTTP 403: API rate limit exceeded",
+    "HTTP 503: service unavailable",
   ])("retries a GitHub read twice after %s", async (detail) => {
     const runner = new FakeProcessRunner([
       result("", 1, detail),
@@ -56,6 +56,30 @@ describe("bounded transient retries", () => {
       ),
     ).rejects.toMatchObject({
       outcome: { code: "TRANSIENT", retryable: true, retries: { count: 2 } },
+    });
+
+    it.each([
+      "HTTP 403: API rate limit exceeded",
+      "HTTP 403: secondary rate limit exceeded",
+      "HTTP 429: too many requests",
+    ])("does not use transient retries for %s", async (detail) => {
+      const runner = new FakeProcessRunner([result("", 1, detail)]);
+      await expect(
+        withRetryReporting(async () =>
+          success(
+            "read",
+            await new GitHubAdapter(runner, "owner/repo", ".").currentActor(),
+          ),
+        ),
+      ).rejects.toMatchObject({
+        outcome: {
+          code: "RATE_LIMITED",
+          retryable: false,
+          data: { resetAt: null },
+          retries: { count: 0 },
+        },
+      });
+      expect(runner.requests).toHaveLength(1);
     });
     expect(runner.requests).toHaveLength(3);
   });

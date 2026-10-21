@@ -23,6 +23,7 @@ describe("GitHub adapter contracts", () => {
       "--paginate",
       "--slurp",
       "repos/owner/repo/labels?per_page=100",
+      "--include",
     ]);
   });
 
@@ -56,6 +57,7 @@ describe("GitHub adapter contracts", () => {
       expect(runner.requests[0]?.args).toEqual([
         "api",
         `repos/owner/repo/compare/${"b".repeat(40)}...${"a".repeat(40)}?per_page=1`,
+        "--include",
       ]);
     },
   );
@@ -102,6 +104,7 @@ describe("GitHub adapter contracts", () => {
       "--paginate",
       "--slurp",
       "repos/owner/repo/rules/branches/release%2Fnext?per_page=100",
+      "--include",
     ]);
   });
 
@@ -131,6 +134,7 @@ describe("GitHub adapter contracts", () => {
     expect(runner.requests[0]?.args).toEqual([
       "api",
       "repos/owner/repo/pulls/9",
+      "--include",
     ]);
   });
 

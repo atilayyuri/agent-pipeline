@@ -812,6 +812,13 @@ async function dispatchCommandOnce(
           },
           await schedulerDependencies(role as WorkerRole),
         );
+        if (report.observation.phase === "waiting") {
+          return new OutcomeError(
+            "RATE_LIMITED",
+            "Role stage is waiting for the GitHub rate limit to reset; delivery is not asserted",
+            { ...report, resetAt: report.observation.resetAt },
+          ).outcome;
+        }
         if (report.execution === "failed" || laneFailed(report.observation)) {
           return new OutcomeError(
             report.observation.error?.code === "OUTPUT_LIMIT"

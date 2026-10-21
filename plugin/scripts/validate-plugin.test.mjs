@@ -117,10 +117,11 @@ test("builder fails closed on older CLIs without CI diagnostics support", async 
   );
   assert.match(
     brief,
-    /If both are missing, do not infer `empty`: read `agent-pipeline build --help` before attempting a separate CI read\./,
+    /If both are missing, do not infer `empty`: read the build command inventory with `agent-pipeline build prepare --help` before attempting a separate CI read\./,
   );
   assert.equal(
-    evaluatePipelineArguments(["build", "--help"], "builder", {}).allowed,
+    evaluatePipelineArguments(["build", "prepare", "--help"], "builder", {})
+      .allowed,
     true,
   );
   assert.match(

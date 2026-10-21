@@ -86,6 +86,7 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | #200 | Let an approved PR behind the base synchronize from `ready-to-ship` without human retriage | Require a clean published head and guarded sync, reopen `review` before builder changes, and require fresh approval on the published merge head; preserve merge-queue behaviour. |
 | #198 | Persist cancelled stage outcomes and count unfinished stages from lapsed or released claim lanes as machinery failures | Preserve strict v1 retry records, fail closed on live or ambiguous claims, and retain the machinery budget. |
 | #190 | Preserve in-flight builder edits when the trusted base advances | Scoped commits and managed dirty continuations synchronize through Git-owned snapshots with temporary indexes restricted to local snapshot operations; conflicts route to a builder in the same worktree, and publication still requires a trusted-base descendant and fresh evidence. |
+| #176 | Scan pull-request, merge-group and main-push commits with pinned, checksum-verified gitleaks | Read-only `Secret scan` job with redacted findings, tested fail-closed ranges and required aggregation. Local/full validation run `pnpm test:secret-scan`; no allowlist without full-history findings. The throwaway-PR check and any ruleset changes remain operator acts. |
 
 ---
 

@@ -149,6 +149,7 @@ export function validateLocal(
     : [
         ["pnpm", "docs:check"],
         ["pnpm", "leaks:check"],
+        ["pnpm", "test:secret-scan"],
         ["pnpm", "format:check"],
         ["pnpm", "lint"],
         ["pnpm", "typecheck"],

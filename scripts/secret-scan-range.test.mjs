@@ -8,7 +8,6 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
@@ -35,8 +34,6 @@ function fixture(t) {
   const root = mkdtempSync(path.join(workspace, "secret-scan-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(path.join(root, "package.json"), '{"type":"commonjs"}\n');
-  mkdirSync(path.join(root, "runtime"));
-  symlinkSync(process.execPath, path.join(root, "runtime/node"));
   const git = (...args) =>
     execFileSync(
       "git",
@@ -344,6 +341,30 @@ test("a checksum verification failure stops installation before extraction or pu
   assert.equal(existsSync(githubEnv), false);
 });
 
+function runScan(root, eventPath, binary, env = {}) {
+  const run = workflow.jobs["secret-scan"].steps.find(
+    (step) => step.name === "Scan the event commit range",
+  ).run;
+  // Bind Node to the test runner rather than relying on the host shell's PATH.
+  return spawnSync(
+    "bash",
+    ["-c", `node() { "$TEST_NODE_BIN" "$@"; }\n${run}`],
+    {
+      cwd: root,
+      env: {
+        ...process.env,
+        TEST_NODE_BIN: process.execPath,
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_EVENT_PATH: eventPath,
+        GITLEAKS_BIN: binary,
+        ...env,
+      },
+      encoding: "utf8",
+      timeout: 30_000,
+    },
+  );
+}
+
 for (const exitCode of [0, 42, 1, 2, 127, 137]) {
   test(`CI scan handles gitleaks exit ${exitCode} without accepting failures`, (t) => {
     const { root, base, head } = fixture(t);
@@ -362,21 +383,8 @@ process.exit(${exitCode});
 `,
     );
     chmodSync(binary, 0o755);
-    const run = workflow.jobs["secret-scan"].steps.find(
-      (step) => step.name === "Scan the event commit range",
-    ).run;
-    const result = spawnSync("bash", ["-c", run], {
-      cwd: root,
-      env: {
-        ...process.env,
-        PATH: `${path.join(root, "runtime")}${path.delimiter}${process.env.PATH}`,
-        GITHUB_EVENT_NAME: "push",
-        GITHUB_EVENT_PATH: eventPath,
-        GITLEAKS_BIN: binary,
-        TEST_ARGS_PATH: argsPath,
-      },
-      encoding: "utf8",
-      timeout: 30_000,
+    const result = runScan(root, eventPath, binary, {
+      TEST_ARGS_PATH: argsPath,
     });
     if (result.error) throw result.error;
     assert.equal(result.status, exitCode === 0 ? 0 : 1, result.stderr);
@@ -409,23 +417,9 @@ test("CI stops before invoking gitleaks when range resolution fails", (t) => {
   mkdirSync(path.join(root, "scripts"));
   copyFileSync(scanner, path.join(root, "scripts/secret-scan-range.mjs"));
   const eventPath = path.join(root, "event.json");
-  const run = workflow.jobs["secret-scan"].steps.find(
-    (step) => step.name === "Scan the event commit range",
-  ).run;
   for (const base of ["f".repeat(40), head]) {
     writeFileSync(eventPath, JSON.stringify(push(base, head)));
-    const result = spawnSync("bash", ["-c", run], {
-      cwd: root,
-      env: {
-        ...process.env,
-        PATH: `${path.join(root, "runtime")}${path.delimiter}${process.env.PATH}`,
-        GITHUB_EVENT_NAME: "push",
-        GITHUB_EVENT_PATH: eventPath,
-        GITLEAKS_BIN: path.join(root, "must-not-run"),
-      },
-      encoding: "utf8",
-      timeout: 30_000,
-    });
+    const result = runScan(root, eventPath, path.join(root, "must-not-run"));
     if (result.error) throw result.error;
     assert.equal(result.status, 1, result.stderr);
     assert.match(result.stderr, /::error::/);

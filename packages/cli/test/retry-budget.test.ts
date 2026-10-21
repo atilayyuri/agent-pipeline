@@ -704,16 +704,15 @@ describe("GitHub-backed lane retry budgets", () => {
             ? comment.body.replace('"status":"running"', '"status":"invalid"')
             : encodeArtifact("retry-stage", { ...stage, actor: "reviewer" });
       }
-      expect(
-        await readRetryBudget(f.adapter, 9, f.config, {
-          environment: stageEnvironment(own),
-        }),
-      ).toMatchObject({
-        state: "unreadable",
-        reason: expect.stringMatching(
-          mode === "duplicate" ? /^CONFLICT:/ : /^MALFORMED:/,
-        ),
+      const reading = await readRetryBudget(f.adapter, 9, f.config, {
+        environment: stageEnvironment(own),
       });
+      expect(reading.state).toBe("unreadable");
+      if (reading.state !== "unreadable")
+        throw new Error("Expected an unreadable retry budget");
+      expect(reading.reason).toMatch(
+        mode === "duplicate" ? /^CONFLICT:/ : /^MALFORMED:/,
+      );
     },
   );
 

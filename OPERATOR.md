@@ -846,6 +846,22 @@ or one that leaves that file ungoverned. Install a CLI and plugin supporting
 `governedRoots` before enabling it; older CLIs reject unknown adapter keys rather
 than silently bypassing governance.
 
+**Repository bootstrap deviation (#170, #213):** this repository enables its
+governed roots in the same PR that introduces CLI support, rather than waiting
+for a supporting release. The issue contract requires that in-repository
+enablement; there is no tested backward-compatible fallback. After merge, an
+installed CLI without `governedRoots` support rejects the adapter with
+`CONFIG_INVALID`, stopping supervisor and reviewer operations until the CLI and
+plugin are upgraded. Passing validation against the new source does not prove
+compatibility with the installed release.
+
+The operator must explicitly accept this release-ordering risk before merge and
+coordinate installation of a supporting CLI and plugin before resuming managed
+work. If that rollout cannot be arranged, defer merge; do not remove the required
+roots or bypass the failing checks. This disclosure is not human approval and
+does not relax any existing gate. Other repositories should still install a
+supporting release before enabling the option.
+
 For pull requests and commit ranges, `review scope` uses the trusted base-branch
 configuration and changed-file inventory to add `governance` to
 `data.requiredNamespaces`. It survives trivial-tier reduction: the trivial

@@ -718,6 +718,15 @@ Unreadable decisions fail closed; acceptance criteria and code quality stay with
 the general reviewer. See [governance setup](OPERATOR.md#governance-review) before
 enabling the option, including CLI/plugin compatibility.
 
+This repository's #170 implementation enables governed roots in the same PR
+(#213) that introduces support: an explicit release-ordering deviation with no
+tested backward-compatible fallback. Older CLIs that do not recognize the key
+return `CONFIG_INVALID`, stopping supervisor and reviewer operations after
+merge until upgraded. Human acceptance of that rollout risk and a coordinated
+supporting CLI/plugin installation are required; the disclosure is not approval.
+Defer merge if the rollout cannot be arranged. Other repositories should install
+a supporting release before enabling the option.
+
 Scope fails closed when current-head build evidence is missing or stale.
 On success, `data.verification` contains `{ sha, evidenceDigest, verified: true }`
 for the exact `data.headSha`; the existing `data.evidenceDigest` is retained.

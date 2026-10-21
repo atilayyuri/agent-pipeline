@@ -68,7 +68,7 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | #141 | Warn before a role token expires | [PR #163](https://github.com/atilayyuri/agent-pipeline/pull/163) |
 | #150 | Recover repair builds that committed without pushing | [PR #162](https://github.com/atilayyuri/agent-pipeline/pull/162) |
 | #187 | Let managed workers read retry budgets during their own running stage without exempting foreign or malformed records | Supervisor-bound stage identity |
-| #170 | Governance gate: a computed `governance` review namespace with its own reviewer | [PR #213](https://github.com/atilayyuri/agent-pipeline/pull/213), [ADR 0014](.decisions/0014-governance-is-a-computed-review-namespace-with-its-own-reviewer.md) |
+| #170 | Governance gate: a computed `governance` review namespace with its own reviewer | [PR #213](https://github.com/atilayyuri/agent-pipeline/pull/213), [ADR 0014](.decisions/0014-governance-is-a-computed-review-namespace-with-its-own-reviewer.md). In-repository enablement precedes a supporting release: no tested fallback; older CLIs stop with `CONFIG_INVALID`. Requires explicit human acceptance and coordinated CLI/plugin rollout; otherwise defer merge. See [bootstrap deviation](OPERATOR.md#governance-review). |
 
 ---
 

@@ -266,6 +266,13 @@ function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function stringPaths(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.every((file: unknown) => typeof file === "string" && file !== "")
+  );
+}
+
 function missing(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
@@ -1213,12 +1220,16 @@ async function runLane(
       const workerRole = route.next;
       const managedDirtyResume =
         workerRole === "builder" &&
-        (await git(
+        ((await git(
           dependencies,
           cwd,
           ["status", "--porcelain", "--untracked-files=all"],
           "builder",
-        )) !== "";
+        )) !== "" ||
+          (await new GitAdapter(
+            dependencies.gitRunner?.("builder") ?? dependencies.runner,
+            cwd,
+          ).hasSyncWork()));
       const beforeWorker = await readRoute(
         dependencies,
         issue,
@@ -1355,6 +1366,9 @@ async function runLane(
       let preparedIssueContract: { title: string; body: string } | undefined;
       let preparedReviewVerdicts: BuildReviewVerdict[] | undefined;
       let preparedCiFindings: BuildCiFindings | undefined;
+      let preparedSyncConflict:
+        | { conflicts: string[]; preservedPaths: string[]; snapshotRef: string }
+        | undefined;
       let dirtyContinuation:
         | {
             paths: string[];
@@ -1365,37 +1379,96 @@ async function runLane(
       try {
         if (managedDirtyResume) {
           const worktree = await realpath(cwd);
-          const preflight = async (action: "sync" | "prepare") =>
-            await withManagedDirtyResumeScope(
-              {
-                action,
-                issue: scopeIssue,
-                laneNonce,
-                worktree,
-                role: "builder",
-                workerRunId,
-                stageDirectory,
-                signal,
-              },
-              async () =>
-                await dependencies.execute(
-                  [
-                    "build",
-                    action,
-                    "--issue",
-                    String(scopeIssue),
-                    "--lane-nonce",
-                    laneNonce,
-                    ...(route.pr === undefined
-                      ? []
-                      : ["--pr", String(route.pr)]),
-                  ],
-                  { cwd, role: "builder", signal },
-                ),
-            );
+          const preflight = async (
+            action: "sync" | "prepare",
+            keepConflicts = false,
+          ) => {
+            try {
+              return await withManagedDirtyResumeScope(
+                {
+                  action,
+                  issue: scopeIssue,
+                  laneNonce,
+                  worktree,
+                  role: "builder",
+                  workerRunId,
+                  stageDirectory,
+                  signal,
+                },
+                async () =>
+                  await dependencies.execute(
+                    [
+                      "build",
+                      action,
+                      "--issue",
+                      String(scopeIssue),
+                      "--lane-nonce",
+                      laneNonce,
+                      ...(route.pr === undefined
+                        ? []
+                        : ["--pr", String(route.pr)]),
+                      ...(keepConflicts ? ["--keep-conflicts"] : []),
+                    ],
+                    { cwd, role: "builder", signal },
+                  ),
+              );
+            } catch (error) {
+              if (
+                action !== "sync" ||
+                !(error instanceof OutcomeError) ||
+                error.outcome.code !== "BLOCKED"
+              )
+                throw error;
+              return error.outcome;
+            }
+          };
           // Syncing would rewrite the earlier children's approved ranges.
-          if (route.epic === undefined) checked(await preflight("sync"));
-          const prepared = checked(await preflight("prepare"));
+          let conflictContext: unknown;
+          if (route.epic === undefined) {
+            let synchronized = await preflight("sync");
+            const restored: unknown = synchronized.data;
+            if (
+              !synchronized.ok &&
+              synchronized.code === "BLOCKED" &&
+              object(restored) &&
+              restored.restored === true &&
+              stringPaths(restored.conflicts) &&
+              restored.conflicts.length > 0 &&
+              typeof restored.snapshotRef === "string" &&
+              /^refs\/agent-pipeline\/sync\/[0-9a-f-]{36}$/.test(
+                restored.snapshotRef,
+              )
+            )
+              synchronized = await preflight("sync", true);
+            const data: unknown = synchronized.data;
+            if (
+              !synchronized.ok &&
+              synchronized.code === "BLOCKED" &&
+              object(data) &&
+              data.syncWork === true &&
+              data.issue === scopeIssue &&
+              data.kept === true &&
+              data.restored === false &&
+              stringPaths(data.conflicts) &&
+              data.conflicts.length > 0 &&
+              stringPaths(data.preservedPaths) &&
+              typeof data.snapshotRef === "string" &&
+              /^refs\/agent-pipeline\/sync\/[0-9a-f-]{36}$/.test(
+                data.snapshotRef,
+              )
+            ) {
+              preparedSyncConflict = {
+                conflicts: data.conflicts,
+                preservedPaths: data.preservedPaths,
+                snapshotRef: data.snapshotRef,
+              };
+              conflictContext = data;
+            } else checked(synchronized);
+          }
+          // Never run setup against unresolved conflicts. The guarded sync
+          // supplies the same freshly read contract and repair findings.
+          const prepared =
+            conflictContext ?? checked(await preflight("prepare"));
           if (
             !object(prepared) ||
             !object(prepared.untrustedContract) ||
@@ -1579,6 +1652,9 @@ async function runLane(
               ? {}
               : { preparedReviewVerdicts }),
             ...(preparedCiFindings === undefined ? {} : { preparedCiFindings }),
+            ...(preparedSyncConflict === undefined
+              ? {}
+              : { preparedSyncConflict }),
             ...(dirtyContinuation === undefined ? {} : { dirtyContinuation }),
           },
           dependencies,

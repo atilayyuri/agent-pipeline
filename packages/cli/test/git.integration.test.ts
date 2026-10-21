@@ -1,4 +1,4 @@
-import { rm, writeFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { GitAdapter, normalizeRangeDiff } from "../src/git.js";
@@ -54,6 +54,213 @@ afterEach(async () => {
 });
 
 describe("Git adapter integration", () => {
+  it("synchronizes staged, unstaged, deleted, binary and untracked work without using the shared stash", async () => {
+    const { root, adapter, commit } = await rangeRepository();
+    const before = await git(root, ["rev-parse", "HEAD"]);
+    await git(root, ["switch", "--quiet", "-c", "feature"]);
+    await git(root, ["switch", "--quiet", "main"]);
+    const base = await commit(
+      { "a.txt": lines(30, { 2: "trusted line 2" }) },
+      "trusted base",
+    );
+    await git(root, ["switch", "--quiet", "feature"]);
+    await writeFile(
+      path.join(root, "a.txt"),
+      lines(30, { 25: "staged line 25" }),
+    );
+    await git(root, ["add", "a.txt"]);
+    await writeFile(
+      path.join(root, "a.txt"),
+      lines(30, { 25: "unstaged line 25" }),
+    );
+    await rm(path.join(root, "b.txt"));
+    await writeFile(path.join(root, "new.bin"), Buffer.from([0, 255, 1, 0, 4]));
+    const expected = {
+      sha: before,
+      branch: "feature",
+      issue: { number: 9 },
+      laneNonce: "must-not-override-the-owned-scope",
+    };
+    const result = await adapter.synchronizeTrustedBase(
+      base,
+      expected,
+      { login: "builder", id: 12345 },
+      { issue: 9, laneNonce: "11111111-1111-4111-8111-111111111111" },
+    );
+    expect(result).toMatchObject({
+      idempotent: false,
+      indexRestored: true,
+      preservedPaths: ["a.txt", "b.txt", "new.bin"],
+    });
+    expect(await readFile(path.join(root, "a.txt"), "utf8")).toBe(
+      lines(30, { 2: "trusted line 2", 25: "unstaged line 25" }),
+    );
+    expect(await git(root, ["show", ":a.txt"])).toBe(
+      lines(30, { 2: "trusted line 2", 25: "staged line 25" }).trim(),
+    );
+    expect(await readFile(path.join(root, "new.bin"))).toEqual(
+      Buffer.from([0, 255, 1, 0, 4]),
+    );
+    expect(
+      await git(root, ["ls-files", "--others", "--exclude-standard"]),
+    ).toBe("new.bin");
+    expect(await adapter.dirtyPaths()).toEqual(["a.txt", "b.txt", "new.bin"]);
+    expect(await adapter.isAncestor(base, result.sha)).toBe(true);
+    expect(await git(root, ["show", `${result.sha}:a.txt`])).toBe(
+      lines(30, { 2: "trusted line 2" }).trim(),
+    );
+    expect(await git(root, ["stash", "list"])).toBe("");
+    expect(await adapter.hasSyncWork()).toBe(false);
+  });
+
+  it("retains colliding untracked work and rejects foreign-lane or out-of-scope conflict continuation", async () => {
+    const { root, adapter, commit } = await rangeRepository();
+    const before = await git(root, ["rev-parse", "HEAD"]);
+    await git(root, ["switch", "--quiet", "-c", "feature"]);
+    await git(root, ["switch", "--quiet", "main"]);
+    const base = await commit(
+      { "new.txt": "trusted file\n" },
+      "trusted addition",
+    );
+    await git(root, ["switch", "--quiet", "feature"]);
+    await writeFile(path.join(root, "new.txt"), "builder file\n");
+    const scope = {
+      issue: 9,
+      laneNonce: "11111111-1111-4111-8111-111111111111",
+    };
+    const actor = { login: "builder", id: 12345 };
+    await expect(
+      adapter.synchronizeTrustedBase(
+        base,
+        { sha: before, branch: "feature" },
+        actor,
+        scope,
+      ),
+    ).rejects.toMatchObject({
+      outcome: {
+        code: "BLOCKED",
+        data: {
+          syncWork: true,
+          kept: true,
+          restored: false,
+          conflicts: ["new.txt"],
+        },
+      },
+    });
+    const sha = await adapter.headSha();
+    expect(await adapter.isAncestor(base, sha)).toBe(true);
+    expect(await readFile(path.join(root, "new.txt"), "utf8")).toContain(
+      "<<<<<<<",
+    );
+    await expect(
+      adapter.continueSyncWork(base, { sha, branch: "feature" }, actor, {
+        ...scope,
+        issue: 10,
+      }),
+    ).rejects.toMatchObject({ outcome: { code: "STALE" } });
+    await expect(
+      adapter.continueSyncWork(base, { sha, branch: "feature" }, actor, scope),
+    ).rejects.toMatchObject({
+      outcome: {
+        code: "BLOCKED",
+        message: "Conflict markers remain in the conflicted paths",
+      },
+    });
+    await writeFile(path.join(root, "new.txt"), "trusted file\nbuilder file\n");
+    await writeFile(path.join(root, "outside.txt"), "not a resolution\n");
+    await expect(
+      adapter.continueSyncWork(base, { sha, branch: "feature" }, actor, scope),
+    ).rejects.toMatchObject({
+      outcome: { code: "BLOCKED", data: { outside: ["outside.txt"] } },
+    });
+    await rm(path.join(root, "outside.txt"));
+    const completed = await adapter.continueSyncWork(
+      base,
+      { sha, branch: "feature" },
+      actor,
+      scope,
+    );
+    expect(completed).toMatchObject({
+      sha,
+      resolved: ["new.txt"],
+      preservedPaths: ["new.txt"],
+    });
+    expect(await adapter.headSha()).toBe(sha);
+    expect(await adapter.dirtyPaths()).toEqual(["new.txt"]);
+    if (!("snapshotRef" in completed))
+      throw new Error("Missing preserved builder snapshot");
+    expect(await git(root, ["show", `${completed.snapshotRef}:new.txt`])).toBe(
+      "builder file",
+    );
+    expect(await adapter.hasSyncWork()).toBe(false);
+  });
+
+  it("restores dirty work after an aborted committed conflict and reapplies it after guarded merge resolution", async () => {
+    const { root, adapter, commit } = await rangeRepository();
+    await git(root, ["switch", "--quiet", "-c", "feature"]);
+    const before = await commit(
+      { "a.txt": lines(30, { 25: "committed builder line" }) },
+      "builder change",
+    );
+    await git(root, ["switch", "--quiet", "main"]);
+    const base = await commit(
+      { "a.txt": lines(30, { 25: "trusted line" }) },
+      "trusted change",
+    );
+    await git(root, ["switch", "--quiet", "feature"]);
+    await writeFile(path.join(root, "b.txt"), "retained uncommitted work\n");
+    const expected = { sha: before, branch: "feature" };
+    const scope = {
+      issue: 9,
+      laneNonce: "11111111-1111-4111-8111-111111111111",
+    };
+    const actor = { login: "builder", id: 12345 };
+    await expect(
+      adapter.synchronizeTrustedBase(base, expected, actor, scope),
+    ).rejects.toMatchObject({
+      outcome: {
+        code: "BLOCKED",
+        data: { restored: true, conflicts: ["a.txt"] },
+      },
+    });
+    expect(await adapter.headSha()).toBe(before);
+    expect(await readFile(path.join(root, "b.txt"), "utf8")).toBe(
+      "retained uncommitted work\n",
+    );
+    expect(await adapter.hasSyncWork()).toBe(false);
+    await expect(
+      adapter.synchronizeTrustedBase(base, expected, actor, scope, true),
+    ).rejects.toMatchObject({
+      outcome: {
+        code: "BLOCKED",
+        data: {
+          restored: false,
+          kept: true,
+          syncWork: true,
+          conflicts: ["a.txt"],
+          preservedPaths: ["b.txt"],
+        },
+      },
+    });
+    await writeFile(
+      path.join(root, "a.txt"),
+      lines(30, { 25: "committed builder line and trusted line" }),
+    );
+    const completed = await adapter.continueSyncWork(
+      base,
+      expected,
+      actor,
+      scope,
+    );
+    expect(await adapter.isAncestor(base, completed.sha)).toBe(true);
+    expect(await git(root, ["show", "HEAD:b.txt"])).toBe("unrelated");
+    expect(await readFile(path.join(root, "b.txt"), "utf8")).toBe(
+      "retained uncommitted work\n",
+    );
+    expect(await adapter.dirtyPaths()).toEqual(["b.txt"]);
+    expect(await adapter.hasSyncWork()).toBe(false);
+  });
+
   it("inspects a real temporary repository and detects dirty state", async () => {
     const root = await workspace("git");
     directories.push(root);

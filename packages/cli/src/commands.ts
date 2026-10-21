@@ -2980,7 +2980,14 @@ async function assertBuildReady(
   issueNumber: number,
   laneNonce: string,
   prNumber?: number,
-  mode: "clean" | "dirty" | "sync" | "resume" | "merge" | "range" = "clean",
+  mode:
+    | "clean"
+    | "dirty"
+    | "commit"
+    | "sync"
+    | "resume"
+    | "merge"
+    | "range" = "clean",
 ): Promise<{
   policy: TrustedPolicy;
   github: GitHubAdapter;
@@ -3013,7 +3020,11 @@ async function assertBuildReady(
       );
     }
   }
-  if (mode === "resume") await commandContext.git.assertNoOperation();
+  if (["resume", "commit", "dirty"].includes(mode))
+    await commandContext.git.assertNoOperation();
+  if (!["sync", "merge"].includes(mode)) {
+    await commandContext.git.assertNoSyncWork();
+  }
   const githubAdapter = await github(commandContext);
   const policy = await resolveBuilderPolicy(githubAdapter, prNumber);
   const [actor, issue, comments] = await Promise.all([
@@ -3058,6 +3069,7 @@ async function assertBuildReady(
   if (
     mode !== "sync" &&
     mode !== "merge" &&
+    mode !== "commit" &&
     mode !== "range" &&
     !(
       (await commandContext.git.hasCommit(policy.commitSha)) &&
@@ -3132,14 +3144,14 @@ async function commandBuildCommit(
       "--paths must list explicit repository-relative files, excluding pipeline state",
     );
   }
-  const ready = await assertBuildReady(
+  let ready = await assertBuildReady(
     commandContext,
     integerOption(parsed, "issue"),
     requiredOption(parsed, "lane-nonce"),
     option(parsed, "pr") === undefined
       ? undefined
       : integerOption(parsed, "pr"),
-    "dirty",
+    "commit",
   );
   if (
     path.resolve(commandContext.cwd) !==
@@ -3161,6 +3173,34 @@ async function commandBuildCommit(
         requested,
       },
     );
+  }
+  let synchronization: unknown;
+  if (
+    !(await commandContext.git.hasCommit(ready.policy.commitSha)) ||
+    !(await commandContext.git.isAncestor(ready.policy.commitSha, ready.sha))
+  ) {
+    refuseEpicChild(ready);
+    const synced = await commandBuildSync(commandContext, parsed, true);
+    if (!synced.ok)
+      throw new OutcomeError(synced.code, synced.message, synced.data);
+    synchronization = synced.data;
+    ready = await assertBuildReady(
+      commandContext,
+      ready.issue.number,
+      requiredOption(parsed, "lane-nonce"),
+      option(parsed, "pr") === undefined
+        ? undefined
+        : integerOption(parsed, "pr"),
+      "dirty",
+    );
+    const remaining = await commandContext.git.dirtyPaths();
+    if (stableJson(remaining) !== stableJson(requested)) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Dirty paths must exactly match the explicit issue scope",
+        { dirty: remaining, requested, synchronization },
+      );
+    }
   }
   const identity = await ready.github.currentActorIdentity();
   if (identity.login !== ready.actor) {
@@ -3196,8 +3236,8 @@ async function commandBuildCommit(
         "Branch, claim or policy changed during formatting",
       );
     }
-    await assertPolicyCurrent(ready.github, ready.policy);
   }
+  await assertPolicyCurrent(ready.github, ready.policy);
   const sha = await commandContext.git.commitPaths(
     requested,
     message,
@@ -3226,6 +3266,7 @@ async function commandBuildCommit(
     sha,
     paths: requested,
     format,
+    ...(synchronization === undefined ? {} : { synchronization }),
   });
 }
 
@@ -3410,6 +3451,7 @@ async function commandBuildPush(
 async function commandBuildSync(
   commandContext: CommandContext,
   parsed: ParsedArguments,
+  ownedDirtyCommit = false,
 ): Promise<Outcome> {
   rejectUnknownOptions(parsed, [
     "issue",
@@ -3417,6 +3459,7 @@ async function commandBuildSync(
     "pr",
     "keep-conflicts",
     "continue",
+    ...(ownedDirtyCommit ? ["paths", "message"] : []),
   ]);
   const issue = integerOption(parsed, "issue");
   const laneNonce = requiredOption(parsed, "lane-nonce");
@@ -3442,7 +3485,7 @@ async function commandBuildSync(
     issue,
     laneNonce,
     pr,
-    resume ? "merge" : "sync",
+    resume ? "merge" : ownedDirtyCommit ? "commit" : "sync",
   );
   if (
     path.resolve(commandContext.cwd) !==
@@ -3457,6 +3500,53 @@ async function commandBuildSync(
     pr === undefined
       ? undefined
       : await repairBuildState(commandContext, ready, pr, true);
+  const syncOperation = async <T>(operation: () => Promise<T>): Promise<T> => {
+    try {
+      return await operation();
+    } catch (error) {
+      if (!(error instanceof OutcomeError) || error.outcome.code !== "BLOCKED")
+        throw error;
+      const data: unknown = error.outcome.data;
+      if (
+        typeof data !== "object" ||
+        data === null ||
+        !("syncWork" in data) ||
+        data.syncWork !== true
+      )
+        throw error;
+      const current = await assertBuildReady(
+        commandContext,
+        issue,
+        laneNonce,
+        pr,
+        "merge",
+      );
+      const pending = await commandContext.git.pendingSyncWork(
+        current.policy.commitSha,
+        current,
+        { issue, laneNonce },
+      );
+      if (
+        pending === undefined ||
+        current.claim.tokenNonce !== ready.claim.tokenNonce
+      )
+        throw new OutcomeError(
+          "STALE",
+          "Saved conflict or lane claim changed during synchronization",
+        );
+      await assertPolicyCurrent(current.github, current.policy);
+      throw new OutcomeError("BLOCKED", error.message, {
+        ...data,
+        issue,
+        policySha: current.policy.commitSha,
+        untrustedContract: {
+          title: current.issue.title,
+          body: current.issue.body,
+        },
+        ...(await buildRepairContext(commandContext, current, pr)),
+      });
+    }
+  };
   if (resume) {
     const identity = await ready.github.currentActorIdentity();
     if (identity.login !== ready.actor) {
@@ -3466,22 +3556,35 @@ async function commandBuildSync(
       );
     }
     await assertPolicyCurrent(ready.github, ready.policy);
-    const completed = await commandContext.git.completeTrustedBaseMerge(
-      ready.policy.commitSha,
-      ready,
-      identity,
+    const completed = await syncOperation(() =>
+      commandContext.git.continueSyncWork(
+        ready.policy.commitSha,
+        ready,
+        identity,
+        { issue, laneNonce },
+      ),
     );
     const observed = await assertBuildReady(
       commandContext,
       issue,
       laneNonce,
       pr,
-      "sync",
+      "merge",
     );
     const observedRepair =
       repair === undefined
         ? undefined
         : await repairBuildState(commandContext, observed, repair.pr);
+    if (
+      !(await commandContext.git.isAncestor(
+        ready.policy.commitSha,
+        completed.sha,
+      ))
+    )
+      throw new OutcomeError(
+        "MOVED",
+        "Resolved builder head does not contain the trusted base",
+      );
     if (
       observed.sha !== completed.sha ||
       observed.branch !== ready.branch ||
@@ -3496,19 +3599,35 @@ async function commandBuildSync(
       );
     }
     return success(
-      "Conflicted trusted-base merge completed; fresh verification evidence is required",
+      "snapshotRef" in completed
+        ? "Preserved builder work restored after conflict resolution; scoped commit and fresh verification are required"
+        : "Conflicted trusted-base merge completed; fresh verification evidence is required",
       {
         issue,
         branch: ready.branch,
         beforeSha: ready.sha,
         sha: completed.sha,
         resolved: completed.resolved,
+        ...("snapshotRef" in completed
+          ? {
+              snapshotRef: completed.snapshotRef,
+              preservedPaths: completed.preservedPaths,
+            }
+          : {}),
         policySha: ready.policy.commitSha,
         configDigest: ready.policy.configDigest,
         ...(observedRepair === undefined ? {} : { repair: observedRepair }),
       },
     );
   }
+  await syncOperation(async () => {
+    const pending = await commandContext.git.pendingSyncWork(
+      ready.policy.commitSha,
+      ready,
+      { issue, laneNonce },
+    );
+    if (pending !== undefined) throw commandContext.git.syncConflict(pending);
+  });
   await commandContext.git.assertNoOperation();
   await commandContext.git.fetchCommit(
     ready.github.repository,
@@ -3519,7 +3638,7 @@ async function commandBuildSync(
     issue,
     laneNonce,
     pr,
-    "sync",
+    ownedDirtyCommit ? "commit" : "sync",
   );
   const checkedRepair =
     repair === undefined
@@ -3550,12 +3669,6 @@ async function commandBuildSync(
     ready.policy.commitSha,
     ready.sha,
   );
-  if (!containsTrustedBase && !(await commandContext.git.isClean())) {
-    throw new OutcomeError(
-      "DIRTY",
-      "Dirty managed worktrees can resume synchronization only when they already contain the trusted base",
-    );
-  }
   if (
     stateFromLabels(
       checked.issue.labels,
@@ -3606,18 +3719,21 @@ async function commandBuildSync(
   }
   const merged = containsTrustedBase
     ? { sha: ready.sha, idempotent: true }
-    : await commandContext.git.mergeTrustedBase(
-        ready.policy.commitSha,
-        ready,
-        identity,
-        keepConflicts,
+    : await syncOperation(() =>
+        commandContext.git.synchronizeTrustedBase(
+          ready.policy.commitSha,
+          ready,
+          identity,
+          { issue, laneNonce },
+          keepConflicts,
+        ),
       );
   const observed = await assertBuildReady(
     commandContext,
     issue,
     laneNonce,
     pr,
-    "sync",
+    ownedDirtyCommit ? "commit" : "sync",
   );
   const observedRepair =
     repair === undefined
@@ -3648,6 +3764,13 @@ async function commandBuildSync(
       policySha: ready.policy.commitSha,
       configDigest: ready.policy.configDigest,
       idempotent: merged.idempotent,
+      ...("snapshotRef" in merged
+        ? {
+            snapshotRef: merged.snapshotRef,
+            preservedPaths: merged.preservedPaths,
+            indexRestored: merged.indexRestored,
+          }
+        : {}),
       ...(observedRepair === undefined ? {} : { repair: observedRepair }),
     },
   );

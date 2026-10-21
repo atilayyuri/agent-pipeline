@@ -76,7 +76,7 @@ const transitions: Readonly<Record<LifecycleState, readonly LifecycleState[]>> =
     review: ["repair", "ci-healing", "ready-to-ship", "parked"],
     repair: ["building", "review", "parked"],
     "ci-healing": ["review", "building", "parked"],
-    "ready-to-ship": ["merge-queued", "merged", "parked"],
+    "ready-to-ship": ["review", "merge-queued", "merged", "parked"],
     "merge-queued": ["merged", "parked"],
     merged: [],
     parked: ["ready-for-human", "ready-for-agent"],

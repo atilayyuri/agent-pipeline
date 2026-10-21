@@ -492,6 +492,208 @@ export function setupTests() {
 
 export function synchronizationTests() {
   describe("real CLI local delivery: synchronization", () => {
+    it("synchronizes an approved PR behind main and requires a fresh review on the published head", async () => {
+      const f = await fixture();
+      const scope = ["--issue", "9", "--lane-nonce", nonce];
+      const repair = [...scope, "--pr", "7"];
+      const readState = async () =>
+        JSON.parse(await readFile(f.statePath, "utf8")) as {
+          issues: Record<string, { labels: string[] }>;
+          prs: Record<string, { headSha: string; baseSha?: string }>;
+          comments: Record<string, Array<{ body: string }>>;
+        };
+      await writeFile(path.join(f.repo, "src/main.txt"), "implementation\n");
+      const committed = f.cli(
+        "build",
+        "commit",
+        ...scope,
+        "--paths",
+        "src/main.txt",
+        "--message",
+        "Implement issue",
+      );
+      expect(committed).toMatchObject({ ok: true });
+      const verified = f.cli("verify", "commands", ...scope);
+      expect(verified).toMatchObject({ ok: true });
+      expect(f.cli("build", "push", ...scope)).toMatchObject({ ok: true });
+      expect(
+        f.cli(
+          "build",
+          "open-pr",
+          ...scope,
+          "--evidence",
+          String(verified.data.output),
+          "--title",
+          "feat: change the file",
+          "--body",
+          "Implementation",
+          "--deviations",
+          "None.",
+        ),
+      ).toMatchObject({ ok: true });
+      await f.update({ actor: "reviewer" });
+      expect(
+        f.cli(
+          "review",
+          "post",
+          "--pr",
+          "7",
+          "--sha",
+          String(committed.data.sha),
+          "--namespace",
+          "source",
+          "--verdict",
+          "approve",
+          "--summary",
+          "Approved before the sibling merge",
+        ),
+      ).toMatchObject({ ok: true });
+      expect((await readState()).issues["9"]!.labels).toEqual([
+        "status:ready-to-ship",
+      ]);
+      await f.update({ actor: "shipper" });
+      expect(f.cli("ship", "check", "--pr", "7")).toMatchObject({ ok: true });
+      await f.update({ actor: "builder" });
+      for (const action of ["prepare", "push"]) {
+        expect(f.cli("build", action, ...repair)).toMatchObject({
+          ok: false,
+          code: "BLOCKED",
+        });
+      }
+      expect(f.cli("verify", "commands", ...repair)).toMatchObject({
+        ok: false,
+        code: "BLOCKED",
+      });
+      expect(f.cli("build", "sync", ...repair)).toMatchObject({
+        ok: false,
+        code: "BLOCKED",
+      });
+      const approved = await readState();
+      approved.prs["7"]!.baseSha = f.baseSha;
+      await f.update({ prs: approved.prs });
+      const base = await advanceSiblingLane(f);
+      expect(f.cli("operate", "next-state", "9")).toMatchObject({
+        ok: true,
+        data: {
+          next: "builder",
+          stop: null,
+          blocked: { code: "STALE", data: { baseSha: base } },
+        },
+      });
+      expect(f.cli("build", "sync", ...scope)).toMatchObject({
+        ok: false,
+        code: "BLOCKED",
+      });
+      await f.update({
+        branchRules: [
+          { type: "merge_queue" },
+          {
+            type: "required_status_checks",
+            parameters: {
+              strict_required_status_checks_policy: false,
+              required_status_checks: [{ context: "test" }],
+            },
+          },
+        ],
+      });
+      expect(f.cli("operate", "next-state", "9")).toMatchObject({
+        ok: true,
+        data: { next: "shipper", stop: null },
+      });
+      expect(f.cli("build", "sync", ...repair)).toMatchObject({
+        ok: false,
+        code: "BLOCKED",
+      });
+      await f.update({ branchRules: [], mergeQueueEntry: { position: 1 } });
+      expect(f.cli("build", "sync", ...repair)).toMatchObject({
+        ok: false,
+        code: "BLOCKED",
+      });
+      await f.update({ mergeQueueEntry: null });
+      await writeFile(
+        path.join(f.repo, "src/main.txt"),
+        "unreviewed changes\n",
+      );
+      expect(
+        f.cli(
+          "build",
+          "commit",
+          ...repair,
+          "--paths",
+          "src/main.txt",
+          "--message",
+          "Unreviewed changes",
+        ),
+      ).toMatchObject({ ok: false, code: "BLOCKED" });
+      expect(f.cli("build", "sync", ...repair)).toMatchObject({
+        ok: false,
+        code: "DIRTY",
+      });
+      await writeFile(path.join(f.repo, "src/main.txt"), "implementation\n");
+      expect((await readState()).issues["9"]!.labels).toEqual([
+        "status:ready-to-ship",
+      ]);
+      const synced = f.cli("build", "sync", ...repair);
+      expect(synced, JSON.stringify(synced)).toMatchObject({
+        ok: true,
+        data: {
+          beforeSha: committed.data.sha,
+          policySha: base,
+          idempotent: false,
+        },
+      });
+      const head = String(synced.data.sha);
+      expect(
+        f.git("rev-list", "--parents", "-n", "1", "HEAD").split(" "),
+      ).toEqual([head, committed.data.sha, base]);
+      expect(f.git("show", "HEAD:src/main.txt")).toBe("implementation");
+      expect(f.git("show", "HEAD:src/sibling.txt")).toBe(
+        "sibling implementation",
+      );
+      expect(f.cli("build", "prepare", ...repair)).toMatchObject({ ok: true });
+      const fresh = f.cli("verify", "commands", ...repair);
+      expect(fresh).toMatchObject({ ok: true });
+      expect(f.cli("build", "push", ...repair)).toMatchObject({ ok: true });
+      const pushed = await readState();
+      pushed.prs["7"]!.headSha = head;
+      pushed.prs["7"]!.baseSha = base;
+      await f.update({ prs: pushed.prs });
+      expect(
+        f.cli(
+          "verify",
+          "write",
+          "--pr",
+          "7",
+          "--evidence",
+          String(fresh.data.output),
+          "--lane-nonce",
+          nonce,
+        ),
+      ).toMatchObject({ ok: true });
+      const published = await readState();
+      expect(published.issues["9"]!.labels).toEqual(["status:review"]);
+      expect(
+        published.comments["7"]!.map((comment) =>
+          decodeArtifact(comment.body, "review-verdict"),
+        ).filter((verdict) => verdict !== undefined),
+      ).toEqual([
+        expect.objectContaining({
+          sha: committed.data.sha,
+          verdict: "approve",
+        }),
+      ]);
+      expect(f.cli("operate", "next-state", "9")).toMatchObject({
+        ok: true,
+        data: { next: "reviewer", stop: null },
+      });
+      await f.update({ actor: "shipper" });
+      expect(f.cli("ship", "check", "--pr", "7")).toMatchObject({
+        ok: false,
+        code: "BLOCKED",
+        data: { missingVerdicts: ["source"] },
+      });
+    }, 120_000);
+
     it("prepares repair findings and publishes disagreement evidence on a fresh head", async () => {
       const f = await fixture({
         worktreeSetup: {

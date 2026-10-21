@@ -212,6 +212,7 @@ export async function commandBoard(
           resource.labels.filter((label) => label.startsWith("status:"))
             .length === 1
         ) {
+          const originalReason = classification.reason;
           try {
             resolvedPolicy ??= await policy();
             classification = classifyLane(
@@ -221,7 +222,7 @@ export async function commandBoard(
           } catch (error) {
             classification = {
               kind: "malformed",
-              reason: `${classification.reason}; status alias policy unreadable: ${reasonOf(error)}`,
+              reason: `${originalReason}; status alias policy unreadable: ${reasonOf(error)}`,
             };
           }
         }

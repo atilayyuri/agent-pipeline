@@ -194,6 +194,7 @@ test("existing top-level documentation skips only CLI tests, not required static
     [
       ["docs:check"],
       ["leaks:check"],
+      ["test:secret-scan"],
       ["format:check"],
       ["lint"],
       ["typecheck"],
@@ -473,7 +474,10 @@ test("keeps full validation required in CI and shipping while builders use the l
     workflow,
     /uses: \.\/\.github\/workflows\/reusable-plugin-contract-integrity\.yml/,
   );
-  assert.match(workflow, /needs: \[integrity\]/);
+  assert.deepEqual(parse(workflow).jobs.required.needs, [
+    "integrity",
+    "secret-scan",
+  ]);
   const full = read("scripts/validate.mjs");
   assert.match(full, /"docs:check",\s*"leaks:check",/);
   assert.equal(
@@ -483,6 +487,7 @@ test("keeps full validation required in CI and shipping while builders use the l
   for (const step of [
     "docs:check",
     "leaks:check",
+    "test:secret-scan",
     "format:check",
     "lint",
     "typecheck",

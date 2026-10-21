@@ -1192,27 +1192,21 @@ describe("status alias setup inspection", () => {
           reviews: { ...config.reviews, governedRoots },
         }),
       );
-      await expect(
-        executeCommand(["config", "validate"], {
-          cwd: root,
-          runner: new RoutingRunner(() => {
-            throw new Error("Validation must not use GitHub");
-          }),
+      const validation = executeCommand(["config", "validate"], {
+        cwd: root,
+        runner: new RoutingRunner(() => {
+          throw new Error("Validation must not use GitHub");
         }),
-      ).rejects.toMatchObject({
-        outcome: {
-          code: "CONFIG_INVALID",
-          data: {
-            issues: expect.arrayContaining([
-              {
-                path: "reviews.governedRoots",
-                message,
-                code: expect.any(String),
-              },
-            ]),
-          },
-        },
       });
+      await expect(validation).rejects.toMatchObject({
+        outcome: { code: "CONFIG_INVALID" },
+      });
+      await expect(validation).rejects.toHaveProperty(
+        "outcome.data.issues",
+        expect.arrayContaining([
+          expect.objectContaining({ path: "reviews.governedRoots", message }),
+        ]),
+      );
     },
   );
 

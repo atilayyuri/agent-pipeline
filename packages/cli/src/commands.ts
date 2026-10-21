@@ -1983,7 +1983,7 @@ async function epicChain(
       });
     } catch (error) {
       if (!(error instanceof OutcomeError)) throw error;
-      const data = error.outcome.data;
+      const data: unknown = error.outcome.data;
       return {
         complete: false,
         links,
@@ -7105,7 +7105,7 @@ async function commandOperate(
         .at(-1)?.artifact;
       const next =
         changes?.verdict === "request-changes" ? "builder" : "reviewer";
-      const blocked = error.outcome.data;
+      const blocked: unknown = error.outcome.data;
       if (
         next === "reviewer" &&
         typeof blocked === "object" &&

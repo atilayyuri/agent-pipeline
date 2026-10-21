@@ -246,6 +246,22 @@ export const BuildRecordSchema = z
 
 export type BuildRecord = z.infer<typeof BuildRecordSchema>;
 
+export const OperatorLaneSchema = z
+  .object({
+    version: z.literal(1),
+    kind: z.literal("operator-lane"),
+    issue: z.number().int().positive(),
+    pr: z.number().int().positive(),
+    sha: shaSchema,
+    actor: actorSchema,
+    policySha: shaSchema,
+    configDigest: digestSchema,
+    createdAt: timestampSchema,
+  })
+  .strict();
+
+export type OperatorLane = z.infer<typeof OperatorLaneSchema>;
+
 export const CiRerunSchema = z
   .object({
     version: z.literal(1),
@@ -475,6 +491,7 @@ export const artifactSchemas = {
   "review-verdict": ReviewVerdictSchema,
   claim: ClaimRecordSchema,
   "build-record": BuildRecordSchema,
+  "operator-lane": OperatorLaneSchema,
   "ci-rerun": CiRerunSchema,
   "epic-plan": EpicPlanSchema,
   "epic-approval": EpicApprovalSchema,

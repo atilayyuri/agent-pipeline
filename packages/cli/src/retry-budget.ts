@@ -14,6 +14,10 @@ import type {
 import { failureFromUnknown, OutcomeError } from "./outcome.js";
 import { present, unreadable, type Reading } from "./reading.js";
 import type { WorkerUsage } from "./usage.js";
+import {
+  operatorLaneForIssue,
+  operatorLaneForPullRequest,
+} from "./operator-lanes.js";
 
 export interface RetryBudget {
   issue: number;
@@ -222,7 +226,28 @@ export async function readRetryBudget(
         });
     }
     const prs = options.pullRequests ?? (await adapter.listPullRequests("all"));
+    const operatorLanes = histories.flatMap((history) => {
+      const lane = operatorLaneForIssue(
+        history.comments,
+        history.number,
+        config,
+      );
+      return lane === undefined ? [] : [lane];
+    });
     for (const pr of prs) {
+      const operatorLane = operatorLanes.find((lane) => lane.pr === pr.number);
+      if (operatorLane !== undefined) {
+        const prComments = await adapter.listIssueComments(pr.number);
+        const identity = operatorLaneForPullRequest(prComments, pr, config);
+        if (identity?.issue !== operatorLane.issue) {
+          throw new OutcomeError(
+            "MALFORMED",
+            "Retry history operator identity is incomplete",
+          );
+        }
+        histories.push({ number: pr.number, comments: prComments });
+        continue;
+      }
       if (!config.roles.builders.includes(pr.author)) continue;
       const build = decodeArtifact(pr.body, "build-record");
       if (build === undefined || !issues.has(build.issue)) continue;

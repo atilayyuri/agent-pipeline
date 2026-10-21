@@ -11,6 +11,7 @@ import { execFileSync } from "node:child_process";
 const file = path.join(process.env.HOME, "gh-state.json");
 const state = JSON.parse(readFileSync(file, "utf8"));
 const args = process.argv.slice(2);
+const actor = state.actorsByToken?.[process.env.GH_TOKEN] ?? state.actor;
 const git = (...argv) =>
   execFileSync("git", ["--git-dir", state.remote, ...argv], {
     encoding: "utf8",
@@ -27,11 +28,11 @@ const prJson = (pr) => ({
   ...pr,
   base: { sha: pr.baseSha ?? state.baseSha, ref: "main" },
   head: { sha: pr.headSha, ref: pr.headRef ?? "feature" },
-  user: { login: "builder" },
+  user: { login: pr.author ?? "builder" },
   changed_files: 1,
   additions: 1,
   deletions: 0,
-  draft: false,
+  draft: pr.draft ?? false,
   labels: [],
 });
 
@@ -59,7 +60,14 @@ appendFileSync(
   path.join(process.env.HOME, "gh-calls.jsonl"),
   `${JSON.stringify({ args, method, input })}\n`,
 );
-if (args[0] === "api" && args[1] === "graphql") {
+if (args[0] === "pr" && args[1] === "merge" && state.mergeOnEnqueue) {
+  const pr = state.prs[args[2]];
+  if (pr.headSha !== option("--match-head-commit")) process.exit(1);
+  pr.state = "closed";
+  pr.merged_at = now();
+  pr.merge_commit_sha = pr.headSha;
+  save();
+} else if (args[0] === "api" && args[1] === "graphql") {
   const response = {
     data: {
       repository: {
@@ -69,12 +77,18 @@ if (args[0] === "api" && args[1] === "graphql") {
             pageInfo: { hasNextPage: false, endCursor: null },
           },
           mergeQueueEntry: state.mergeQueueEntry ?? null,
+          closingIssuesReferences: {
+            nodes: state.closingIssues ?? [
+              { number: 9, repository: { nameWithOwner: "owner/repo" } },
+            ],
+            pageInfo: { hasNextPage: state.moreClosingIssues ?? false },
+          },
         },
       },
     },
   };
   emit(args.includes("--paginate") ? [response] : response);
-} else if (endpoint === "user") emit({ login: state.actor, id: 12345 });
+} else if (endpoint === "user") emit({ login: actor, id: 12345 });
 else if (endpoint === "repos/owner/repo") emit({ default_branch: "main" });
 else if (endpoint?.startsWith("repos/owner/repo/compare/")) {
   const [base, head] = endpoint
@@ -159,7 +173,7 @@ else if (endpoint?.startsWith("repos/owner/repo/compare/")) {
       body: input.body,
       created_at: now(),
       updated_at: now(),
-      user: { login: state.actor },
+      user: { login: actor },
     };
     comments.push(comment);
     save();
@@ -178,7 +192,7 @@ else if (endpoint?.startsWith("repos/owner/repo/compare/")) {
     body: input.body,
     state: "open",
     labels: input.labels ?? [],
-    user: { login: state.actor },
+    user: { login: actor },
   };
   state.issues[String(number)] = issue;
   save();
@@ -214,6 +228,8 @@ else if (endpoint?.startsWith("repos/owner/repo/compare/")) {
         ...issue,
       })),
   ]);
+} else if (/\/pulls\/\d+\/reviews/.test(endpoint ?? "")) {
+  emit([state.reviews ?? []]);
 } else if (/\/pulls\/\d+\/commits/.test(endpoint ?? "")) {
   const pr = state.prs[endpoint.split("/")[4]];
   const log = git(
@@ -237,8 +253,8 @@ else if (endpoint?.startsWith("repos/owner/repo/compare/")) {
             committer: { name: cn, email: ce },
             message,
           },
-          author: { login: "builder" },
-          committer: { login: "builder" },
+          author: { login: pr.author ?? "builder" },
+          committer: { login: pr.author ?? "builder" },
         };
       }),
   ]);

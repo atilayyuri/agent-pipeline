@@ -38,6 +38,7 @@ import {
   prepareRequiredReading,
 } from "./required-reading.js";
 import { decodeArtifact } from "./artifacts.js";
+import { readOperatorLane } from "./operator-lanes.js";
 import { installIntegration } from "./integrations.js";
 import { enforceManagedPolicy } from "./managed-policy.js";
 import { OutcomeError, success, type Outcome } from "./outcome.js";
@@ -175,6 +176,8 @@ function roleFor(parsed: ParsedArguments): CommandRole {
   if (group === "epic" && action === "materialize")
     return { role: "operator", protected: true, human: true };
   if (group === "retry" && action === "reset")
+    return { role: "operator", protected: true, human: true };
+  if (group === "operate" && action === "bind")
     return { role: "operator", protected: true, human: true };
   if (group === "review")
     return {
@@ -618,11 +621,12 @@ async function dispatchCommandOnce(
         const issueNumber =
           pull === undefined || request.role === "builder"
             ? request.issue
-            : decodeArtifact(pull.body, "build-record")?.issue;
+            : ((await readOperatorLane(adapter, pull, policy.config))?.issue ??
+              decodeArtifact(pull.body, "build-record")?.issue);
         if (issueNumber === undefined) {
           throw new OutcomeError(
             "MALFORMED",
-            "Review reading requires a trusted build issue identity",
+            "Review reading requires a trusted pull request issue identity",
           );
         }
         return await prepareRequiredReading({

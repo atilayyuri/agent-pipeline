@@ -24,6 +24,7 @@ The project is inspired by the MIT-licensed [kamp.us fabrika](https://github.com
 - **A cross-project board** that sorts every open lane into one phase and holds unreachable repositories strictly apart from empty ones.
 - Intake, triage, epic planning, build, independent review, CI healing, merge, deployment, and release gates.
 - SHA-bound verification evidence and review verdicts. A new commit invalidates both.
+- Human-only `operate bind --issue NUMBER --pr NUMBER [--dry-run]` admits an operator-authored pull request that closes exactly its issue. Operator lanes go directly to independent review and ordinary CI/approval/ship gates; requested changes, stale heads and code failures stop for the operator, never a builder. See [the operator flow](OPERATOR.md#review-a-pull-request-you-authored).
 - **An opt-in trivial tier**: a small, low-risk diff is reviewed under one namespace instead of several, routed default-deny by a pure function and never by an agent.
 - Renewable lane claims, with a lapsed claim reported as distinct from an unclaimed issue, so an abandoned lane is findable.
 - Durable retry outcomes even when a supervisor cancels a stage or loses its claim. An unfinished stage tied unambiguously to a lapsed or released claim counts against the machinery budget; live or ambiguous stages still fail closed.
@@ -85,6 +86,7 @@ The main artifacts are:
 | GitHub Issue | Work contract, type, priority, readiness, and claim markers. |
 | Pull request | Immutable head SHA, implementation diff, deviations, discussion, and merge state. |
 | Verification evidence | Required command results and digests bound to one commit and trusted policy revision. |
+| Operator lane binding | Human-authored issue/PR identity bound to the current head and policy, using required CI instead of builder-local evidence. Never grants human approval or builder authority. |
 | Review verdict | Namespace-specific PASS or FAIL bound to one pull request head SHA. |
 | GitHub checks and reviews | CI results, human approvals, CODEOWNERS decisions, and merge-queue state. |
 | `.agent-pipeline/ledger.jsonl` | Optional local resumability history that never overrides GitHub truth. |

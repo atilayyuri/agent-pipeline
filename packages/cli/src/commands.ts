@@ -20,6 +20,7 @@ import {
   EpicChildSchema,
   EpicChildrenSchema,
   EpicPlanSchema,
+  OperatorLaneSchema,
   PlanVerdictSchema,
   RangeEvidenceSchema,
   RangeRecordSchema,
@@ -37,6 +38,7 @@ import {
   type BuildRecord,
   type BuildReviewVerdict,
   type CommitRange,
+  type OperatorLane,
   type RangeEvidence,
   type RangeRecord,
   type VerificationEvidence,
@@ -152,6 +154,13 @@ import {
 } from "./retry-budget.js";
 import { readLaneSpend, spendCapReached, type LaneSpend } from "./spend.js";
 import { latestChecks, readBuildCiFindings } from "./ci-findings.js";
+import {
+  assertOperatorClosingIssue,
+  assertOperatorLaneCurrent,
+  operatorLaneForIssue,
+  operatorLaneForPullRequest,
+  readOperatorLane,
+} from "./operator-lanes.js";
 
 export interface CommandEnvironment {
   cwd: string;
@@ -182,10 +191,15 @@ interface ReviewScope extends ReviewClassification {
 }
 
 interface VerifiedBuild {
+  kind: "builder";
+  issue: number;
   build: ReturnType<typeof BuildRecordSchema.parse>;
   evidence: VerificationEvidence;
   evidenceComment: GitHubComment;
 }
+
+type VerifiedPullRequest =
+  VerifiedBuild | { kind: "operator"; issue: number; lane: OperatorLane };
 
 interface RangeInput {
   issue: number;
@@ -268,17 +282,40 @@ function independentWorker(
 
 function reviewParticipantActors(
   scope: ReviewScope,
-  verified: VerifiedBuild,
+  verified: VerifiedPullRequest,
   pushers: readonly string[],
 ): Set<string> {
   return new Set([
     scope.pr.author,
-    verified.build.claimant,
-    verified.build.builder,
-    verified.evidence.actor,
-    verified.evidenceComment.author,
+    ...(verified.kind === "operator"
+      ? [verified.lane.actor]
+      : [
+          verified.build.claimant,
+          verified.build.builder,
+          verified.evidence.actor,
+          verified.evidenceComment.author,
+        ]),
     ...pushers,
   ]);
+}
+
+function independentPullRequestReviewer(
+  scope: ReviewScope,
+  verified: VerifiedPullRequest,
+  reviewer: { worker?: { runId: string; role: string } | undefined },
+  actor: string,
+  participants: ReadonlySet<string>,
+): boolean {
+  if (verified.kind === "operator") {
+    return (
+      !participants.has(actor) &&
+      (scope.policy.config.authentication?.mode !== "shared-login" ||
+        reviewer.worker?.role === "reviewer")
+    );
+  }
+  return scope.policy.config.authentication?.mode === "shared-login"
+    ? independentWorker(reviewer, verified.build, "reviewer")
+    : !participants.has(actor);
 }
 
 function requireRole(
@@ -808,8 +845,8 @@ async function postCommentRecover(
 async function verifiedBuild(
   githubAdapter: GitHubAdapter,
   scope: ReviewScope,
+  comments: readonly GitHubComment[],
 ): Promise<VerifiedBuild> {
-  const comments = await githubAdapter.listIssueComments(scope.pr.number);
   const buildRecords = trustedArtifacts(
     comments,
     "build-record",
@@ -908,7 +945,30 @@ async function verifiedBuild(
       "Build identity references a different evidence digest",
     );
   }
-  return { build, evidence, evidenceComment: current[0]!.comment };
+  return {
+    kind: "builder",
+    issue: build.issue,
+    build,
+    evidence,
+    evidenceComment: current[0]!.comment,
+  };
+}
+
+async function verifiedPullRequest(
+  adapter: GitHubAdapter,
+  scope: ReviewScope,
+): Promise<VerifiedPullRequest> {
+  const comments = await adapter.listIssueComments(scope.pr.number);
+  const lane = await readOperatorLane(
+    adapter,
+    scope.pr,
+    scope.policy.config,
+    comments,
+  );
+  if (lane === undefined) return await verifiedBuild(adapter, scope, comments);
+  assertOperatorLaneCurrent(lane, scope.pr, scope.policy);
+  await adapter.assertPullRequestClosesIssue(scope.pr.number, lane.issue);
+  return { kind: "operator", issue: lane.issue, lane };
 }
 
 async function verifiedRange(
@@ -2625,6 +2685,15 @@ async function claimOperation(
   }
   const actor = await githubAdapter.currentActor();
   requireRole(actor, policy.config.roles.builders, "builder");
+  if (
+    action === "acquire" &&
+    operatorLaneForIssue(comments, issueNumber, policy.config) !== undefined
+  ) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Operator lanes cannot be claimed by builders",
+    );
+  }
   const laneNonce =
     option(parsed, "lane-nonce") ??
     (action === "acquire"
@@ -3034,6 +3103,14 @@ async function assertBuildReady(
     githubAdapter.listIssueComments(issueNumber),
   ]);
   requireRole(actor, policy.config.roles.builders, "builder");
+  if (
+    operatorLaneForIssue(comments, issueNumber, policy.config) !== undefined
+  ) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Operator lanes cannot be built by role agents",
+    );
+  }
   const claims = resolveLiveClaims(
     comments,
     issueNumber,
@@ -5097,20 +5174,20 @@ async function commandReviewScope(
   const githubAdapter = await github(commandContext);
   const scope = await reviewScope(githubAdapter, integerOption(parsed, "pr"));
   const requestedNamespace = requestedReviewNamespace(parsed, scope);
-  const verified = await verifiedBuild(githubAdapter, scope);
+  const verified = await verifiedPullRequest(githubAdapter, scope);
   const [commits, issue] = await Promise.all([
     githubAdapter.listPullRequestCommits(scope.pr.number, scope.pr.headSha),
-    githubAdapter.getIssue(verified.build.issue),
+    githubAdapter.getIssue(verified.issue),
   ]);
   const expectedReading = await stageReading(
     commandContext.environment ?? process.env,
     scope.policy,
     issue,
   );
-  const readingFailure = readingMismatch(
-    verified.evidence.readingList,
-    expectedReading,
-  );
+  const readingFailure =
+    verified.kind === "builder"
+      ? readingMismatch(verified.evidence.readingList, expectedReading)
+      : undefined;
   const pushers = commits.flatMap((commit) =>
     [commit.author.login, commit.committer.login].filter(
       (login): login is string => login !== null,
@@ -5118,7 +5195,8 @@ async function commandReviewScope(
   );
   const authenticationMode =
     scope.policy.config.authentication?.mode ?? "strict";
-  const actorIndependenceEnforced = authenticationMode === "strict";
+  const actorIndependenceEnforced =
+    authenticationMode === "strict" || verified.kind === "operator";
   const trivial = scope.tier.tier === "trivial";
   // The PR body is free-form narrative a reduced review does not need to
   // carry; the title still says what the change claims to be.
@@ -5138,20 +5216,34 @@ async function commandReviewScope(
     tierReasons: scope.tier.reasons,
     controlPlane: scope.controlPlane,
     highRisk: scope.highRisk,
-    evidenceDigest: verified.evidence.digest,
-    verification: {
-      sha: verified.evidence.sha,
-      evidenceDigest: verified.evidence.digest,
-      verified: true,
-      ...(expectedReading === undefined
-        ? {}
+    ...(verified.kind === "operator"
+      ? { operatorLane: verified.lane }
+      : { evidenceDigest: verified.evidence.digest }),
+    verification:
+      verified.kind === "operator"
+        ? {
+            sha: scope.pr.headSha,
+            source: "required-ci",
+            requiredChecks: scope.policy.config.github.requiredChecks,
+            ...(expectedReading === undefined
+              ? {}
+              : { readingList: expectedReading }),
+          }
         : {
-            readingList: expectedReading,
-            readingVerdict:
-              readingFailure === undefined ? "matched" : "request-changes",
-            readingFailure,
-          }),
-    },
+            sha: verified.evidence.sha,
+            evidenceDigest: verified.evidence.digest,
+            verified: true,
+            ...(expectedReading === undefined
+              ? {}
+              : {
+                  readingList: expectedReading,
+                  readingVerdict:
+                    readingFailure === undefined
+                      ? "matched"
+                      : "request-changes",
+                  readingFailure,
+                }),
+          },
     commits,
     authenticationMode,
     actorIndependenceEnforced,
@@ -5513,18 +5605,14 @@ async function commandReviewPrepare(
   const scope = await reviewScope(adapter, number);
   if (scope.pr.headSha !== sha)
     throw new OutcomeError("STALE", "Review head changed");
-  const verified = await verifiedBuild(adapter, scope);
+  const verified = await verifiedPullRequest(adapter, scope);
   const actor = await adapter.currentActor();
   requireRole(actor, scope.policy.config.roles.reviewers, "reviewer");
   const participants = await adapter.listPullRequestCommitActors(number);
   if (
-    scope.policy.config.authentication?.mode !== "shared-login" &&
-    [
-      scope.pr.author,
-      verified.build.builder,
-      verified.build.claimant,
-      ...participants,
-    ].includes(actor)
+    (verified.kind === "operator" ||
+      scope.policy.config.authentication?.mode !== "shared-login") &&
+    reviewParticipantActors(scope, verified, participants).has(actor)
   ) {
     throw new OutcomeError(
       "UNAUTHORIZED",
@@ -5576,7 +5664,7 @@ async function commandReviewPost(
   if (scope.pr.headSha !== expectedSha) {
     throw new OutcomeError("STALE", "Pull request head changed");
   }
-  const verified = await verifiedBuild(githubAdapter, scope);
+  const verified = await verifiedPullRequest(githubAdapter, scope);
   const [actor, pushers] = await Promise.all([
     githubAdapter.currentActor(),
     githubAdapter.listPullRequestCommitActors(prNumber),
@@ -5585,9 +5673,13 @@ async function commandReviewPost(
   const disallowed = reviewParticipantActors(scope, verified, pushers);
   const identity = workerIdentity(commandContext, scope.policy, "reviewer");
   if (
-    scope.policy.config.authentication?.mode === "shared-login"
-      ? !independentWorker(identity, verified.build, "reviewer")
-      : disallowed.has(actor)
+    !independentPullRequestReviewer(
+      scope,
+      verified,
+      identity,
+      actor,
+      disallowed,
+    )
   ) {
     throw new OutcomeError(
       "UNAUTHORIZED",
@@ -5605,15 +5697,15 @@ async function commandReviewPost(
     ? await stageReading(
         commandContext.environment ?? process.env,
         scope.policy,
-        await githubAdapter.getIssue(verified.build.issue),
+        await githubAdapter.getIssue(verified.issue),
         option(parsed, "reading-digest"),
         true,
       )
     : undefined;
-  const readingFailure = readingMismatch(
-    verified.evidence.readingList,
-    readingList,
-  );
+  const readingFailure =
+    verified.kind === "builder"
+      ? readingMismatch(verified.evidence.readingList, readingList)
+      : undefined;
   const parsedVerdict = ReviewVerdictSchema.safeParse({
     version: 2,
     kind: "review-verdict",
@@ -5659,7 +5751,7 @@ async function commandReviewPost(
   if (parsedVerdict.data.verdict === "request-changes") {
     await recordIssueState(
       githubAdapter,
-      verified.build.issue,
+      verified.issue,
       "repair",
       scope.policy.config,
     );
@@ -5675,7 +5767,7 @@ async function commandReviewPost(
     if (shipReady)
       await recordIssueState(
         githubAdapter,
-        verified.build.issue,
+        verified.issue,
         "ready-to-ship",
         scope.policy.config,
       );
@@ -5950,7 +6042,7 @@ async function verifyShip(
   prNumber: number,
 ): Promise<{
   scope: ReviewScope;
-  verified: VerifiedBuild;
+  verified: VerifiedPullRequest;
   data: Record<string, unknown>;
 }> {
   const scope = await reviewScope(githubAdapter, prNumber);
@@ -5961,12 +6053,8 @@ async function verifyShip(
     );
   }
   const currentBase = await requireCurrentBase(githubAdapter, scope.pr);
-  const verified = await verifiedBuild(githubAdapter, scope);
-  await requireActiveIssue(
-    githubAdapter,
-    verified.build.issue,
-    scope.policy.config,
-  );
+  const verified = await verifiedPullRequest(githubAdapter, scope);
+  await requireActiveIssue(githubAdapter, verified.issue, scope.policy.config);
   const checks = latestChecks(await githubAdapter.listChecks(scope.pr.headSha));
   const requiredChecks = [
     ...new Set([
@@ -5987,7 +6075,7 @@ async function verifyShip(
   const comments = await githubAdapter.listIssueComments(prNumber);
   const latest = latestReviewVerdicts(comments, scope.policy, scope.pr.headSha);
   const issue = hasRequiredReading(scope.policy.config)
-    ? await githubAdapter.getIssue(verified.build.issue)
+    ? await githubAdapter.getIssue(verified.issue)
     : undefined;
   const pushers = await githubAdapter.listPullRequestCommitActors(prNumber);
   const disallowed = reviewParticipantActors(scope, verified, pushers);
@@ -6001,13 +6089,18 @@ async function verifyShip(
           scope.policy,
           issue,
         ) ||
-          readingMismatch(
-            verified.evidence.readingList,
-            verdict?.artifact.readingList,
-          ) !== undefined)) ||
-      (scope.policy.config.authentication?.mode === "shared-login"
-        ? !independentWorker(verdict.artifact, verified.build, "reviewer")
-        : disallowed.has(verdict.comment.author))
+          (verified.kind === "builder" &&
+            readingMismatch(
+              verified.evidence.readingList,
+              verdict?.artifact.readingList,
+            ) !== undefined))) ||
+      !independentPullRequestReviewer(
+        scope,
+        verified,
+        verdict.artifact,
+        verdict.comment.author,
+        disallowed,
+      )
     );
   });
   if (missingVerdicts.length > 0) {
@@ -6079,7 +6172,9 @@ async function verifyShip(
       configDigest: scope.policy.configDigest,
       checks: requiredChecks,
       namespaces: scope.requiredNamespaces,
-      evidenceDigest: verified.evidence.digest,
+      ...(verified.kind === "operator"
+        ? { operatorLane: verified.lane }
+        : { evidenceDigest: verified.evidence.digest }),
       controlPlane: scope.controlPlane,
       highRisk: scope.highRisk,
     },
@@ -6177,11 +6272,24 @@ async function commandShipEnqueue(
         "Merged pull request differs from requested head",
       );
     }
-    const identity = decodeArtifact(observed.body, "build-record");
+    const operatorLane = await readOperatorLane(
+      githubAdapter,
+      observed,
+      policy.config,
+    );
+    if (operatorLane !== undefined && operatorLane.sha !== observed.headSha) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Merged operator pull request lacks a binding for its head",
+      );
+    }
+    const identity =
+      operatorLane ?? decodeArtifact(observed.body, "build-record");
     if (
       identity === undefined ||
-      identity.builder !== observed.author ||
-      !policy.config.roles.builders.includes(identity.builder)
+      (identity.kind === "build-record" &&
+        (identity.builder !== observed.author ||
+          !policy.config.roles.builders.includes(identity.builder)))
     ) {
       throw new OutcomeError(
         "BLOCKED",
@@ -6208,12 +6316,15 @@ async function commandShipEnqueue(
       identity.issue,
       "merged",
     );
-    const retirement = await retireConfirmedLane(
-      commandContext,
-      githubAdapter,
-      identity.issue,
-      observed.headSha,
-    );
+    const retirement =
+      identity.kind === "operator-lane"
+        ? undefined
+        : await retireConfirmedLane(
+            commandContext,
+            githubAdapter,
+            identity.issue,
+            observed.headSha,
+          );
     return success("Merge is already confirmed", {
       ...(children.length === 0 ? {} : { children }),
       pr: prNumber,
@@ -6221,7 +6332,7 @@ async function commandShipEnqueue(
       merged: true,
       mergeCommitSha: observed.mergeCommitSha,
       idempotent: true,
-      retirement,
+      ...(retirement === undefined ? {} : { retirement }),
     });
   }
   const verified = await verifyShip(githubAdapter, prNumber);
@@ -6239,7 +6350,7 @@ async function commandShipEnqueue(
   }
   await requireActiveIssue(
     githubAdapter,
-    verified.verified.build.issue,
+    verified.verified.issue,
     verified.scope.policy.config,
   );
   const currentBase = await requireCurrentBase(
@@ -6289,24 +6400,25 @@ async function commandShipEnqueue(
   }
   await recordIssueState(
     githubAdapter,
-    verified.verified.build.issue,
+    verified.verified.issue,
     merged ? "merged" : "merge-queued",
     verified.scope.policy.config,
   );
   const children = await recordEpicChildrenState(
     githubAdapter,
     verified.scope.policy.config,
-    verified.verified.build.issue,
+    verified.verified.issue,
     merged ? "merged" : "merge-queued",
   );
-  const retirement = merged
-    ? await retireConfirmedLane(
-        commandContext,
-        githubAdapter,
-        verified.verified.build.issue,
-        verified.scope.pr.headSha,
-      )
-    : undefined;
+  const retirement =
+    merged && verified.verified.kind === "builder"
+      ? await retireConfirmedLane(
+          commandContext,
+          githubAdapter,
+          verified.verified.issue,
+          verified.scope.pr.headSha,
+        )
+      : undefined;
   return success("Protected merge state verified", {
     ...verified.data,
     ...(children.length === 0 ? {} : { children }),
@@ -6616,7 +6728,9 @@ async function commandStatus(
   const resource = await githubAdapter.getIssueResource(Number(numberValue));
   if (resource.isPullRequest) {
     const pr = await githubAdapter.getPullRequest(resource.number);
-    const build = decodeArtifact(pr.body, "build-record");
+    const identity =
+      (await readOperatorLane(githubAdapter, pr, policy.config)) ??
+      decodeArtifact(pr.body, "build-record");
     return success("Pull request status inspected", {
       kind: "pull-request",
       number: pr.number,
@@ -6624,12 +6738,12 @@ async function commandStatus(
       headSha: pr.headSha,
       baseSha: pr.baseSha,
       next: pr.state.toLowerCase() === "open" ? "review" : "stop",
-      ...(build === undefined
+      ...(identity === undefined
         ? {}
         : {
             retryBudget: await readRetryBudget(
               githubAdapter,
-              build.issue,
+              identity.issue,
               policy.config,
               {
                 now: commandContext.clock.now(),
@@ -6638,7 +6752,7 @@ async function commandStatus(
             ),
             spend: await readLaneSpend(
               githubAdapter,
-              build.issue,
+              identity.issue,
               policy.config,
             ),
           }),
@@ -6872,6 +6986,231 @@ async function routeEpic(
   );
 }
 
+async function commandOperateBind(
+  commandContext: CommandContext,
+  parsed: ParsedArguments,
+): Promise<Outcome> {
+  rejectUnknownOptions(parsed, ["issue", "pr", "dry-run"]);
+  if (
+    (commandContext.environment ?? process.env).AGENT_PIPELINE_ROLE !==
+    undefined
+  ) {
+    throw new OutcomeError(
+      "UNAUTHORIZED",
+      "Only a human operator may bind an operator lane",
+    );
+  }
+  const issueNumber = integerOption(parsed, "issue");
+  const prNumber = integerOption(parsed, "pr");
+  const adapter = await github(commandContext);
+  const policy = await resolveDefaultPolicy(adapter);
+  const actor = await adapter.currentActor();
+  requireRole(actor, policy.config.github.humanApprovers, "human operator");
+  const [issue, pr, issueComments, prComments] = await Promise.all([
+    adapter.getIssueResource(issueNumber),
+    adapter.getPullRequest(prNumber),
+    adapter.listIssueComments(issueNumber),
+    adapter.listIssueComments(prNumber),
+  ]);
+  if (issue.isPullRequest || issue.state.toLowerCase() !== "open") {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Operator binding requires an open issue",
+    );
+  }
+  if (
+    issue.labels.includes("type:epic") ||
+    linkedEpicChild(issueComments, policy.config) !== undefined
+  ) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Operator binding requires a single-issue lane, not an epic or child",
+    );
+  }
+  if (pr.author !== actor) {
+    throw new OutcomeError(
+      "UNAUTHORIZED",
+      "The operator must author the pull request being bound",
+    );
+  }
+  if (
+    pr.state.toLowerCase() !== "open" ||
+    pr.isDraft ||
+    pr.autoMergeEnabled ||
+    (await adapter.mergeQueueState(prNumber)).queued
+  ) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "Operator binding requires an open, non-draft, unqueued pull request",
+    );
+  }
+  if (pr.baseRef !== policy.refName || pr.baseSha !== policy.commitSha) {
+    throw new OutcomeError(
+      "MOVED",
+      "Operator pull request must target the current trusted default branch",
+    );
+  }
+  await requireCurrentBase(adapter, pr);
+  assertOperatorClosingIssue(pr.body, issueNumber, adapter.repository);
+  await adapter.assertPullRequestClosesIssue(prNumber, issueNumber);
+  if (
+    decodeArtifact(pr.body, "build-record") !== undefined ||
+    trustedArtifacts(prComments, "build-record", policy.config.roles.builders)
+      .length > 0
+  ) {
+    throw new OutcomeError(
+      "CONFLICT",
+      "A builder pull request cannot be bound as an operator lane",
+    );
+  }
+  const claims = resolveLiveClaims(
+    issueComments,
+    issueNumber,
+    policy.config,
+    policy.commitSha,
+    policy.configDigest,
+    commandContext.clock.now(),
+  );
+  if (claims.length > 0) {
+    throw new OutcomeError(
+      "CONFLICT",
+      "Operator binding cannot take over a live builder claim",
+    );
+  }
+  const issueLane = operatorLaneForIssue(
+    issueComments,
+    issueNumber,
+    policy.config,
+  );
+  const prLane = operatorLaneForPullRequest(prComments, pr, policy.config);
+  if (
+    (issueLane !== undefined &&
+      (issueLane.pr !== prNumber || issueLane.actor !== actor)) ||
+    (prLane !== undefined && prLane.issue !== issueNumber)
+  ) {
+    throw new OutcomeError(
+      "CONFLICT",
+      "Operator lane is already bound to a different issue or pull request",
+    );
+  }
+  const conflicts = (await adapter.listPullRequests("open")).filter(
+    (candidate) => {
+      if (
+        candidate.number === prNumber ||
+        !policy.config.roles.builders.includes(candidate.author)
+      )
+        return false;
+      const build = decodeArtifact(candidate.body, "build-record");
+      return build?.issue === issueNumber && build.builder === candidate.author;
+    },
+  );
+  if (conflicts.length > 0) {
+    throw new OutcomeError(
+      "CONFLICT",
+      "Issue already has an active builder pull request",
+    );
+  }
+  const existing = [issueLane, prLane].find(
+    (lane) =>
+      lane?.sha === pr.headSha &&
+      lane.policySha === policy.commitSha &&
+      lane.configDigest === policy.configDigest,
+  );
+  const lane =
+    existing ??
+    OperatorLaneSchema.parse({
+      version: 1,
+      kind: "operator-lane",
+      issue: issueNumber,
+      pr: prNumber,
+      sha: pr.headSha,
+      actor,
+      policySha: policy.commitSha,
+      configDigest: policy.configDigest,
+      createdAt: commandContext.clock.now().toISOString(),
+    });
+  const body = encodeArtifact("operator-lane", lane);
+  const published = (comments: readonly GitHubComment[]) =>
+    comments.find(
+      (comment) => comment.author === actor && comment.body === body,
+    );
+  const issueRecord = published(issueComments);
+  const prRecord = published(prComments);
+  if (booleanOption(parsed, "dry-run")) {
+    return planned("Operator lane binding", { operatorLane: lane });
+  }
+  await assertPolicyCurrent(adapter, policy);
+  const live = await adapter.getPullRequest(prNumber);
+  if (
+    live.headSha !== pr.headSha ||
+    live.baseSha !== pr.baseSha ||
+    live.body !== pr.body ||
+    live.state.toLowerCase() !== "open" ||
+    live.isDraft
+  ) {
+    throw new OutcomeError(
+      "STALE",
+      "Pull request changed before operator binding",
+    );
+  }
+  const issueComment =
+    issueRecord ??
+    (await postCommentRecover(adapter, issueNumber, body, actor));
+  const prComment =
+    prRecord ?? (await postCommentRecover(adapter, prNumber, body, actor));
+  const after = await adapter.getPullRequest(prNumber);
+  if (
+    after.headSha !== pr.headSha ||
+    after.baseSha !== pr.baseSha ||
+    after.body !== pr.body ||
+    after.state.toLowerCase() !== "open" ||
+    after.isDraft
+  ) {
+    throw new OutcomeError(
+      "STALE",
+      "Pull request changed during operator binding",
+    );
+  }
+  await assertPolicyCurrent(adapter, policy);
+  const observed = await readOperatorLane(adapter, after, policy.config);
+  if (stableJson(observed) !== stableJson(lane)) {
+    throw new OutcomeError(
+      "CONFLICT",
+      "Operator lane binding changed during publication",
+    );
+  }
+  const state = stateFromLabels(
+    issue.labels,
+    policy.config.lifecycle?.statusAliases,
+  );
+  if (
+    state !== "review" &&
+    (existing === undefined ||
+      issueRecord === undefined ||
+      prRecord === undefined ||
+      [
+        "needs-triage",
+        "ready-for-human",
+        "ready-for-agent",
+        "claimed",
+        "planned",
+        "building",
+      ].includes(state))
+  ) {
+    await adapter.transitionStatusLabel(
+      issueNumber,
+      issue.labels,
+      "status:review",
+    );
+  }
+  return success("Operator lane bound", {
+    operatorLane: lane,
+    issueCommentId: issueComment.id,
+    prCommentId: prComment.id,
+    idempotent: issueRecord !== undefined && prRecord !== undefined,
+  });
+}
+
 async function commandOperate(
   commandContext: CommandContext,
   parsed: ParsedArguments,
@@ -7043,6 +7382,29 @@ async function calculateNextOperation(
             : "not dispatchable",
         );
       }
+      const operatorLane = operatorLaneForIssue(
+        comments,
+        resource.number,
+        policy.config,
+      );
+      if (operatorLane !== undefined) {
+        const candidate = await githubAdapter.getPullRequest(operatorLane.pr);
+        const binding = await readOperatorLane(
+          githubAdapter,
+          candidate,
+          policy.config,
+        );
+        if (binding === undefined) {
+          return answer(
+            null,
+            "operator lane publication is incomplete; the operator must bind again",
+          );
+        }
+        return await commandOperate(commandContext, {
+          positionals: [],
+          options: new Map([["pr", [String(candidate.number)]]]),
+        });
+      }
       const linked = prs.filter((candidate) => {
         if (!policy.config.roles.builders.includes(candidate.author))
           return false;
@@ -7104,8 +7466,14 @@ async function calculateNextOperation(
   const prNumber = integerOption(parsed, "pr");
   const githubAdapter = await github(commandContext);
   const live = await githubAdapter.getPullRequest(prNumber);
+  const routingPolicy = await resolvePullRequestBasePolicy(githubAdapter, live);
+  const operatorLane = await readOperatorLane(
+    githubAdapter,
+    live,
+    routingPolicy.config,
+  );
   const buildIdentity = decodeArtifact(live.body, "build-record");
-  const linkedIssue = buildIdentity?.issue;
+  const linkedIssue = operatorLane?.issue ?? buildIdentity?.issue;
   const target: OperationTarget = {
     kind: "pull-request",
     number: prNumber,
@@ -7120,6 +7488,7 @@ async function calculateNextOperation(
   ) =>
     success("Next PR operation calculated", {
       target,
+      ...(operatorLane === undefined ? {} : { lane: "operator" }),
       next,
       stop,
       baseSha: live.baseSha,
@@ -7135,11 +7504,18 @@ async function calculateNextOperation(
         : "pull request is closed",
     );
   }
+  if (
+    operatorLane === undefined &&
+    buildIdentity === undefined &&
+    routingPolicy.config.github.humanApprovers.includes(live.author)
+  ) {
+    return answer(null, "operator must bind the pull request to its issue");
+  }
   if (linkedIssue !== undefined) {
     const issue = await githubAdapter.getIssue(linkedIssue);
     if (issue.state.toLowerCase() !== "open")
       return answer(null, "issue is closed");
-    const policy = await resolvePullRequestBasePolicy(githubAdapter, live);
+    const policy = routingPolicy;
     const reason = inactiveIssueReason(issue, policy.config);
     if (reason !== undefined) return answer(null, reason);
     spend = await readLaneSpend(githubAdapter, linkedIssue, policy.config);
@@ -7156,6 +7532,8 @@ async function calculateNextOperation(
     const stop = retryBudgetStop(retryBudget);
     if (stop !== undefined) return answer(null, stop, { retryBudget });
   }
+  if (live.isDraft && operatorLane !== undefined)
+    return answer(null, "operator must mark the pull request ready for review");
   if (live.isDraft)
     return answer("builder", null, { reason: "pull request is draft" });
   const queue = await githubAdapter.mergeQueueState(prNumber);
@@ -7165,27 +7543,54 @@ async function calculateNextOperation(
     await requireCurrentBase(githubAdapter, live);
   } catch (error) {
     if (error instanceof OutcomeError && error.outcome.code === "STALE") {
-      return answer("builder", null, {
-        reason: error.outcome.message,
-        blocked: error.outcome,
-      });
+      return answer(
+        operatorLane === undefined ? "builder" : null,
+        operatorLane === undefined
+          ? null
+          : "operator must synchronize the pull request and bind again",
+        {
+          reason: error.outcome.message,
+          blocked: error.outcome,
+        },
+      );
     }
     throw error;
   }
   const scope = await reviewScope(githubAdapter, prNumber);
   try {
-    await verifiedBuild(githubAdapter, scope);
+    await verifiedPullRequest(githubAdapter, scope);
   } catch (error) {
     if (
       error instanceof OutcomeError &&
       ["BLOCKED", "STALE"].includes(error.outcome.code)
     ) {
-      return answer("builder", null, {
-        reason: "current build evidence is missing or stale",
-        blocked: error.outcome,
-      });
+      return answer(
+        operatorLane === undefined ? "builder" : null,
+        operatorLane === undefined
+          ? null
+          : "operator must update the pull request and bind again",
+        {
+          reason:
+            operatorLane === undefined
+              ? "current build evidence is missing or stale"
+              : "current operator binding is missing or stale",
+          blocked: error.outcome,
+        },
+      );
     }
     throw error;
+  }
+  if (
+    operatorLane !== undefined &&
+    [
+      ...latestReviewVerdicts(
+        await githubAdapter.listIssueComments(prNumber),
+        scope.policy,
+        scope.pr.headSha,
+      ).values(),
+    ].some(({ artifact }) => artifact.verdict === "request-changes")
+  ) {
+    return answer(null, "operator changes are required");
   }
   const ci = await inspectCi(githubAdapter, scope);
   if (ci.classification === "pending") {
@@ -7195,17 +7600,32 @@ async function calculateNextOperation(
     return answer("ci-healer", null, { ci });
   }
   if (ci.classification === "builder") {
-    return answer("builder", null, { ci });
+    return answer(
+      operatorLane === undefined ? "builder" : null,
+      operatorLane === undefined ? null : "operator must repair failing CI",
+      {
+        ci:
+          operatorLane === undefined
+            ? ci
+            : { ...ci, action: "operator-repair" },
+      },
+    );
   }
   try {
     const ship = await verifyShip(githubAdapter, prNumber);
     return answer("shipper", null, { ship: ship.data });
   } catch (error) {
     if (error instanceof OutcomeError && error.outcome.code === "STALE") {
-      return answer("builder", null, {
-        reason: error.outcome.message,
-        blocked: error.outcome,
-      });
+      return answer(
+        operatorLane === undefined ? "builder" : null,
+        operatorLane === undefined
+          ? null
+          : "operator must update the pull request and bind again",
+        {
+          reason: error.outcome.message,
+          blocked: error.outcome,
+        },
+      );
     }
     if (error instanceof OutcomeError && error.outcome.code === "BLOCKED") {
       if (error.outcome.message.includes("human approval")) {
@@ -7227,7 +7647,9 @@ async function calculateNextOperation(
         )
         .at(-1)?.artifact;
       return answer(
-        changes?.verdict === "request-changes" ? "builder" : "reviewer",
+        operatorLane === undefined && changes?.verdict === "request-changes"
+          ? "builder"
+          : "reviewer",
         null,
         {
           blocked: error.outcome,
@@ -7456,6 +7878,8 @@ async function executeCommandOnce(
     return await commandStatus(commandContext, parsed);
   }
   if (group === "operate") {
+    if (second === "bind" && third === undefined)
+      return await commandOperateBind(commandContext, parsed);
     if (second === "next-state") {
       setOption(parsed, "number", third);
     } else {

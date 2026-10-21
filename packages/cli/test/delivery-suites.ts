@@ -2495,6 +2495,495 @@ process.stdout.write('{"result":"published"}\\n');
   });
 }
 
+async function operatorFixture(overrides: Partial<PipelineConfig> = {}) {
+  const f = await fixture(
+    overrides,
+    path.resolve("test/fixtures/dispatch-main.mjs"),
+    false,
+  );
+  const tokens = {
+    HUMAN_FIXTURE_TOKEN: "local-operator-fixture-credential",
+    REVIEWER_FIXTURE_TOKEN: "local-reviewer-fixture-credential",
+    SHIPPER_FIXTURE_TOKEN: "local-shipper-fixture-credential",
+  };
+  await writeFile(
+    path.join(f.home, "pipeline-config/config.yml"),
+    JSON.stringify({
+      schemaVersion: 1,
+      orchestrator: "human",
+      credentials: {
+        operator: { actor: "human", tokenEnv: "HUMAN_FIXTURE_TOKEN" },
+        reviewer: { actor: "reviewer", tokenEnv: "REVIEWER_FIXTURE_TOKEN" },
+        shipper: { actor: "shipper", tokenEnv: "SHIPPER_FIXTURE_TOKEN" },
+        builder: { actor: "builder", tokenEnv: "BUILDER_FIXTURE_TOKEN" },
+      },
+    }),
+  );
+  await writeFile(
+    path.join(f.repo, "src/main.txt"),
+    "operator-authored change\n",
+  );
+  f.git("add", "src/main.txt");
+  f.git("commit", "--quiet", "-m", "docs: record operator change");
+  f.git("push", "--quiet", f.remote, "feature");
+  const headSha = f.git("rev-parse", "HEAD");
+  await f.update({
+    actor: "human",
+    actorsByToken: {
+      [tokens.HUMAN_FIXTURE_TOKEN]: "human",
+      [tokens.REVIEWER_FIXTURE_TOKEN]: "reviewer",
+      [tokens.SHIPPER_FIXTURE_TOKEN]: "shipper",
+      "local-delivery-builder-fixture-secret": "builder",
+    },
+    prs: {
+      "7": {
+        number: 7,
+        title: "docs: record operator change",
+        body: "## Summary\n\nOperator change.\n\n## Issue contract\n\nCloses #9\n\n## Verification\n\nRequired CI.\n\n## Deviations\n\nNone.\n\n## Evidence\n\nRequired CI at this head.",
+        author: "human",
+        state: "open",
+        headSha,
+      },
+    },
+  });
+  const cli = (...args: string[]) => f.runCli(f.repo, args, tokens, 90_000);
+  const bind = (...args: string[]) =>
+    cli("operate", "bind", "--issue", "9", "--pr", "7", ...args);
+  const readState = async () =>
+    JSON.parse(await readFile(f.statePath, "utf8")) as {
+      prs: Record<
+        string,
+        {
+          body: string;
+          author: string;
+          headSha: string;
+          state: string;
+          draft?: boolean;
+        }
+      >;
+      comments: Record<
+        string,
+        Array<{ id: number; body: string; user: { login: string } }>
+      >;
+      issues: Record<string, { labels: string[] }>;
+      calls: unknown[];
+    };
+  const updatePr = async (
+    values: Partial<Awaited<ReturnType<typeof readState>>["prs"][string]>,
+  ) => {
+    const state = await readState();
+    await f.update({
+      prs: { ...state.prs, "7": { ...state.prs["7"], ...values } },
+    });
+  };
+  const verdict = (decision = "approve", sha = headSha) =>
+    cli(
+      "review",
+      "post",
+      "--pr",
+      "7",
+      "--sha",
+      sha,
+      "--namespace",
+      "source",
+      "--verdict",
+      decision,
+      "--summary",
+      "Fixture independent review.",
+    );
+  return { ...f, cli, bind, readState, updatePr, verdict, headSha, tokens };
+}
+
+export function operatorLaneTests() {
+  describe("real CLI local delivery: operator lanes", () => {
+    it("binds idempotently, routes to review, and ships with the ordinary gates", async () => {
+      const f = await operatorFixture();
+      expect(f.bind("--dry-run")).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: { planned: true },
+      });
+      expect((await f.readState()).comments).toEqual({});
+      expect(f.bind()).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: {
+          operatorLane: { issue: 9, pr: 7, sha: f.headSha, actor: "human" },
+        },
+      });
+      expect(f.bind()).toMatchObject({ ok: true, data: { idempotent: true } });
+      const state = await f.readState();
+      expect(state.comments["9"]).toHaveLength(1);
+      expect(state.comments["7"]).toHaveLength(1);
+      expect(state.issues["9"]!.labels).toEqual(["status:review"]);
+      expect(f.cli("operate", "next-state", "9")).toMatchObject({
+        ok: true,
+        data: {
+          next: "reviewer",
+          stop: null,
+          lane: "operator",
+          target: { issue: 9, number: 7 },
+        },
+      });
+      expect(f.cli("review", "scope", "--pr", "7")).toMatchObject({
+        ok: true,
+        data: {
+          operatorLane: { issue: 9 },
+          verification: { source: "required-ci", sha: f.headSha },
+          disallowedReviewers: ["human"],
+        },
+      });
+      expect(f.cli("ship", "check", "--pr", "7")).toMatchObject({
+        ok: false,
+        code: "BLOCKED",
+        message: "Trusted independent verdicts are missing",
+      });
+      expect(f.verdict()).toMatchObject({ ok: true });
+      expect(f.cli("ship", "check", "--pr", "7")).toMatchObject({ ok: true });
+      expect(
+        f.cli("ship", "enqueue", "--pr", "7", "--sha", f.headSha, "--dry-run"),
+      ).toMatchObject({ ok: true });
+      await f.update({
+        checks: [
+          { id: 1, name: "test", status: "completed", conclusion: "failure" },
+        ],
+      });
+      expect(f.cli("ship", "check", "--pr", "7")).toMatchObject({
+        ok: false,
+        code: "BLOCKED",
+        data: { failedChecks: ["test"] },
+      });
+      expect(f.cli("operate", "next-state", "9")).toMatchObject({
+        ok: true,
+        data: { next: null, stop: "operator must repair failing CI" },
+      });
+      await f.update({
+        checks: [
+          { id: 1, name: "test", status: "completed", conclusion: "success" },
+        ],
+        mergeOnEnqueue: true,
+      });
+      expect(
+        f.cli("ship", "enqueue", "--pr", "7", "--sha", f.headSha),
+      ).toMatchObject({
+        ok: true,
+        data: { merged: true, sha: f.headSha },
+      });
+      expect((await f.readState()).issues["9"]!.labels).toEqual([
+        "status:merged",
+      ]);
+      expect(
+        f.cli("ship", "enqueue", "--pr", "7", "--sha", f.headSha),
+      ).toMatchObject({
+        ok: true,
+        data: { idempotent: true, merged: true },
+      });
+    }, 90_000);
+
+    it("starts an isolated reviewer with required reading and no builder claim", async () => {
+      const f = await operatorFixture({ readFirst: [".agent-pipeline.yml"] });
+      expect(f.bind()).toMatchObject({ ok: true });
+      const worker = path.join(f.root, "bin", "copilot");
+      await writeFile(
+        worker,
+        `#!/usr/bin/env node
+import {readFileSync} from 'node:fs';
+import path from 'node:path';
+import {spawnSync} from 'node:child_process';
+import {digest,stableJson} from ${JSON.stringify(path.resolve("dist/artifacts.js"))};
+if (process.env.AGENT_PIPELINE_ROLE !== 'reviewer') throw new Error('Not a reviewer');
+const manifest = JSON.parse(readFileSync(path.join(process.env.AGENT_PIPELINE_STAGE_DIRECTORY,'reading/manifest.json'),'utf8'));
+const result = spawnSync('agent-pipeline', ['review','post','--pr','7',
+  '--sha',${JSON.stringify(f.headSha)},'--namespace','source','--verdict','approve',
+  '--summary','Fixture independent review.','--reading-digest',digest(stableJson(manifest.readingList))],
+  {cwd:process.cwd(),env:process.env,encoding:'utf8'});
+if (result.status !== 0) throw new Error(result.stdout + result.stderr);
+process.stdout.write('{"result":"reviewed"}\\n');
+`,
+      );
+      await chmod(worker, 0o755);
+      const outcome = f.cli(
+        "agent",
+        "run",
+        "--role",
+        "reviewer",
+        "--pr",
+        "7",
+        "--runtime",
+        "copilot",
+      );
+      expect(outcome, JSON.stringify(outcome)).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: { issue: 9, pr: 7, workerCount: 1, execution: "completed" },
+      });
+      const state = await f.readState();
+      expect(
+        state.comments["9"]!.some((comment) =>
+          comment.body.includes("agent-pipeline:claim:"),
+        ),
+      ).toBe(false);
+      expect(
+        state.comments["7"]!.some((comment) => {
+          const verdict = decodeArtifact(comment.body, "review-verdict");
+          return (
+            verdict?.verdict === "approve" &&
+            verdict.readingList?.sources[0]?.commitSha === f.baseSha
+          );
+        }),
+      ).toBe(true);
+      expect(f.cli("ship", "check", "--pr", "7")).toMatchObject({ ok: true });
+    }, 90_000);
+
+    it("keeps request-changes, stale heads and drafts with the operator, never a builder", async () => {
+      const f = await operatorFixture();
+      expect(f.bind()).toMatchObject({ ok: true });
+      expect(f.verdict("request-changes")).toMatchObject({ ok: true });
+      expect(f.cli("operate", "next-state", "9")).toMatchObject({
+        ok: true,
+        data: { next: null, stop: "operator changes are required" },
+      });
+      expect(
+        f.cli("claim", "acquire", "--issue", "9", "--lane-nonce", nonce),
+      ).toMatchObject({
+        ok: false,
+        code: "BLOCKED",
+        message: "Operator lanes cannot be claimed by builders",
+      });
+      expect(
+        f.cli("build", "prepare", "--issue", "9", "--lane-nonce", nonce),
+      ).toMatchObject({
+        ok: false,
+        code: "BLOCKED",
+        message: "Operator lanes cannot be built by role agents",
+      });
+      await f.updatePr({ draft: true });
+      expect(f.cli("operate", "next-state", "9")).toMatchObject({
+        ok: true,
+        data: {
+          next: null,
+          stop: "operator must mark the pull request ready for review",
+        },
+      });
+      await writeFile(path.join(f.repo, "src/main.txt"), "operator repair\n");
+      f.git("add", "src/main.txt");
+      f.git("commit", "--quiet", "-m", "docs: repair operator change");
+      f.git("push", "--quiet", f.remote, "feature");
+      const nextSha = f.git("rev-parse", "HEAD");
+      await f.updatePr({ draft: false, headSha: nextSha });
+      expect(f.cli("operate", "next-state", "9")).toMatchObject({
+        ok: true,
+        data: {
+          next: null,
+          stop: "operator must update the pull request and bind again",
+        },
+      });
+      expect(f.cli("ship", "check", "--pr", "7")).toMatchObject({
+        ok: false,
+        code: "STALE",
+      });
+      expect(f.bind()).toMatchObject({
+        ok: true,
+        data: { operatorLane: { sha: nextSha } },
+      });
+      expect(f.cli("operate", "next-state", "9")).toMatchObject({
+        ok: true,
+        data: { next: "reviewer" },
+      });
+      expect(f.cli("ship", "check", "--pr", "7")).toMatchObject({
+        ok: false,
+        code: "BLOCKED",
+      });
+      expect(f.verdict("approve", nextSha)).toMatchObject({ ok: true });
+      expect(f.cli("ship", "check", "--pr", "7")).toMatchObject({ ok: true });
+    }, 90_000);
+
+    it("preserves independent human approval for operator-authored control-plane changes", async () => {
+      const f = await operatorFixture({
+        controlPlanePaths: ["src/**"],
+        github: {
+          requiredChecks: ["test"],
+          humanApprovers: ["human", "human2"],
+        },
+      });
+      expect(f.bind()).toMatchObject({ ok: true });
+      expect(f.verdict()).toMatchObject({ ok: true });
+      const approval = {
+        id: 100,
+        user: { login: "human" },
+        state: "APPROVED",
+        commit_id: f.headSha,
+        submitted_at: "2026-10-21T00:00:00Z",
+      };
+      await f.update({ reviews: [approval] });
+      expect(f.cli("ship", "check", "--pr", "7")).toMatchObject({
+        ok: false,
+        code: "BLOCKED",
+        data: { eligibleHumanApprovers: ["human2"] },
+      });
+      await f.update({ reviews: [{ ...approval, user: { login: "human2" } }] });
+      expect(f.cli("ship", "check", "--pr", "7")).toMatchObject({ ok: true });
+      await f.update({
+        reviews: [
+          { ...approval, user: { login: "human2" }, commit_id: f.baseSha },
+        ],
+      });
+      expect(f.cli("ship", "enqueue", "--pr", "7", "--dry-run")).toMatchObject({
+        ok: false,
+        code: "BLOCKED",
+      });
+    }, 90_000);
+
+    it.each([
+      "No closing issue.",
+      "Closes #10",
+      "Closes #9\nFixes #10",
+      "Closes #9, #10",
+      "<!-- Closes #9 -->",
+      "```\nCloses #9\n```",
+      "    Closes #9",
+      "Closes other/repo#9",
+    ])(
+      "refuses a body that does not close exactly the bound issue: %s",
+      async (body) => {
+        const f = await operatorFixture();
+        await f.updatePr({ body });
+        expect(f.bind()).toMatchObject({ ok: false, code: "BLOCKED" });
+        expect((await f.readState()).comments).toEqual({});
+      },
+      30_000,
+    );
+
+    it("requires GitHub to confirm the sole closing reference and fails closed on unreadable references", async () => {
+      const f = await operatorFixture();
+      await f.update({
+        closingIssues: [
+          { number: 9, repository: { nameWithOwner: "owner/repo" } },
+          { number: 10, repository: { nameWithOwner: "other/repo" } },
+        ],
+      });
+      expect(f.bind("--dry-run")).toMatchObject({ ok: false, code: "BLOCKED" });
+      await f.update({ closingIssues: [], moreClosingIssues: true });
+      expect(f.bind()).toMatchObject({ ok: false, code: "BLOCKED" });
+      await f.update({
+        closingIssues: [{ unexpected: true }],
+        moreClosingIssues: false,
+      });
+      expect(f.bind()).toMatchObject({ ok: false, code: "MALFORMED" });
+      expect((await f.readState()).comments).toEqual({});
+    }, 30_000);
+
+    it("refuses non-human authors, worker authority and incomplete or forged bindings", async () => {
+      const f = await operatorFixture();
+      await f.updatePr({ author: "builder" });
+      expect(f.bind()).toMatchObject({ ok: false, code: "UNAUTHORIZED" });
+      const managed = f.runCli(
+        f.repo,
+        ["operate", "bind", "--issue", "9", "--pr", "7"],
+        {
+          ...f.tokens,
+          AGENT_PIPELINE_ROLE: "builder",
+        },
+      );
+      expect(managed).toMatchObject({ ok: false, code: "UNAUTHORIZED" });
+      await f.update({
+        actorsByToken: { [f.tokens.HUMAN_FIXTURE_TOKEN]: "builder" },
+      });
+      expect(f.bind("--dry-run")).toMatchObject({
+        ok: false,
+        code: "UNAUTHORIZED",
+      });
+      await f.update({
+        actorsByToken: { [f.tokens.HUMAN_FIXTURE_TOKEN]: "human" },
+      });
+      await f.updatePr({ author: "human" });
+      expect(f.bind()).toMatchObject({ ok: true });
+      const state = await f.readState();
+      await f.update({ comments: { ...state.comments, "7": [] } });
+      expect(f.cli("operate", "next-state", "9")).toMatchObject({
+        ok: true,
+        data: {
+          next: null,
+          stop: "operator lane publication is incomplete; the operator must bind again",
+        },
+      });
+      expect(f.cli("operate", "next-state", "--pr", "7")).toMatchObject({
+        ok: true,
+        data: {
+          next: null,
+          stop: "operator must bind the pull request to its issue",
+        },
+      });
+      expect(f.bind()).toMatchObject({ ok: true });
+      const repaired = await f.readState();
+      repaired.comments["7"]![0]!.user.login = "builder";
+      await f.update({ comments: repaired.comments });
+      expect(f.cli("review", "scope", "--pr", "7")).toMatchObject({
+        ok: false,
+        code: "BLOCKED",
+        message: "Exactly one current trusted build identity is required",
+      });
+    }, 90_000);
+
+    it("keeps a base synchronization with the operator and requires a fresh policy binding", async () => {
+      const f = await operatorFixture();
+      expect(f.bind()).toMatchObject({ ok: true });
+      const nextBase = f.git(
+        "commit-tree",
+        `${f.baseSha}^{tree}`,
+        "-p",
+        f.baseSha,
+        "-m",
+        "Sibling base change",
+      );
+      f.git("push", "--quiet", f.remote, `${nextBase}:refs/heads/main`);
+      await f.update({ baseSha: nextBase });
+      expect(f.cli("operate", "next-state", "9")).toMatchObject({
+        ok: true,
+        data: {
+          next: null,
+          stop: "operator must synchronize the pull request and bind again",
+        },
+      });
+      expect(f.cli("ship", "check", "--pr", "7")).toMatchObject({
+        ok: false,
+        code: "STALE",
+      });
+      f.git("merge", "--quiet", "--no-edit", nextBase);
+      f.git("push", "--quiet", f.remote, "feature");
+      await f.updatePr({ headSha: f.git("rev-parse", "HEAD") });
+      expect(f.bind()).toMatchObject({
+        ok: true,
+        data: { operatorLane: { policySha: nextBase } },
+      });
+      expect(f.cli("operate", "next-state", "9")).toMatchObject({
+        ok: true,
+        data: { next: "reviewer" },
+      });
+    }, 90_000);
+
+    it("does not take over a builder claim or let an unconfigured human bind", async () => {
+      const f = await operatorFixture();
+      expect(
+        f.cli("claim", "acquire", "--issue", "9", "--lane-nonce", nonce),
+      ).toMatchObject({ ok: true });
+      expect(f.bind()).toMatchObject({
+        ok: false,
+        code: "CONFLICT",
+        message: "Operator binding cannot take over a live builder claim",
+      });
+      const unconfigured = await operatorFixture({
+        github: { requiredChecks: ["test"], humanApprovers: ["human2"] },
+      });
+      expect(unconfigured.bind()).toMatchObject({
+        ok: false,
+        code: "UNAUTHORIZED",
+      });
+      expect((await unconfigured.readState()).comments).toEqual({});
+    }, 90_000);
+  });
+}
+
 export function scopedCommitTests() {
   describe("real CLI local delivery: scoped commits", () => {
     it("persists inline planner input and independently checks it without a local plan file", async () => {

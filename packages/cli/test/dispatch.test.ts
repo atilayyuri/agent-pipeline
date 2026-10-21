@@ -1249,6 +1249,7 @@ describe("credential-aware command dispatch", () => {
     ["plan-epic", "approve", "--issue", "9", "--digest", "f".repeat(64)],
     ["epic", "materialize", "--epic", "9"],
     ["retry", "reset", "--issue", "9", "--reason", "Human decision"],
+    ["operate", "bind", "--issue", "9", "--pr", "7"],
     ["decide", "record"],
     ["release", "authorize", "--pr", "7"],
     ["review", "post", "--pr", "7"],

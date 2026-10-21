@@ -1080,6 +1080,68 @@ export class GitHubAdapter {
     }));
   }
 
+  async assertPullRequestClosesIssue(
+    number: number,
+    issue: number,
+  ): Promise<void> {
+    const [owner, name] = this.repository.split("/");
+    const query =
+      "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){closingIssuesReferences(first:2){nodes{number repository{nameWithOwner}} pageInfo{hasNextPage}}}}}";
+    const text = await this.gh([
+      "api",
+      "graphql",
+      "-f",
+      `query=${query}`,
+      "-F",
+      `owner=${owner!}`,
+      "-F",
+      `name=${name!}`,
+      "-F",
+      `number=${number}`,
+    ]);
+    const response = this.parse(
+      z.object({
+        errors: z.array(z.never()).optional(),
+        data: z.object({
+          repository: z.object({
+            pullRequest: z.object({
+              closingIssuesReferences: z.object({
+                nodes: z.array(
+                  z.object({
+                    number: z.number().int().positive(),
+                    repository: z.object({ nameWithOwner: z.string().min(1) }),
+                  }),
+                ),
+                pageInfo: z.object({ hasNextPage: z.boolean() }),
+              }),
+            }),
+          }),
+        }),
+      }),
+      text,
+      "pull request closing issues",
+    );
+    const references =
+      response.data.repository.pullRequest.closingIssuesReferences;
+    if (
+      references.pageInfo.hasNextPage ||
+      references.nodes.length !== 1 ||
+      references.nodes[0]!.number !== issue ||
+      references.nodes[0]!.repository.nameWithOwner.toLowerCase() !==
+        this.repository.toLowerCase()
+    ) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "GitHub must confirm that the pull request closes exactly the bound issue",
+        {
+          issue,
+          pr: number,
+          closingIssues: references,
+        },
+      );
+    }
+  }
+
   async mergeQueueState(
     number: number,
   ): Promise<{ queued: boolean; position?: number }> {

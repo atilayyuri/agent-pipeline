@@ -14,7 +14,7 @@ export function isTransientGitHubFailure(detail: string): boolean {
     (/\b403\b|forbidden/i.test(detail) && !/rate limit/i.test(detail))
   )
     return false;
-  return /timeout|timed out|temporar|502|503|504|connection reset|connection refused|no such host|network is unreachable|unexpected EOF|broken pipe|error connecting to/i.test(
+  return /timeout|timed out|deadline exceeded|temporar|502|503|504|connection reset|connection refused|no such host|network is unreachable|unexpected EOF|broken pipe|error connecting to/i.test(
     detail,
   );
 }

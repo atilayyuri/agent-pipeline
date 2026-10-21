@@ -28,7 +28,9 @@ export function gitHubRateLimit(
   const header = (name: string) =>
     new RegExp(`^${name}:[ \\t]*([^\\r\\n]+)`, "im").exec(headers)?.[1]?.trim();
   if (
-    !/\brate[ -]limit|secondary rate|abuse detection|\b429\b/i.test(detail) &&
+    !/\brate[ -]limit|secondary rate|abuse detection|\bHTTP[ \t]+429\b/i.test(
+      detail,
+    ) &&
     status !== "429" &&
     !(
       status === "403" &&

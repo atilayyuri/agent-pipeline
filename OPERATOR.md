@@ -407,6 +407,10 @@ including when the supervisor cancels or fails the stage after claim loss.
 GitHub primary and secondary rate limits return `RATE_LIMITED` (exit 23) with
 the `resetAt` field in `data` from `x-ratelimit-reset` or `retry-after`, or `null` when no
 valid reset is supplied. They never use the 250/500 ms transient retry schedule.
+HTTP 429 is recognized from the response status or an explicit `HTTP 429` error,
+not from a resource number in a request URL. Network timeouts, including
+`context deadline exceeded`, retain transient read retries; ambiguous writes
+still require read-back rather than replay.
 The supervisor reports a rate-limited lane as `phase: waiting`, with reason
 `rate-limited` and `resetAt`, rather than `needs-operator`. A worker-reported
 `RATE_LIMITED` stop retains its reset time without another routing read.

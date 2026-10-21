@@ -92,6 +92,64 @@ describe("GitHub rate-limit outcomes", () => {
     ).toEqual({ resetAt });
   });
 
+  it("recognizes an explicit HTTP 429 error without response headers", async () => {
+    const runner = new FakeProcessRunner([
+      result("", 1, "gh: Too Many Requests (HTTP 429)"),
+    ]);
+    await expect(
+      new GitHubAdapter(runner, "owner/repo", ".").currentActor(),
+    ).rejects.toMatchObject({
+      outcome: {
+        code: "RATE_LIMITED",
+        retryable: false,
+        data: { resetAt: null },
+      },
+    });
+    expect(runner.requests).toHaveLength(1);
+    expect(setTimeout).not.toHaveBeenCalled();
+  });
+
+  it.each(["context deadline exceeded", "read: connection reset by peer"])(
+    "preserves transient reads and ambiguous writes for issue 429: %s",
+    async (failure) => {
+      const readDetail = `Get "https://api.github.com/repos/owner/repo/issues/429": ${failure}`;
+      expect(gitHubRateLimit(readDetail)).toBeUndefined();
+      const readRunner = new FakeProcessRunner(
+        Array.from({ length: 3 }, () => result("", 1, readDetail)),
+      );
+      await expect(
+        new GitHubAdapter(readRunner, "owner/repo", ".").getIssue(429),
+      ).rejects.toMatchObject({
+        outcome: { code: "TRANSIENT", retryable: true },
+      });
+      expect(readRunner.requests).toHaveLength(3);
+      expect(setTimeout).toHaveBeenNthCalledWith(1, 250, undefined, {
+        signal: undefined,
+      });
+      expect(setTimeout).toHaveBeenNthCalledWith(2, 500, undefined, {
+        signal: undefined,
+      });
+
+      const writeDetail = `Post "https://api.github.com/repos/owner/repo/issues/429/comments": ${failure}`;
+      expect(gitHubRateLimit(writeDetail)).toBeUndefined();
+      const writeRunner = new FakeProcessRunner([result("", 1, writeDetail)]);
+      await expect(
+        new GitHubAdapter(writeRunner, "owner/repo", ".").postComment(
+          429,
+          "body",
+        ),
+      ).rejects.toMatchObject({
+        outcome: {
+          code: "UNKNOWN",
+          retryable: false,
+          data: { cause: { code: "TRANSIENT", retryable: true } },
+        },
+      });
+      expect(writeRunner.requests).toHaveLength(1);
+      expect(setTimeout).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it.each([401, 404])("does not turn HTTP %s into a rate limit", (status) => {
     expect(
       gitHubRateLimit(

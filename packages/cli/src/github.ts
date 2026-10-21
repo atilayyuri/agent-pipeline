@@ -1449,6 +1449,7 @@ export class GitHubAdapter {
   async failedWorkflowStepLogs(
     runId: number,
     expectedSha: string,
+    expectedJobId: number,
   ): Promise<CiStepLog[]> {
     requireSha(expectedSha, "CI findings SHA");
     const run = await this.getWorkflowRun(runId);
@@ -1484,6 +1485,7 @@ export class GitHubAdapter {
     );
     const steps: CiStepLog[] = [];
     for (const job of pages.flatMap((page) => page.jobs)) {
+      if (job.id !== expectedJobId) continue;
       if (job.run_id !== runId || job.head_sha !== expectedSha)
         throw new OutcomeError(
           "STALE",
@@ -1540,7 +1542,7 @@ export class GitHubAdapter {
     if (steps.length === 0)
       throw new OutcomeError(
         "GITHUB_FAILURE",
-        "Failing workflow has no readable failing step logs",
+        `Failing check job ${expectedJobId} has no readable failing step logs`,
       );
     const observed = await this.getWorkflowRun(runId);
     if (

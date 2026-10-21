@@ -3,6 +3,7 @@ import type { GitHubAdapter, GitHubCheck } from "./github.js";
 import { OutcomeError } from "./outcome.js";
 
 export const CI_STEP_LOG_BYTE_CAP = 4_096;
+export const CI_FINDINGS_BYTE_CAP = 32_768;
 
 export const CiStepLogSchema = z.object({
   jobId: z.number().int().positive(),
@@ -24,12 +25,14 @@ const checkIdentity = {
   id: z.number().int().positive(),
   name: z.string().min(1),
 };
-const presentCheckSchema = z.object({
-  ...checkIdentity,
-  state: z.literal("present"),
-  runId: z.number().int().positive(),
-  steps: z.array(CiStepLogSchema).min(1),
-});
+const presentCheckSchema = z
+  .object({
+    ...checkIdentity,
+    state: z.literal("present"),
+    runId: z.number().int().positive(),
+    steps: z.array(CiStepLogSchema).min(1),
+  })
+  .refine((check) => check.steps.every((step) => step.jobId === check.id));
 const unreadableCheckSchema = z.object({
   ...checkIdentity,
   state: z.literal("unreadable"),
@@ -38,7 +41,7 @@ const unreadableCheckSchema = z.object({
 });
 const sha = z.string().regex(/^[0-9a-f]{40}$/);
 
-export const BuildCiFindingsSchema = z.discriminatedUnion("state", [
+const ciFindingsSchema = z.discriminatedUnion("state", [
   z.object({
     state: z.literal("present"),
     sha,
@@ -53,6 +56,7 @@ export const BuildCiFindingsSchema = z.discriminatedUnion("state", [
     state: z.literal("unreadable"),
     sha,
     reason: z.string().min(1),
+    omittedChecks: z.number().int().nonnegative().optional(),
     failures: z.array(
       z.discriminatedUnion("state", [
         presentCheckSchema,
@@ -62,7 +66,33 @@ export const BuildCiFindingsSchema = z.discriminatedUnion("state", [
   }),
 ]);
 
+export const BuildCiFindingsSchema = ciFindingsSchema.refine(
+  (findings) =>
+    Buffer.byteLength(JSON.stringify(findings), "utf8") <= CI_FINDINGS_BYTE_CAP,
+);
+
 export type BuildCiFindings = z.infer<typeof BuildCiFindingsSchema>;
+
+function capCiFindings(findings: BuildCiFindings): BuildCiFindings {
+  if (
+    Buffer.byteLength(JSON.stringify(findings), "utf8") <= CI_FINDINGS_BYTE_CAP
+  )
+    return findings;
+  const bounded = {
+    state: "unreadable" as const,
+    sha: findings.sha,
+    reason: `CI findings exceeded the ${CI_FINDINGS_BYTE_CAP}-byte JSON cap; omitted diagnostics are unavailable`,
+    omittedChecks: 0,
+    failures: [...findings.failures],
+  };
+  while (
+    Buffer.byteLength(JSON.stringify(bounded), "utf8") > CI_FINDINGS_BYTE_CAP
+  ) {
+    bounded.failures.pop();
+    bounded.omittedChecks += 1;
+  }
+  return BuildCiFindingsSchema.parse(bounded);
+}
 
 export function latestChecks(
   checks: readonly GitHubCheck[],
@@ -102,16 +132,15 @@ export async function readBuildCiFindings(
   try {
     checks = [...latestChecks(await github.listChecks(headSha)).values()];
   } catch (error) {
-    return {
+    return capCiFindings({
       state: "unreadable",
       sha: headSha,
       reason: unreadableReason(error),
       failures: [],
-    };
+    });
   }
   const failures: z.infer<typeof BuildCiFindingsSchema>["failures"][number][] =
     [];
-  const runs = new Map<number, Promise<CiStepLog[]>>();
   for (const check of checks) {
     if (
       check.status !== "completed" ||
@@ -134,16 +163,15 @@ export async function readBuildCiFindings(
       continue;
     }
     try {
-      let run = runs.get(check.runId);
-      if (run === undefined) {
-        run = github.failedWorkflowStepLogs(check.runId, headSha);
-        runs.set(check.runId, run);
-      }
       failures.push({
         ...identity,
         runId: check.runId,
         state: "present",
-        steps: await run,
+        steps: await github.failedWorkflowStepLogs(
+          check.runId,
+          headSha,
+          check.id,
+        ),
       });
     } catch (error) {
       failures.push({
@@ -156,12 +184,14 @@ export async function readBuildCiFindings(
   if (failures.length === 0)
     return { state: "empty", sha: headSha, failures: [] };
   const unreadable = failures.some((check) => check.state === "unreadable");
-  return BuildCiFindingsSchema.parse({
-    state: unreadable ? "unreadable" : "present",
-    sha: headSha,
-    ...(unreadable
-      ? { reason: "Some failing checks or step logs could not be read" }
-      : {}),
-    failures,
-  });
+  return capCiFindings(
+    ciFindingsSchema.parse({
+      state: unreadable ? "unreadable" : "present",
+      sha: headSha,
+      ...(unreadable
+        ? { reason: "Some failing checks or step logs could not be read" }
+        : {}),
+      failures,
+    }),
+  );
 }

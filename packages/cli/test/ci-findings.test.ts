@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   BuildCiFindingsSchema,
+  CI_FINDINGS_BYTE_CAP,
   CI_STEP_LOG_BYTE_CAP,
   readBuildCiFindings,
 } from "../src/ci-findings.js";
@@ -11,7 +12,7 @@ import { result, RoutingRunner } from "./helpers.js";
 const headSha = "a".repeat(40);
 const runId = 77;
 const check = {
-  id: 1,
+  id: 91,
   name: "Validate",
   status: "completed",
   conclusion: "failure",
@@ -53,6 +54,7 @@ function fixture(
     logFailure?: ReturnType<typeof result>;
     logError?: Error;
     log?: string;
+    jobLogs?: Record<number, ReturnType<typeof result>>;
     jobs?: (typeof job)[];
     runHead?: string;
     runStatus?: string;
@@ -100,7 +102,12 @@ function fixture(
     }
     if (args.includes("--log-failed")) {
       if (options.logError !== undefined) throw options.logError;
-      return options.logFailure ?? result(options.log ?? log);
+      const jobId = Number(args[args.indexOf("--job") + 1]);
+      return (
+        options.jobLogs?.[jobId] ??
+        options.logFailure ??
+        result(options.log ?? log)
+      );
     }
     throw new Error(`Unexpected request: ${args.join(" ")}`);
   });
@@ -112,8 +119,20 @@ function fixture(
 
 describe("head-bound builder CI findings", () => {
   it("reads failing check names, run IDs and bounded tails for every failing step", async () => {
+    const sibling = {
+      ...job,
+      id: 92,
+      name: "Aggregate",
+      steps: [job.steps[1]!],
+    };
     const { github, runner } = fixture({
-      checks: [check, { ...check, id: 2, name: "Required CI" }],
+      checks: [check, { ...check, id: sibling.id, name: "Required CI" }],
+      jobs: [job, sibling],
+      jobLogs: {
+        [sibling.id]: result(
+          `${sibling.name}\tpnpm validate\tonly the aggregate failure`,
+        ),
+      },
     });
     const findings = await readBuildCiFindings(github, headSha);
     expect(findings.state).toBe("present");
@@ -122,7 +141,7 @@ describe("head-bound builder CI findings", () => {
       sha: headSha,
       failures: [
         {
-          id: 1,
+          id: check.id,
           name: "Validate",
           runId,
           steps: [
@@ -140,11 +159,26 @@ describe("head-bound builder CI findings", () => {
             },
           ],
         },
-        { id: 2, name: "Required CI", runId },
+        {
+          id: sibling.id,
+          name: "Required CI",
+          runId,
+          steps: [
+            {
+              jobId: sibling.id,
+              jobName: sibling.name,
+              stepName: "pnpm validate",
+              stepNumber: 2,
+              log: "only the aggregate failure",
+              truncated: false,
+            },
+          ],
+        },
       ],
     });
     if (findings.state !== "present") throw new Error("Expected CI findings");
     const steps = findings.failures[0]!.steps;
+    expect(findings.failures[1]!.steps).toHaveLength(1);
     expect(steps).toHaveLength(2);
     expect(steps[0]!.log).toContain("references unsupported CLI command");
     expect(steps[0]!.log).not.toContain("old line");
@@ -157,7 +191,7 @@ describe("head-bound builder CI findings", () => {
       runner.requests.filter((request) =>
         request.args?.includes("--log-failed"),
       ),
-    ).toHaveLength(1);
+    ).toHaveLength(2);
     expect(runner.requests.every((request) => request.githubAuth)).toBe(true);
     expect(runner.requests[0]!.args).toContain(
       `repos/owner/repo/commits/${headSha}/check-runs?per_page=100`,
@@ -179,6 +213,140 @@ describe("head-bound builder CI findings", () => {
     ]);
   });
 
+  it.each([
+    result("", 1, "gh: Forbidden (HTTP 403)"),
+    result(""),
+    result("Unreadable sibling\tSetup\tonly successful step output"),
+  ])(
+    "keeps readable logs when a sibling job's logs are unavailable: %j",
+    async (unreadableLog) => {
+      const sibling = { ...job, id: 92, name: "Unreadable sibling" };
+      const { github, runner } = fixture({
+        checks: [{ ...check, id: sibling.id, name: sibling.name }, check],
+        jobs: [job, sibling],
+        jobLogs: { [sibling.id]: unreadableLog },
+      });
+      const findings = await readBuildCiFindings(github, headSha);
+      expect(findings).toMatchObject({
+        state: "unreadable",
+        failures: [
+          { id: sibling.id, state: "unreadable", reason: expect.any(String) },
+          {
+            id: check.id,
+            state: "present",
+            steps: [
+              { jobId: check.id, stepName: "pnpm validate" },
+              { jobId: check.id, stepName: "Publish diagnostics" },
+            ],
+          },
+        ],
+      });
+      expect(BuildCiFindingsSchema.safeParse(findings).success).toBe(true);
+      expect(
+        runner.requests.filter((request) =>
+          request.args?.includes("--log-failed"),
+        ),
+      ).toHaveLength(2);
+    },
+  );
+
+  it("never substitutes another job's logs when the check's job is absent", async () => {
+    const { github, runner } = fixture({ checks: [{ ...check, id: 92 }] });
+    expect(await readBuildCiFindings(github, headSha)).toMatchObject({
+      state: "unreadable",
+      failures: [
+        {
+          id: 92,
+          state: "unreadable",
+          reason:
+            "GITHUB_FAILURE: Failing check job 92 has no readable failing step logs",
+        },
+      ],
+    });
+    expect(
+      runner.requests.some((request) => request.args?.includes("--log-failed")),
+    ).toBe(false);
+  });
+
+  it("caps total serialized matrix findings and explicitly reports omitted checks", async () => {
+    const jobs = Array.from({ length: 20 }, (_, index) => ({
+      ...job,
+      id: check.id + index,
+      name: `Matrix ${index}`,
+      steps: [job.steps[1]!],
+    }));
+    const { github, runner } = fixture({
+      checks: jobs.map((job) => ({ ...check, id: job.id, name: job.name })),
+      jobs,
+      jobLogs: Object.fromEntries(
+        jobs.map((job) => [
+          job.id,
+          result(`${job.name}\tpnpm validate\t${'"\u00e9\\'.repeat(2_000)}`),
+        ]),
+      ),
+    });
+    const findings = await readBuildCiFindings(github, headSha);
+    expect(findings.state).toBe("unreadable");
+    if (findings.state !== "unreadable")
+      throw new Error("Expected bounded findings");
+    expect(findings.reason).toContain(`${CI_FINDINGS_BYTE_CAP}-byte JSON cap`);
+    expect(findings.omittedChecks).toBeGreaterThan(0);
+    expect(findings.failures.length).toBeGreaterThan(0);
+    expect(findings.failures.length + findings.omittedChecks!).toBe(
+      jobs.length,
+    );
+    expect(
+      Buffer.byteLength(JSON.stringify(findings), "utf8"),
+    ).toBeLessThanOrEqual(CI_FINDINGS_BYTE_CAP);
+    expect(BuildCiFindingsSchema.safeParse(findings).success).toBe(true);
+    for (const failure of findings.failures) {
+      if (failure.state !== "present") throw new Error("Expected readable job");
+      expect(failure.steps).toHaveLength(1);
+      expect(failure.steps[0]!.jobId).toBe(failure.id);
+    }
+    expect(
+      runner.requests.filter((request) =>
+        request.args?.includes("--log-failed"),
+      ),
+    ).toHaveLength(jobs.length);
+  });
+
+  it("rejects oversized or cross-job findings before they reach a worker prompt", () => {
+    const findings = {
+      state: "present",
+      sha: headSha,
+      failures: [
+        {
+          id: check.id,
+          name: check.name,
+          state: "present",
+          runId,
+          steps: [
+            {
+              jobId: check.id,
+              jobName: job.name,
+              stepNumber: 2,
+              stepName: "pnpm validate",
+              log: "failure",
+              truncated: false,
+            },
+          ],
+        },
+      ],
+    };
+    expect(BuildCiFindingsSchema.safeParse(findings).success).toBe(true);
+    expect(
+      BuildCiFindingsSchema.safeParse({
+        ...findings,
+        failures: [
+          { ...findings.failures[0], name: "x".repeat(CI_FINDINGS_BYTE_CAP) },
+        ],
+      }).success,
+    ).toBe(false);
+    findings.failures[0]!.steps[0]!.jobId = 92;
+    expect(BuildCiFindingsSchema.safeParse(findings).success).toBe(false);
+  });
+
   it("caps an oversized final line without splitting UTF-8 characters", async () => {
     const { github } = fixture({
       jobs: [{ ...job, steps: [job.steps[1]!] }],
@@ -196,7 +364,7 @@ describe("head-bound builder CI findings", () => {
   it.each([
     { checks: [] },
     { checks: [{ ...check, conclusion: "success" }] },
-    { checks: [check, { ...check, id: 2, conclusion: "success" }] },
+    { checks: [check, { ...check, id: 92, conclusion: "success" }] },
     {
       checks: [
         { ...check, name: "Skipped", conclusion: "skipped" },

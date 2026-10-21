@@ -405,7 +405,7 @@ a claim stops at `retry-budget-unreadable`, never at an assumed zero. A stage
 reservation is written before launching the runtime, then completed on GitHub,
 including when the supervisor cancels or fails the stage after claim loss.
 GitHub primary and secondary rate limits return `RATE_LIMITED` (exit 23) with
-`data.resetAt` from `x-ratelimit-reset` or `retry-after`, or `null` when no
+the `resetAt` field in `data` from `x-ratelimit-reset` or `retry-after`, or `null` when no
 valid reset is supplied. They never use the 250/500 ms transient retry schedule.
 The supervisor reports a rate-limited lane as `phase: waiting`, with reason
 `rate-limited` and `resetAt`, rather than `needs-operator`. Retry-stage settlement

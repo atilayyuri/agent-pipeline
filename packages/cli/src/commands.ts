@@ -6248,6 +6248,7 @@ async function commandStatus(
               githubAdapter,
               build.issue,
               policy.config,
+              { environment: commandContext.environment ?? process.env },
             ),
             spend: await readLaneSpend(
               githubAdapter,
@@ -6268,6 +6269,7 @@ async function commandStatus(
       githubAdapter,
       resource.number,
       policy.config,
+      { environment: commandContext.environment ?? process.env },
     ),
   });
 }
@@ -6570,6 +6572,7 @@ async function commandOperate(
         {
           comments,
           pullRequests: prs,
+          environment: commandContext.environment ?? process.env,
         },
       );
       const budgetStop = retryBudgetStop(retryBudget);
@@ -6714,6 +6717,7 @@ async function commandOperate(
       githubAdapter,
       linkedIssue,
       policy.config,
+      { environment: commandContext.environment ?? process.env },
     );
     const stop = retryBudgetStop(retryBudget);
     if (stop !== undefined) return answer(null, stop, { retryBudget });

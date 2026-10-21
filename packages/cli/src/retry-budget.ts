@@ -95,16 +95,21 @@ function latestRetryReset(
 }
 
 export async function readRetryBudget(
-  adapter: Pick<GitHubAdapter, "listIssueComments" | "listPullRequests">,
+  adapter: Pick<
+    GitHubAdapter,
+    "currentActor" | "listIssueComments" | "listPullRequests"
+  >,
   issue: number,
   config: PipelineConfig,
-  cached: {
+  options: {
     comments?: readonly GitHubComment[];
     pullRequests?: readonly GitHubPullRequest[];
+    environment?: Readonly<Record<string, string | undefined>>;
   } = {},
 ): Promise<Reading<RetryBudget>> {
   try {
-    let comments = cached.comments ?? (await adapter.listIssueComments(issue));
+    const environment = options.environment ?? process.env;
+    let comments = options.comments ?? (await adapter.listIssueComments(issue));
     const root = retryLaneIssue(comments, issue, config);
     if (root !== issue) comments = await adapter.listIssueComments(root);
     const issues = new Set([root]);
@@ -144,7 +149,17 @@ export async function readRetryBudget(
       if (stages.has(stage.stageId)) {
         throw new OutcomeError("CONFLICT", "Duplicate retry stage records");
       }
-      if (stage.status === "running") {
+      if (
+        stage.status === "running" &&
+        !(
+          stage.stageId === environment.AGENT_PIPELINE_WORKER_RUN_ID &&
+          String(root) ===
+            (environment.AGENT_PIPELINE_EPIC ??
+              environment.AGENT_PIPELINE_ISSUE) &&
+          stage.role === environment.AGENT_PIPELINE_ROLE &&
+          stage.actor === (await adapter.currentActor())
+        )
+      ) {
         throw new OutcomeError(
           "UNKNOWN",
           "A stage has no durable terminal outcome",
@@ -166,7 +181,7 @@ export async function readRetryBudget(
           comments: await adapter.listIssueComments(child),
         });
     }
-    const prs = cached.pullRequests ?? (await adapter.listPullRequests("all"));
+    const prs = options.pullRequests ?? (await adapter.listPullRequests("all"));
     for (const pr of prs) {
       if (!config.roles.builders.includes(pr.author)) continue;
       const build = decodeArtifact(pr.body, "build-record");

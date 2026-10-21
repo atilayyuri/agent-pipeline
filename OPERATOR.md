@@ -352,6 +352,11 @@ as `needs-operator` without launching another worker. Unreadable history or an
 interrupted stage with no durable terminal outcome stops at
 `retry-budget-unreadable`, never at an assumed zero. A stage reservation is
 written before launching the runtime, then completed on GitHub.
+Inside a managed worker, budget reads recognize its own running reservation by
+the supervisor-provided worker run ID, lane issue (the epic for child stages),
+role, and authenticated actor. That reservation does not block routing or spend
+a machinery lap. Other running stages and malformed records still fail closed;
+there is no command-line exemption.
 
 Only a configured human approver can reset both counters, with an audit reason:
 

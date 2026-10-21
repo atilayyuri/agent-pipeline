@@ -22,7 +22,7 @@ test("validator accepts the read-only audit skills", () => {
   assert.equal(result.status, 0, result.stderr);
 });
 
-for (const skill of ["test-audit", "architecture-audit"]) {
+for (const skill of ["test-audit", "architecture-audit", "deslop-comments"]) {
   for (const [label, tools] of [
     ...["Edit", "Write", "MultiEdit", "NotebookEdit", "Write(**)"].map(
       (tool) => [tool, `allowed-tools: Bash Read Grep Glob ${tool}\n`],

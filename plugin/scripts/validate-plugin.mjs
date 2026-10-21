@@ -28,8 +28,9 @@ const skillNames = [
   "orchestrate",
   "test-audit",
   "architecture-audit",
+  "deslop-comments",
 ];
-const readOnlySkills = ["test-audit", "architecture-audit"];
+const readOnlySkills = ["test-audit", "architecture-audit", "deslop-comments"];
 const agentNames = [
   "orchestrator",
   "triager",

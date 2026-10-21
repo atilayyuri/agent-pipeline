@@ -146,6 +146,7 @@ Launcher skills start a worker rather than doing its job in your conversation.
 | `architecture-audit` | The operator uses this to inspect one explicit repository-relative folder through three architectural lenses without editing files, then file one issue per explicitly picked, evidence-backed finding after a report dry-run. |
 | `build` | The operator uses this to launch a separate builder that implements a ready issue in its own worktree. |
 | `check-epic-plan` | The operator uses this to launch a separate plan-checker after a person has approved an epic plan. |
+| `deslop-comments` | The operator uses this to audit comments in explicit files or one folder without editing files, then file only picked comment-only cleanup groups after a report dry-run. Reasons without a durable home go to `adr` before cleanup. |
 | `front-door` | The operator uses this to ask the assistant what is happening across projects or on one issue, and what needs attention. |
 | `graduate` | The operator uses this to have the assistant turn a settled idea into one issue with clear acceptance criteria. |
 | `grilling` | The operator uses this to have the assistant ask focused questions until a proposal's open questions are answered. |

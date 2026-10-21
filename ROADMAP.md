@@ -74,6 +74,7 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | --- | --- | --- |
 | #121 | Let a successor claim a handoff pack | Prevent two sessions from resuming the same work. |
 | #122 | Reject handoff packs that reference unreachable work | Check successor reachability when sealing the pack. |
+| #185 | Run the plugin validator locally for every `plugin/` change | Preserve changed-file scoping, propagate validator failures, and test an inventory of local integrity-job coverage and CI-only reasons. |
 | #170 | Governance gate: a computed `governance` review namespace with its own reviewer | Required for diffs under declared governed roots on both tiers and both review shapes; judges only contradiction with accepted decisions and weakened gates. See [ADR 0014](.decisions/0014-governance-is-a-computed-review-namespace-with-its-own-reviewer.md). |
 | #186 | Give CI-routed builders the failure details | Read-only `build ci-findings` delivers exact-head check names/run IDs and failing-step log tails (4,096 bytes per step) in untrusted repair briefs without changing sync/recovery; distinguish present, empty and unreadable findings, and reproduce the failing command before pushing. |
 

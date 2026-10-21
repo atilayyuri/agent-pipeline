@@ -971,6 +971,7 @@ async function runLane(
   let activeStage:
     Pick<RetryStageUpdate, "issue" | "stageId" | "role"> | undefined;
   let settlingStage = false;
+  let stageReserved = false;
   let stageUsage: WorkerUsage | undefined;
   const settleStage = async (
     status: RetryStageUpdate["status"],
@@ -978,7 +979,7 @@ async function runLane(
   ) => {
     if (activeStage === undefined) return;
     settlingStage = true;
-    await dependencies.retryStage({
+    await cleanupDependencies.retryStage({
       ...activeStage,
       status,
       usage: stageUsage ?? {
@@ -988,6 +989,7 @@ async function runLane(
       ...(code === undefined ? {} : { code }),
     });
     activeStage = undefined;
+    stageReserved = false;
     settlingStage = false;
   };
   const readRole = options.requestedRole ?? "builder";
@@ -1055,6 +1057,7 @@ async function runLane(
         return report;
       }
       activeStage = { issue, stageId: randomUUID(), role: route.next };
+      stageReserved = false;
       stageUsage = undefined;
       metadata ??= await laneWorktree(dependencies, context, route);
       if (route.branch !== undefined && route.branch !== metadata.branch) {
@@ -1225,6 +1228,7 @@ async function runLane(
       route = beforeWorker;
       if (lease !== undefined) lease = beforeWorker;
       await dependencies.retryStage({ ...activeStage, status: "running" });
+      stageReserved = true;
       const controller = new AbortController();
       const signal = AbortSignal.any([controller.signal, laneSignal]);
       let lastRenewalError: FailureOutcome | undefined;
@@ -1530,7 +1534,7 @@ async function runLane(
           worker.stopReason !== undefined;
         const machineryFailure =
           deadline.signal.aborted ||
-          (renewalFailure !== undefined && machineryOutcome(renewalFailure)) ||
+          renewalFailure !== undefined ||
           (renewalFailure === undefined &&
             failed &&
             !worker.cancelled &&
@@ -1690,13 +1694,14 @@ async function runLane(
     ) {
       report.reason = error.outcome.message;
       report.phase = "needs-operator";
-      activeStage = undefined;
+      if (!stageReserved) activeStage = undefined;
     }
     if (activeStage !== undefined && !settlingStage) {
       try {
         const failure = failureFromUnknown(error);
         await settleStage(
           deadline.signal.aborted ||
+            renewalFailure !== undefined ||
             (!options.signal?.aborted && machineryOutcome(failure))
             ? "machinery-failed"
             : "stopped",

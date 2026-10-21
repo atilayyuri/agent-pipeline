@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { encodeArtifact } from "../src/artifacts.js";
+import { decodeArtifact, encodeArtifact } from "../src/artifacts.js";
 import { configToYaml } from "../src/config.js";
 import { dispatchCommand } from "../src/dispatch.js";
 import { OutcomeError } from "../src/outcome.js";
@@ -1879,6 +1879,15 @@ describe("registered supervisor and installation commands", () => {
       expect(worker?.env?.HOME).toBe(f.home);
       expect(worker?.onSpawn).toBeTypeOf("function");
       expect(worker?.signal?.aborted).toBe(cancel);
+      const terminalRequest = runner.requests.find((request) =>
+        request.args?.includes("PATCH"),
+      );
+      const terminalBody = (
+        JSON.parse(terminalRequest!.input!) as { body: string }
+      ).body;
+      expect(decodeArtifact(terminalBody, "retry-stage")?.status).toBe(
+        cancel ? "stopped" : "machinery-failed",
+      );
       for (const name of [
         "ROLE_TRIAGER_TOKEN",
         "ROLE_BUILDER_TOKEN",
@@ -1889,6 +1898,56 @@ describe("registered supervisor and installation commands", () => {
       }
     },
   );
+
+  it("authenticates terminal persistence independently of an already cancelled supervisor", async () => {
+    const f = await fixture(["triager"]);
+    const controller = new AbortController();
+    const runner = new RoutingRunner(async (request) => {
+      if (request.command === "git") return await f.basicGit(request);
+      expect(request.signal?.aborted).not.toBe(true);
+      return f.github(request);
+    });
+    vi.spyOn(scheduler, "runAgentStage").mockImplementation(
+      async (_options, dependencies) => {
+        controller.abort();
+        await dependencies.retryStage({
+          issue: 9,
+          stageId: nonce,
+          role: "triager",
+          status: "machinery-failed",
+          code: "COMMAND_FAILED",
+        });
+        throw new OutcomeError(
+          "COMMAND_FAILED",
+          "Fixture cancelled after persistence",
+        );
+      },
+    );
+    await expect(
+      f.invoke(
+        ["agent", "run", "--role", "triager", "--issue", "9"],
+        runner,
+        controller.signal,
+      ),
+    ).rejects.toMatchObject({
+      outcome: {
+        code: "COMMAND_FAILED",
+        message: "Fixture cancelled after persistence",
+      },
+    });
+    const posted = runner.requests.find((request) =>
+      request.args?.includes("POST"),
+    );
+    expect(
+      decodeArtifact(
+        (JSON.parse(posted!.input!) as { body: string }).body,
+        "retry-stage",
+      ),
+    ).toMatchObject({
+      status: "machinery-failed",
+      code: "COMMAND_FAILED",
+    });
+  });
 
   it("pins real worker CLI calls to the supervisor despite an older global binary", async () => {
     const f = await fixture(["triager"]);

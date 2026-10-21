@@ -14,8 +14,16 @@ import {
 } from "../src/scheduler.js";
 import { OutcomeError, success } from "../src/outcome.js";
 import { withRetryReporting } from "../src/transient-retry.js";
-import type { RetryStageUpdate } from "../src/retry-budget.js";
-import { cleanup, workspace } from "./helpers.js";
+import {
+  readRetryBudget,
+  recordRetryStage,
+  retryBudgetStop,
+  type RetryStageUpdate,
+} from "../src/retry-budget.js";
+import { decodeArtifact, encodeArtifact } from "../src/artifacts.js";
+import { configDigest } from "../src/config.js";
+import type { GitHubComment } from "../src/github.js";
+import { cleanup, testConfig, workspace } from "./helpers.js";
 
 const directories: string[] = [];
 const runner = new NodeProcessRunner();
@@ -758,6 +766,30 @@ console.log(JSON.stringify({type:'session.usage_record',data:{totalNanoAiu:20000
     }
   });
 
+  it("settles a reserved stage even when the worker stops on a retry budget gate", async () => {
+    const f = await fixture();
+    const updates: RetryStageUpdate[] = [];
+    f.dependencies.retryStage = (update) => {
+      updates.push(update);
+      return Promise.resolve();
+    };
+    f.dependencies.workerEnvironment = () => {
+      throw new OutcomeError("BLOCKED", "retry-budget-unreadable");
+    };
+    const report = await operateRun(
+      { issues: [1], runtime: "claude" },
+      f.dependencies,
+    );
+    expect(report.lanes[0]).toMatchObject({
+      reason: "retry-budget-unreadable",
+      phase: "needs-operator",
+    });
+    expect(updates.map((update) => update.status)).toEqual([
+      "running",
+      "stopped",
+    ]);
+  });
+
   it("deduplicates issues, bounds overlap and retains deterministic output order", async () => {
     const { root, dependencies, log, calls } = await fixture({ barrier: 2 });
     await writeFile(
@@ -1266,6 +1298,11 @@ console.log(JSON.stringify({type:'session.usage_record',data:{totalNanoAiu:20000
         cancelDelay: 400,
       });
       const execute = dependencies.execute;
+      const updates: RetryStageUpdate[] = [];
+      dependencies.retryStage = (update) => {
+        updates.push(update);
+        return Promise.resolve();
+      };
       let renewals = 0;
       dependencies.execute = (argv, scope) => {
         if (argv[0] === "claim" && argv[1] === "renew") {
@@ -1284,6 +1321,11 @@ console.log(JSON.stringify({type:'session.usage_record',data:{totalNanoAiu:20000
       );
       expect(result.lanes[0]?.reason).toBe("claim-renewal-failed");
       expect(result.lanes[0]?.workers[0]?.cancelled).toBe(true);
+      expect(updates.map((update) => update.status)).toEqual([
+        "running",
+        "machinery-failed",
+      ]);
+      expect(updates[1]?.code).toBe(code);
       expect(result.lanes[0]?.error).toMatchObject({
         code,
         message: "Claim renewal failed",
@@ -1296,6 +1338,111 @@ console.log(JSON.stringify({type:'session.usage_record',data:{totalNanoAiu:20000
       );
     },
   );
+
+  it("persists a renewal-failed stage after claim lapse before routing the next builder", async () => {
+    const f = await fixture({ delay: 5_000 });
+    const config = testConfig();
+    const comments: GitHubComment[] = [];
+    let now = new Date();
+    let expiresAt = now;
+    const adapter = {
+      currentActor: () => Promise.resolve("builder"),
+      listIssueComments: () => Promise.resolve(comments),
+      listPullRequests: () => Promise.resolve([]),
+      postComment: (_issue: number, body: string) => {
+        const comment = {
+          id: comments.length + 1,
+          author: "builder",
+          createdAt: now.toISOString(),
+          body,
+        };
+        comments.push(comment);
+        return Promise.resolve(comment);
+      },
+      updateComment: (
+        id: number,
+        body: string,
+        _actor: string,
+        expectedBody?: string,
+      ) => {
+        const comment = comments.find((entry) => entry.id === id)!;
+        expect(comment.body).toBe(expectedBody);
+        comment.body = body;
+        return Promise.resolve(comment);
+      },
+    };
+    f.dependencies.retryStage = (update) =>
+      recordRetryStage(adapter, config, update, now);
+    const execute = f.dependencies.execute;
+    f.dependencies.execute = async (argv, scope) => {
+      if (argv[0] === "claim" && argv[1] === "acquire") {
+        expiresAt = new Date(now.getTime() + 900_000);
+        await adapter.postComment(
+          1,
+          encodeArtifact("claim", {
+            version: 2,
+            kind: "claim",
+            issue: 1,
+            actor: "builder",
+            action: "acquire",
+            laneNonce: argv[argv.indexOf("--lane-nonce") + 1]!,
+            tokenNonce: randomUUID(),
+            createdAt: now.toISOString(),
+            expiresAt: expiresAt.toISOString(),
+            policySha: f.baseSha,
+            configDigest: configDigest(config),
+          }),
+        );
+      }
+      if (argv[0] === "claim" && argv[1] === "renew") {
+        now = new Date(expiresAt.getTime() + 1);
+        return new OutcomeError(
+          "COMMAND_FAILED",
+          "Claim renewal could not complete safely before lease expiry",
+        ).outcome;
+      }
+      if (argv[0] === "operate") {
+        const stop = retryBudgetStop(
+          await readRetryBudget(adapter, 1, config, { now }),
+        );
+        if (stop !== undefined)
+          return success("route", {
+            kind: "issue",
+            number: 1,
+            next: null,
+            stop,
+          });
+      }
+      return execute(argv, scope);
+    };
+    const report = await operateRun(
+      { issues: [1], runtime: "claude" },
+      f.dependencies,
+    );
+    expect(report.lanes[0]).toMatchObject({
+      reason: "claim-renewal-failed",
+      observed: { next: "builder", stop: null },
+      workers: [{ cancelled: true }],
+    });
+    expect(
+      comments
+        .map((comment) => decodeArtifact(comment.body, "retry-stage"))
+        .filter(Boolean),
+    ).toMatchObject([{ status: "machinery-failed", code: "COMMAND_FAILED" }]);
+    expect(await readRetryBudget(adapter, 1, config, { now })).toMatchObject({
+      state: "present",
+      value: { machineryLaps: { used: 1 }, repairRounds: { used: 0 } },
+    });
+    expect(
+      await f.dependencies.execute(["operate", "next-state", "--issue", "1"], {
+        cwd: f.root,
+        role: "builder",
+      }),
+    ).toMatchObject({
+      ok: true,
+      data: { next: "builder", stop: null },
+    });
+  });
 
   it.each(["lane", "child"] as const)(
     "cancels before the %s claim's safety deadline when another retry cannot fit",
@@ -1389,6 +1536,11 @@ console.log(JSON.stringify({type:'session.usage_record',data:{totalNanoAiu:20000
 
   it("cancels before claim expiry even while a renewal is still in flight", async () => {
     const { dependencies, calls } = await fixture({ delay: 5_000 });
+    const updates: RetryStageUpdate[] = [];
+    dependencies.retryStage = (update) => {
+      updates.push(update);
+      return Promise.resolve();
+    };
     const execute = dependencies.execute;
     let renewalAttempts = 0;
     let interrupted = false;
@@ -1433,6 +1585,11 @@ console.log(JSON.stringify({type:'session.usage_record',data:{totalNanoAiu:20000
     );
     expect(result.lanes[0]?.reason).toBe("claim-renewal-failed");
     expect(result.lanes[0]?.workers[0]?.cancelled).toBe(true);
+    expect(updates.map((update) => update.status)).toEqual([
+      "running",
+      "machinery-failed",
+    ]);
+    expect(updates[1]?.code).toBe("STALE");
     expect(result.lanes[0]?.error).toMatchObject({
       code: "STALE",
       message: "Claim renewal could not complete safely before lease expiry",

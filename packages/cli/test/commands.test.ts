@@ -1095,12 +1095,15 @@ describe("status alias setup inspection", () => {
 });
 
 describe("builder repair findings", () => {
-  async function repairFixture(overrides: Partial<PipelineConfig> = {}) {
+  async function repairFixture(
+    overrides: Partial<PipelineConfig> = {},
+    label = "status:repair",
+  ) {
     const root = await workspace("builder-repair");
     directories.push(root);
     const config = policyConfig(overrides);
     const fixture = shipRunner(config, "builder", [], undefined, undefined, {
-      label: "status:repair",
+      label,
     });
     const options: {
       commentsResponse?: ReturnType<typeof result>;
@@ -1193,6 +1196,17 @@ describe("builder repair findings", () => {
     };
     return { ...fixture, options, config, prepare, write };
   }
+
+  it.each(["status:planned", "status:scheduled"])(
+    "prepares a builder from %s with a configured planned alias",
+    async (label) => {
+      const f = await repairFixture(
+        { lifecycle: { statusAliases: { scheduled: "planned" } } },
+        label,
+      );
+      expect(await f.prepare()).toMatchObject({ ok: true, code: "OK" });
+    },
+  );
 
   it("returns the latest current trusted verdict per namespace with untrusted summaries", async () => {
     const f = await repairFixture();

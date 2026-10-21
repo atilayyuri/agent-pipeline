@@ -23,8 +23,8 @@ In the v0.3.10 cycle, 13 issues merged through builder and reviewer workers, sev
 
 kamp-us/phoenix's fabrika plugin (commit 4802776, `claude-plugins/fabrika/skills/governance`) runs this as a separate gate.
 Its requirement is derived from the changed-file list over declared governed roots, it fails closed at ship, and it does not depend on which reviewer ran.
-#116 compared the options; the owner ruled option C on 2026-10-16 and left the governance gate undecided until after the proof run.
-The proof run completed with the v0.3.10 release, and the owner approved adopting the gate on 2026-10-20.
+[#116](https://github.com/atilayyuri/agent-pipeline/issues/116) compared the options; the owner ruled option C on 2026-10-16 and left the governance gate undecided until after the proof run.
+The proof run completed with the v0.3.10 release, and the owner approved adopting the gate on 2026-10-20 ([ruling](https://github.com/atilayyuri/agent-pipeline/issues/116#issuecomment-6301433623)).
 
 ## Decision
 
@@ -35,6 +35,8 @@ That is a pure function of the changed-file list and the base-branch configurati
 
 The requirement holds on both review shapes, pull request and commit range, and on both tiers.
 A `trivial` diff that touches a governed root still owes a `governance` verdict.
+This amends [ADR 0008](0008-a-small-low-risk-diff-is-reviewed-under-one-namespace-never-none.md): a trivial diff's required namespaces are `[trivialTier.namespace]` plus `governance` when it is computed, instead of exactly `[trivialTier.namespace]`.
+The reduced set is still never empty and never asks for more than the full tier would.
 
 `.agent-pipeline.yml` is always a governed root, and `config validate` refuses a configuration that removes it or declares an empty list.
 So a diff that edits the governed roots always derives its own governance review.

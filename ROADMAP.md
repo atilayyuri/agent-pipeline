@@ -74,7 +74,7 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | --- | --- | --- |
 | #121 | Let a successor claim a handoff pack | Prevent two sessions from resuming the same work. |
 | #122 | Reject handoff packs that reference unreachable work | Check successor reachability when sealing the pack. |
-| ADR 0014 | Governance gate: a computed `governance` review namespace with its own reviewer | Required for diffs under declared governed roots on both tiers and both review shapes; judges only contradiction with accepted decisions and weakened gates. See [ADR 0014](.decisions/0014-governance-is-a-computed-review-namespace-with-its-own-reviewer.md). |
+| #170 | Governance gate: a computed `governance` review namespace with its own reviewer | Required for diffs under declared governed roots on both tiers and both review shapes; judges only contradiction with accepted decisions and weakened gates. See [ADR 0014](.decisions/0014-governance-is-a-computed-review-namespace-with-its-own-reviewer.md). |
 
 ---
 

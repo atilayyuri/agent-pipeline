@@ -2940,10 +2940,10 @@ async function assertBuildReady(
       { claims },
     );
   }
+  const state = stateFromLabels(issue.labels);
   if (
-    !["claimed", "planned", "building", "repair", "review"].includes(
-      stateFromLabels(issue.labels),
-    )
+    !["claimed", "planned", "building", "repair", "review"].includes(state) &&
+    !(state === "ready-to-ship" && mode === "sync" && prNumber !== undefined)
   ) {
     throw new OutcomeError(
       "BLOCKED",
@@ -3454,6 +3454,49 @@ async function commandBuildSync(
     throw new OutcomeError(
       "DIRTY",
       "Dirty managed worktrees can resume synchronization only when they already contain the trusted base",
+    );
+  }
+  if (stateFromLabels(checked.issue.labels) === "ready-to-ship") {
+    if (checkedRepair?.state !== "at-pr-head") {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Ready-to-ship synchronization must start at the published PR head",
+      );
+    }
+    await commandContext.git.assertClean();
+    const pull = await ready.github.getPullRequest(checkedRepair.pr);
+    if (pull.headSha !== ready.sha) {
+      throw new OutcomeError(
+        "STALE",
+        "Published PR head changed before synchronization",
+      );
+    }
+    const queue = await ready.github.mergeQueueState(pull.number);
+    if (queue.queued || pull.autoMergeEnabled) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Queued pull requests cannot reopen review through synchronization",
+      );
+    }
+    let stale = false;
+    try {
+      await requireCurrentBase(ready.github, pull);
+    } catch (error) {
+      if (!(error instanceof OutcomeError) || error.outcome.code !== "STALE")
+        throw error;
+      stale = true;
+    }
+    if (!stale) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Ready-to-ship synchronization requires a stale PR head without the active merge-queue exception",
+      );
+    }
+    await assertPolicyCurrent(ready.github, ready.policy);
+    await ready.github.transitionStatusLabel(
+      issue,
+      checked.issue.labels,
+      "status:review",
     );
   }
   const merged = containsTrustedBase

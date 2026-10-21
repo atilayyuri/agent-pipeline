@@ -1,4 +1,8 @@
-import { lifecycleStates, type LifecycleState } from "./lifecycle.js";
+import {
+  stateFromLabelSuffix,
+  type LifecycleState,
+  type StatusAliases,
+} from "./lifecycle.js";
 import type { Reading } from "./reading.js";
 import type { LaneSpend } from "./spend.js";
 
@@ -51,13 +55,16 @@ const AVAILABLE_STATES: readonly LifecycleState[] = [
 
 const STATUS_PREFIX = "status:";
 
-export function classifyLane(labels: readonly string[]): LaneClassification {
+export function classifyLane(
+  labels: readonly string[],
+  aliases: StatusAliases = {},
+): LaneClassification {
   const states = labels
     .filter((label) => label.startsWith(STATUS_PREFIX))
     .map((label) => label.slice(STATUS_PREFIX.length));
-  const known = states.filter((state): state is LifecycleState =>
-    (lifecycleStates as readonly string[]).includes(state),
-  );
+  const known = states
+    .map((suffix) => stateFromLabelSuffix(suffix, aliases))
+    .filter((state) => state !== undefined);
   if (states.length === 0) {
     // No status label at all: this issue is simply not in the pipeline. That is
     // a fact about the issue, not a failure to read it.

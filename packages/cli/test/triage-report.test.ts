@@ -6,8 +6,7 @@ import { result, RoutingRunner, testConfig } from "./helpers.js";
 
 const policySha = "a".repeat(40);
 
-function runnerFor(labels: string[] = []) {
-  const config = testConfig();
+function runnerFor(labels: string[] = [], config = testConfig()) {
   let currentLabels = labels;
   const runner = new RoutingRunner((request) => {
     const args = request.args ?? [];
@@ -51,6 +50,26 @@ function runnerFor(labels: string[] = []) {
     }
     if (joined === "api user")
       return result(JSON.stringify({ login: "triager" }));
+    if (
+      joined.includes("/issues/9/comments?") ||
+      joined.includes("/pulls?state=all")
+    )
+      return result("[[]]");
+    if (joined.includes("/issues?state=open"))
+      return result(
+        JSON.stringify([
+          [
+            {
+              number: 9,
+              title: "Issue",
+              body: "",
+              state: "open",
+              user: { login: "reporter" },
+              labels: currentLabels,
+            },
+          ],
+        ]),
+      );
     if (args.includes("PUT") && joined.includes("/issues/9/labels")) {
       currentLabels = (
         JSON.parse(request.input ?? "{}") as { labels: string[] }
@@ -85,6 +104,107 @@ describe("unlabelled issue handling", () => {
       labels: ["status:ready-for-agent"],
     });
     expect(fixture.labels()).toEqual(["status:ready-for-agent"]);
+  });
+});
+
+describe("configured status label aliases", () => {
+  const config = testConfig({
+    lifecycle: {
+      statusAliases: {
+        ready: "ready-for-agent",
+        blocked: "parked",
+        fresh: "needs-triage",
+      },
+    },
+  });
+
+  it.each([
+    { label: "ready", state: "ready-for-agent", next: "builder", stop: null },
+    {
+      label: "blocked",
+      state: "parked",
+      next: null,
+      stop: "waiting on a human",
+    },
+  ])(
+    "reads status:$label consistently in triage, status and routing",
+    async ({ label, state, next, stop }) => {
+      const { runner } = runnerFor([`status:${label}`], config);
+      const environment = { cwd: process.cwd(), runner };
+      await expect(
+        executeCommand(["triage", "inspect", "--issue", "9"], environment),
+      ).resolves.toMatchObject({
+        data: { currentState: state },
+      });
+      await expect(
+        executeCommand(["status", "9"], environment),
+      ).resolves.toMatchObject({
+        data: { state },
+      });
+      await expect(
+        executeCommand(["status"], environment),
+      ).resolves.toMatchObject({
+        data: { lanes: [{ number: 9, state }] },
+      });
+      await expect(
+        executeCommand(["operate", "next-state", "--issue", "9"], environment),
+      ).resolves.toMatchObject({
+        data: { current: state, next, stop },
+      });
+    },
+  );
+
+  it("triages an aliased source into only the aliased destination", async () => {
+    const fixture = runnerFor(["type:bug", "status:fresh"], config);
+    await expect(
+      executeCommand(
+        ["triage", "apply", "--issue", "9", "--state", "ready-for-agent"],
+        { cwd: process.cwd(), runner: fixture.runner },
+      ),
+    ).resolves.toMatchObject({
+      data: {
+        from: "needs-triage",
+        to: "ready-for-agent",
+        labels: ["type:bug", "status:ready"],
+      },
+    });
+    expect(fixture.labels()).toEqual(["type:bug", "status:ready"]);
+  });
+
+  it.each([
+    ["triage", "inspect", "--issue", "9"],
+    ["triage", "apply", "--issue", "9", "--state", "ready-for-agent"],
+    ["status", "9"],
+    ["status"],
+    ["operate", "next-state", "--issue", "9"],
+  ])(
+    "fails closed on alias/canonical collisions through %j",
+    async (...argv) => {
+      const { runner } = runnerFor(
+        ["status:ready", "status:ready-for-agent"],
+        config,
+      );
+      await expect(
+        executeCommand(argv, { cwd: process.cwd(), runner }),
+      ).rejects.toMatchObject({
+        outcome: { code: "MALFORMED" },
+      });
+      expect(
+        runner.requests.some((request) => request.args?.includes("PUT")),
+      ).toBe(false);
+    },
+  );
+
+  it("reports fresh issues using the configured needs-triage label", async () => {
+    const { runner } = runnerFor([], config);
+    await expect(
+      executeCommand(
+        ["report", "--title", "Title", "--body", "Body", "--dry-run"],
+        { cwd: process.cwd(), runner },
+      ),
+    ).resolves.toMatchObject({
+      data: { request: { labels: ["status:fresh"] } },
+    });
   });
 });
 

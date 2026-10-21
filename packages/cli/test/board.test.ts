@@ -48,8 +48,8 @@ function stubProject(
   repository: string,
   issues: unknown[],
   comments: GitHubComment[] = [],
+  config = testConfig(),
 ): BoardAccess {
-  const config = testConfig();
   const runner = new RoutingRunner((request) => {
     const joined = (request.args ?? []).join(" ");
     if (joined.includes(`repos/${repository}/issues?state=open`)) {
@@ -95,6 +95,24 @@ function context() {
 }
 
 describe("board classification", () => {
+  it("classifies aliases without relaxing the single-label rule", () => {
+    const aliases = {
+      ready: "ready-for-agent",
+      blocked: "parked",
+      available: "ready-for-agent",
+    } as const;
+    expect(phaseOf(classifyLane(["status:ready"], aliases))).toBe("available");
+    expect(phaseOf(classifyLane(["status:blocked"], aliases))).toBe(
+      "needs-operator",
+    );
+    for (const labels of [
+      ["status:ready", "status:ready-for-agent"],
+      ["status:ready", "status:available"],
+    ]) {
+      expect(classifyLane(labels, aliases).kind).toBe("malformed");
+    }
+  });
+
   it("reads a single known status label as its state", () => {
     expect(classifyLane(["status:building", "type:bug"])).toEqual({
       kind: "state",
@@ -170,6 +188,64 @@ describe("board classification", () => {
 });
 
 describe("board command", () => {
+  it("resolves reviewed aliases for board phases and claim reads", async () => {
+    const config = testConfig({
+      lifecycle: {
+        statusAliases: { ready: "ready-for-agent", blocked: "parked" },
+      },
+    });
+    const access = stubProject(
+      "owner/repo",
+      [
+        issueJson(1, ["status:ready"]),
+        issueJson(2, ["status:blocked"]),
+        issueJson(3, ["status:ready", "status:ready-for-agent"]),
+      ],
+      [],
+      config,
+    );
+    let policyReads = 0;
+    const readPolicy = access.policy;
+    access.policy = () => {
+      policyReads += 1;
+      return readPolicy();
+    };
+    const outcome = await commandBoard(
+      context(),
+      parseArguments(["--project", "owner/repo", "--claims"]),
+      () => Promise.resolve(access),
+    );
+    expect((outcome.data as Board).projects[0]?.lanes).toMatchObject([
+      {
+        number: 1,
+        state: "ready-for-agent",
+        phase: "available",
+        claim: "none",
+      },
+      { number: 2, state: "parked", phase: "needs-operator" },
+      { number: 3, state: "malformed", phase: "defective" },
+    ]);
+    expect(policyReads).toBe(1);
+  });
+
+  it("reports unreadable alias policy as a defect rather than guessing a state", async () => {
+    const access = stubProject("owner/repo", [issueJson(1, ["status:ready"])]);
+    access.policy = () =>
+      Promise.reject(new OutcomeError("UNAUTHORIZED", "policy denied"));
+    const outcome = await commandBoard(
+      context(),
+      parseArguments(["--project", "owner/repo"]),
+      () => Promise.resolve(access),
+    );
+    expect((outcome.data as Board).projects[0]?.lanes[0]).toMatchObject({
+      state: "malformed",
+      phase: "defective",
+    });
+    expect((outcome.data as Board).projects[0]?.lanes[0]?.defect).toContain(
+      "UNAUTHORIZED: policy denied",
+    );
+  });
+
   it.each([0, 1_600, 2_000])(
     "shows %i known credits with incomplete stage costs",
     async (credits) => {

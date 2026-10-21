@@ -780,6 +780,21 @@ export class GitHubAdapter {
     return [...changed].sort();
   }
 
+  async listRepositoryLabels(): Promise<string[]> {
+    const text = await this.gh([
+      "api",
+      "--paginate",
+      "--slurp",
+      `repos/${this.repository}/labels?per_page=100`,
+    ]);
+    const pages = this.parse(
+      z.array(z.array(z.object({ name: z.string().min(1) }).passthrough())),
+      text,
+      "repository labels",
+    );
+    return pages.flat().map((label) => label.name);
+  }
+
   async listIssueComments(number: number): Promise<GitHubComment[]> {
     const text = await this.gh([
       "api",

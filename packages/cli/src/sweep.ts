@@ -22,11 +22,11 @@ import {
 import { OutcomeError, success, type Outcome } from "./outcome.js";
 import type { TrustedPolicy } from "./policy.js";
 import { loadUserConfig } from "./user-config.js";
+import { statusLabel } from "./lifecycle.js";
 
 export const DEFAULT_PARKED_AFTER_DAYS = 7;
 const MAXIMUM_PARKED_AFTER_DAYS = 365;
 const DAY_MS = 86_400_000;
-const PARKED_LABEL = "status:parked";
 
 export interface StrandedLane {
   /** Identifies one stranding, so a lane stranded again later is new. */
@@ -305,7 +305,18 @@ async function sweepProject(
   let resolvedPolicy: TrustedPolicy | undefined;
   const findings: Finding[] = [];
   for (const resource of resources) {
-    const classification = classifyLane(resource.labels);
+    let classification = classifyLane(resource.labels);
+    if (
+      classification.kind === "malformed" &&
+      resource.labels.filter((label) => label.startsWith("status:")).length ===
+        1
+    ) {
+      resolvedPolicy ??= await policy();
+      classification = classifyLane(
+        resource.labels,
+        resolvedPolicy.config.lifecycle?.statusAliases,
+      );
+    }
     const lane = {
       repository: target.repository,
       ...(target.initiative === undefined
@@ -346,7 +357,14 @@ async function sweepProject(
     ) {
       const parkedSince = (await adapter.listIssueLabelEvents(resource.number))
         .filter(
-          (event) => event.action === "labeled" && event.label === PARKED_LABEL,
+          (event) =>
+            event.action === "labeled" &&
+            (event.label === "status:parked" ||
+              event.label ===
+                statusLabel(
+                  "parked",
+                  resolvedPolicy?.config.lifecycle?.statusAliases,
+                )),
         )
         .at(-1)?.createdAt;
       const parkedMs =

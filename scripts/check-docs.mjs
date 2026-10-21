@@ -9,6 +9,7 @@ import { parsers } from "prettier/plugins/markdown";
 const operatorDocuments = new Set(["OPERATOR.md", "README.md", "AGENTS.md"]);
 const nonPathCode = new Set([
   "base..head",
+  "lifecycle.statusAliases",
   "worktreeSetup.paths",
   ...[
     "actorIndependenceEnforced",
@@ -42,6 +43,8 @@ const nonPathCode = new Set([
     "reviewVerdicts",
     "rubric",
     "shape",
+    "statusLabels.present",
+    "statusLabels.missing",
     "stop",
     "target",
     "tier",

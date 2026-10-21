@@ -155,7 +155,8 @@ function roleFor(parsed: ParsedArguments): CommandRole {
     return {
       role: "builder",
       protected: true,
-      required: action === "push" || action === "sync",
+      required:
+        action === "push" || action === "sync" || action === "ci-findings",
     };
   if (group === "verify") return { role: "builder", protected: true };
   if (group === "claim")

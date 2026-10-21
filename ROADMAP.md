@@ -27,6 +27,7 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | # | What | Where |
 | --- | --- | --- |
 | — | Decision corpus, two tiers, writes refused to agents | ADR 0001, 0002 |
+| #206 | Deduplicate byte-identical same-id decisions across tiers in unscoped `decide show` and `decide list`, including managed worktrees; preserve conflicts for differing contents and explicit tier reads | Decision corpus commands |
 | — | The rule that makes it accumulate: rule and record | ADR 0003 |
 | — | Operator skills: `grilling`, `graduate`, `adr`, `handoff` | ADR 0004 |
 | — | Renewable claims; a lapsed claim is a proven negative | ADR 0005 |
@@ -80,6 +81,7 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | #169 | Read-only `deslop-comments` operator skill for explicit files or one folder | CUT, COLLAPSE, REHOME, and KEEP verdicts preserve protected comments and reasons; only operator-picked, comment-only cleanup groups are filed after a report dry-run. Unhoused reasons go to `adr` before cleanup. |
 | #185 | Run the plugin validator locally for every `plugin/` change | Preserve changed-file scoping, propagate validator failures, and test an inventory of local integrity-job coverage and CI-only reasons. |
 | #170 | Governance gate: a computed `governance` review namespace with its own reviewer | Required for diffs under declared governed roots on both tiers and both review shapes; judges only contradiction with accepted decisions and weakened gates. See [ADR 0014](.decisions/0014-governance-is-a-computed-review-namespace-with-its-own-reviewer.md). |
+| #186 | Give CI-routed builders the failure details | Read-only `build ci-findings` delivers exact-head check names/run IDs and each check's own job's failing-step log tails (4,096 bytes per step) in untrusted repair briefs without changing sync/recovery. Cap the full findings JSON at 32,768 UTF-8 bytes; report overflow as unreadable with `omittedChecks`, retaining the readable prefix. Isolate unreadable sibling job logs; distinguish present, empty and unreadable findings, including unreadable logs while sibling jobs run, and reproduce the failing command before pushing. Missing support on older CLIs is explicitly unavailable: capability-check help and the stage allowlist, stop CI repairs for CLI/plugin alignment, and never bypass the CLI. |
 | #192 | Route stale PR heads to a builder synchronization stage even without a current verdict | Check base freshness before CI/review routing; keep reviewer and shipping `STALE` refusals and the active merge-queue exception. |
 | #200 | Let an approved PR behind the base synchronize from `ready-to-ship` without human retriage | Require a clean published head and guarded sync, reopen `review` before builder changes, and require fresh approval on the published merge head; preserve merge-queue behaviour. |
 | #198 | Persist cancelled stage outcomes and count unfinished stages from lapsed or released claim lanes as machinery failures | Preserve strict v1 retry records, fail closed on live or ambiguous claims, and retain the machinery budget. |

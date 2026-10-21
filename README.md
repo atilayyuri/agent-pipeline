@@ -199,6 +199,12 @@ If `build sync` reports a conflict and confirms a clean restoration, the builder
 
 A repair worker may resume local commits that descend from the published PR head. Guarded `build sync` and `build prepare` report the validated heads and inherited commits in `data.repair`; the next builder freshly verifies and pushes that local head without needing another commit. A repair stage that commits without publishing reports `delivery: "committed-unpushed"` and `BUILD_PUSH_REQUIRED` (exit 21), not delivery success. Resume it through the supervisor. A non-descendant stops with `OPERATE_RECOVER_REQUIRED` (exit 22) and an `operate recover` argv for checking stopped lane ownership before operator reconciliation; recovery does not reset or discard diverged history.
 
+For CI `build-repair` stages, the supervisor includes untrusted CI findings in the builder brief. Read-only `build ci-findings --issue <number> --lane-nonce <nonce> --pr <number> --sha <published-head>` reads failing check names, run IDs, and failing-step log tails through the CLI using the builder's existing credential, without changing synchronization or conflict recovery. Repair `build prepare` also returns these findings. They are bound to the exact published PR head, and each step's excerpt is capped at 4,096 UTF-8 bytes. Findings distinguish `present`, proven `empty`, and explicitly `unreadable` states; unavailable logs never become an all-clear. Builders fix the CI failure first within the issue contract and run the failing command locally before pushing, without gaining new GitHub authority or running `gh`.
+
+Each check receives only its own Actions job's steps, and unreadable sibling logs do not discard readable checks. The full findings JSON is capped at 32,768 UTF-8 bytes, including escaping and metadata; overflow omits trailing checks, records `omittedChecks`, and marks findings `unreadable` while retaining the readable prefix.
+
+A failed check's logs remain explicitly `unreadable` while sibling jobs keep its workflow running, without making review-repair preparation stale. With an older CLI, missing CI fields are not empty findings: builders check the build command inventory with `agent-pipeline build prepare --help` and use the CI verb only when advertised and allowed by the supervisor. Unsupported CI diagnostics stop a CI `build-repair` stage for an operator to align the CLI and plugin; review-only repairs may continue with trusted findings while reporting that limitation. Workers never fall back to direct GitHub access.
+
 Local validation uses the CLI's explicit changed-file inventory, preserved by
 credential-scoped verification. If an older installed CLI omits
 `AGENT_PIPELINE_CHANGED_FILES`, `pnpm validate:local` reports the fallback and runs
@@ -642,6 +648,8 @@ sweep:
 An absent file is reported as absent rather than as a failure. A file that exists and does not parse is a failure, because a misconfigured orchestrator identity must never read as none.
 
 The global decision corpus resolves from `AGENT_PIPELINE_DECISIONS`, then the optional `globalDecisions` key, then by discovery from the installed pipeline. Discovery deliberately stops at a `node_modules` boundary: an installed copy must never adopt the host project's `.decisions/` as the law governing the pipeline.
+
+Without `--tier`, `decide show` and `decide list` treat byte-identical same-id records in both tiers as one decision, represented by the global copy. This also applies inside managed worktrees of this repository. Different contents still require `decide show --tier global|project` to resolve the conflict; explicit tier reads and id allocation remain tier-specific.
 
 Preview supported mutations without writing:
 

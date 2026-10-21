@@ -117,6 +117,22 @@ const policyCases = [
     true,
   ],
   [
+    "allows head-bound builder CI findings",
+    event(
+      "agent-pipeline:builder",
+      "agent-pipeline build ci-findings --issue 7 --lane-nonce 11111111-1111-4111-8111-111111111111 --pr 4 --sha aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ),
+    true,
+  ],
+  [
+    "denies builder CI findings to a reviewer",
+    event(
+      "agent-pipeline:reviewer",
+      "agent-pipeline build ci-findings --issue 7 --lane-nonce 11111111-1111-4111-8111-111111111111 --pr 4 --sha aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ),
+    false,
+  ],
+  [
     "denies a repository CLI spoof",
     event(
       "agent-pipeline:builder",
@@ -299,5 +315,5 @@ test("managed epic lanes bind branch and range flags to the lane", () => {
 });
 
 test("policy case inventory remains complete", () => {
-  assert.equal(policyCases.length, 21);
+  assert.equal(policyCases.length, 23);
 });

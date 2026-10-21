@@ -5,7 +5,7 @@ import {
   encodeArtifact,
   type RetryStage,
 } from "../src/artifacts.js";
-import { configToYaml } from "../src/config.js";
+import { configDigest, configToYaml } from "../src/config.js";
 import { executeCommand } from "../src/commands.js";
 import type { GitHubComment, GitHubPullRequest } from "../src/github.js";
 import { OutcomeError } from "../src/outcome.js";
@@ -21,6 +21,8 @@ import { readLaneSpend, spendCapReached } from "../src/spend.js";
 const sha = "a".repeat(40);
 const policySha = "b".repeat(40);
 const nonce = "11111111-1111-4111-8111-111111111111";
+const stageStarted = new Date("2026-10-16T10:00:00.000Z");
+const afterLapse = new Date("2026-10-16T10:16:00.000Z");
 
 // Frozen pre-spend v1 reader: extending the production schema would hide regressions.
 const releasedRetryStageSchema = z
@@ -183,6 +185,33 @@ function fixture() {
     role: "builder",
     status,
   });
+  const claim = (
+    action: "acquire" | "release" = "acquire",
+    createdAt = "2026-10-16T09:59:00.000Z",
+    expiresAt = "2026-10-16T10:14:00.000Z",
+    laneNonce = nonce,
+    tokenNonce = nonce,
+  ) => {
+    const comment = add(
+      9,
+      encodeArtifact("claim", {
+        version: 2,
+        kind: "claim",
+        issue: 9,
+        actor: "builder",
+        action,
+        createdAt,
+        expiresAt,
+        laneNonce,
+        tokenNonce,
+        policySha,
+        configDigest: configDigest(config),
+      }),
+      "builder",
+    );
+    comment.createdAt = createdAt;
+    return comment;
+  };
   const reset = (author = "human") =>
     add(
       9,
@@ -205,6 +234,7 @@ function fixture() {
     pr,
     reject,
     stage,
+    claim,
     reset,
     setActor: (value: string) => {
       actor = value;
@@ -579,6 +609,85 @@ describe("GitHub-backed lane retry budgets", () => {
     ).rejects.toMatchObject({ outcome: { code: "CONFLICT" } });
   });
 
+  it.each(["lapsed", "released"] as const)(
+    "counts an unfinished stage with a %s claim as one machinery failure without rewriting v1 history",
+    async (state) => {
+      const f = fixture();
+      f.claim();
+      await recordRetryStage(
+        f.adapter,
+        f.config,
+        f.stage(1, "running"),
+        stageStarted,
+      );
+      if (state === "released") f.claim("release", "2026-10-16T10:05:00.000Z");
+      const bodies = f.histories.get(9)!.map((comment) => comment.body);
+      const reading = await readRetryBudget(f.adapter, 9, f.config, {
+        now:
+          state === "lapsed"
+            ? afterLapse
+            : new Date("2026-10-16T10:06:00.000Z"),
+      });
+      expect(reading).toMatchObject({
+        state: "present",
+        value: { repairRounds: { used: 0 }, machineryLaps: { used: 1 } },
+      });
+      expect(retryBudgetStop(reading)).toBeUndefined();
+      expect(f.histories.get(9)!.map((comment) => comment.body)).toEqual(
+        bodies,
+      );
+      expect(readReleasedRetryStage(bodies[1]!).status).toBe("running");
+    },
+  );
+
+  it.each([
+    "live",
+    "missing",
+    "ambiguous",
+    "wrong-policy",
+    "same-lane-live",
+    "released-before-start",
+  ] as const)(
+    "keeps an unfinished stage unreadable when its claim association is %s",
+    async (state) => {
+      const f = fixture();
+      if (state !== "missing") f.claim();
+      await recordRetryStage(
+        f.adapter,
+        f.config,
+        f.stage(1, "running"),
+        stageStarted,
+      );
+      if (state === "ambiguous")
+        f.claim(
+          "acquire",
+          "2026-10-16T09:59:30.000Z",
+          "2026-10-16T10:14:30.000Z",
+          "22222222-2222-4222-8222-222222222222",
+          "22222222-2222-4222-8222-222222222222",
+        );
+      if (state === "wrong-policy") f.config.retryBudgets.machineryLaps += 1;
+      if (state === "same-lane-live")
+        f.claim(
+          "acquire",
+          "2026-10-16T10:15:00.000Z",
+          "2026-10-16T10:30:00.000Z",
+          nonce,
+          "22222222-2222-4222-8222-222222222222",
+        );
+      if (state === "released-before-start")
+        f.claim("release", "2026-10-16T09:59:30.000Z");
+      const reading = await readRetryBudget(f.adapter, 9, f.config, {
+        now:
+          state === "live" ? new Date("2026-10-16T10:01:00.000Z") : afterLapse,
+      });
+      expect(reading).toEqual({
+        state: "unreadable",
+        reason: "UNKNOWN: A stage has no durable terminal outcome",
+      });
+    },
+  );
+
   it("exempts only the caller's running reservation without resetting either budget", async () => {
     const f = fixture();
     f.pr();
@@ -601,6 +710,35 @@ describe("GitHub-backed lane retry budgets", () => {
     ).toMatchObject({
       state: "present",
       value: { machineryLaps: { used: 2 } },
+    });
+  });
+
+  it("counts an abandoned stage while exempting the current worker's reservation", async () => {
+    const f = fixture();
+    f.claim();
+    await recordRetryStage(
+      f.adapter,
+      f.config,
+      f.stage(1, "running"),
+      stageStarted,
+    );
+    f.claim(
+      "acquire",
+      "2026-10-16T10:15:00.000Z",
+      "2026-10-16T10:30:00.000Z",
+      "22222222-2222-4222-8222-222222222222",
+      "22222222-2222-4222-8222-222222222222",
+    );
+    const own = f.stage(2, "running");
+    await recordRetryStage(f.adapter, f.config, own, afterLapse);
+    expect(
+      await readRetryBudget(f.adapter, 9, f.config, {
+        now: afterLapse,
+        environment: stageEnvironment(own),
+      }),
+    ).toMatchObject({
+      state: "present",
+      value: { machineryLaps: { used: 1 }, repairRounds: { used: 0 } },
     });
   });
 
@@ -632,6 +770,43 @@ describe("GitHub-backed lane retry budgets", () => {
       });
     },
   );
+
+  it("does not let a new lane erase an abandoned stage or bypass the machinery limit", async () => {
+    const f = fixture();
+    f.claim();
+    for (const id of [1, 2, 3]) {
+      f.add(
+        9,
+        encodeArtifact("retry-stage", {
+          version: 1,
+          kind: "retry-stage",
+          actor: "builder",
+          ...f.stage(id, "running"),
+          createdAt: stageStarted.toISOString(),
+        }),
+      );
+    }
+    f.claim(
+      "acquire",
+      "2026-10-16T10:15:00.000Z",
+      "2026-10-16T10:30:00.000Z",
+      "22222222-2222-4222-8222-222222222222",
+      "22222222-2222-4222-8222-222222222222",
+    );
+    const reading = await readRetryBudget(f.adapter, 9, f.config, {
+      now: afterLapse,
+    });
+    expect(reading).toMatchObject({
+      state: "present",
+      value: { machineryLaps: { used: 3, limit: 3 } },
+    });
+    expect(retryBudgetStop(reading)).toBe("machinery-budget-spent");
+    await expect(
+      recordRetryStage(f.adapter, f.config, f.stage(4, "running"), afterLapse),
+    ).rejects.toMatchObject({
+      outcome: { code: "BLOCKED", message: "machinery-budget-spent" },
+    });
+  });
 
   it("authenticates the caller instead of trusting a matching stage ID alone", async () => {
     const f = fixture();
@@ -949,9 +1124,56 @@ describe("retry routing, status and human-only reset", () => {
       throw new Error(`Unexpected request: ${args.join(" ")}`);
     });
     return (args: string[]) =>
-      executeCommand(args, { cwd: process.cwd(), runner, environment });
+      executeCommand(args, {
+        cwd: process.cwd(),
+        runner,
+        clock: { now: () => afterLapse },
+        environment,
+      });
   }
 
+  it.each(["lapsed", "released", "settled"] as const)(
+    "routes a renewal-failed stage back to builder after its claim is %s",
+    async (state) => {
+      const f = fixture();
+      f.claim();
+      await recordRetryStage(
+        f.adapter,
+        f.config,
+        f.stage(1, "running"),
+        stageStarted,
+      );
+      if (state !== "lapsed") f.claim("release", "2026-10-16T10:05:00.000Z");
+      if (state === "settled")
+        await recordRetryStage(
+          f.adapter,
+          f.config,
+          {
+            ...f.stage(1, "machinery-failed"),
+            code: "STALE",
+          },
+          afterLapse,
+        );
+      const invoke = commands(f);
+      expect(
+        await invoke(["operate", "next-state", "--issue", "9"]),
+      ).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: {
+          next: "builder",
+          stop: null,
+          retryBudget: {
+            state: "present",
+            value: { machineryLaps: { used: 1 } },
+          },
+        },
+      });
+      expect(await invoke(["status", "9"])).toMatchObject({
+        data: { retryBudget: { value: { machineryLaps: { used: 1 } } } },
+      });
+    },
+  );
   it("routes the builder inside its own running stage, reproducing the 2026-10-21 failure", async () => {
     const f = fixture();
     const own = {

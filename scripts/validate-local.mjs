@@ -7,6 +7,53 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const cli = ["pnpm", "--filter", "@ai-native-pipeline/cli"];
 
+// Keep every integrity-job step accounted for, including its CI-only portions.
+export const integrityCheckCoverage = {
+  "Check out immutable source": {
+    ciOnly:
+      "GitHub checks out the immutable event SHA; local verification uses the managed worktree.",
+  },
+  "Enable the packaged package manager": {
+    ciOnly:
+      "Corepack bootstraps the fresh CI runner before Node's pnpm cache setup.",
+  },
+  "Set up Node.js": {
+    ciOnly:
+      "GitHub provisions Node 24 and its dependency cache; local tools are already installed.",
+  },
+  "Install locked dependencies": {
+    ciOnly:
+      "CI installs on a fresh runner; build prepare separately installs locked worktree dependencies.",
+  },
+  "Run repository validation": {
+    local:
+      "Static checks, selector regressions and plugin tests always run; CLI tests are selected by testPlan.",
+    ciOnly:
+      "The complete CLI suite, end-to-end selector benchmark and final build run in CI rather than on every diff.",
+  },
+  "Validate plugin and contract structure": {
+    local: "node plugin/scripts/validate.mjs runs for every plugin/ change.",
+    ciOnly:
+      "Reusable-workflow input safety, manifest fields and published schema metadata are checked in CI with the caller's plugin_root and contract_paths_json.",
+  },
+  "Exercise the installed release package": {
+    ciOnly:
+      "Prepack and installed-package smoke checks exercise a release artifact on a clean CI runner.",
+  },
+  "Ensure validation did not mutate tracked files": {
+    ciOnly:
+      "CI checks its clean checkout after the complete validation and packaging sequence.",
+  },
+  "Validate labels against exported CLI lifecycle": {
+    ciOnly:
+      "Exported lifecycle parity uses the complete CI build's dist module.",
+  },
+  "Validate GitHub workflow enforcement structure": {
+    ciOnly:
+      "CI validates the repository's GitHub enforcement templates independently of changed-file test selection.",
+  },
+};
+
 export function parseChangedFiles(value) {
   if (value === undefined) return undefined;
   const files = JSON.parse(value);
@@ -105,6 +152,9 @@ export function validateLocal(
         ["pnpm", "lint"],
         ["pnpm", "typecheck"],
         [process.execPath, "--test", "scripts/validate-local.test.mjs"],
+        ...(files.some((file) => file.startsWith("plugin/"))
+          ? [["node", "plugin/scripts/validate.mjs"]]
+          : []),
         ...(selected.argv === undefined ? [] : [selected.argv]),
         ["pnpm", "test:plugin"],
       ];

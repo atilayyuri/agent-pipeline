@@ -75,9 +75,15 @@ describe("Git adapter integration", () => {
     );
     await rm(path.join(root, "b.txt"));
     await writeFile(path.join(root, "new.bin"), Buffer.from([0, 255, 1, 0, 4]));
+    const expected = {
+      sha: before,
+      branch: "feature",
+      issue: { number: 9 },
+      laneNonce: "must-not-override-the-owned-scope",
+    };
     const result = await adapter.synchronizeTrustedBase(
       base,
-      { sha: before, branch: "feature" },
+      expected,
       { login: "builder", id: 12345 },
       { issue: 9, laneNonce: "11111111-1111-4111-8111-111111111111" },
     );

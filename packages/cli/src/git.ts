@@ -804,8 +804,10 @@ export class GitAdapter {
     await this.execute(["update-ref", snapshotRef, snapshot, "0".repeat(40)]);
     const work: SyncWork = {
       version: 1,
-      ...scope,
-      ...expected,
+      issue: scope.issue,
+      laneNonce: scope.laneNonce,
+      branch: expected.branch,
+      sha: expected.sha,
       beforeSha: expected.sha,
       baseSha,
       snapshot,

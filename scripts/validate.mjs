@@ -12,6 +12,7 @@ const reportPath = path.join(
 );
 const steps = [
   "docs:check",
+  "leaks:check",
   "format:check",
   "lint",
   "typecheck",

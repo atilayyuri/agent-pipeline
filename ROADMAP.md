@@ -26,6 +26,7 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 
 | # | What | Where |
 | --- | --- | --- |
+| #210 | Release v0.3.11: bump the version strings | [PR #211](https://github.com/atilayyuri/agent-pipeline/pull/211) |
 | — | Decision corpus, two tiers, writes refused to agents | ADR 0001, 0002 |
 | #206 | Deduplicate byte-identical same-id decisions across tiers in unscoped `decide show` and `decide list`, including managed worktrees; preserve conflicts for differing contents and explicit tier reads | Decision corpus commands |
 | — | The rule that makes it accumulate: rule and record | ADR 0003 |

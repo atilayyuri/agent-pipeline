@@ -56,9 +56,7 @@ describe("lifecycle", () => {
       ["status:constructor"],
     ]) {
       expect(() => stateFromLabels(labels, aliases)).toThrowError(
-        expect.objectContaining({
-          outcome: expect.objectContaining({ code: "MALFORMED" }),
-        }),
+        /exactly one valid status label/,
       );
     }
     expect(() => stateFromLabels(["status:ready"])).toThrow(/exactly one/);

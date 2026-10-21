@@ -240,8 +240,10 @@ describe("board command", () => {
     expect((outcome.data as Board).projects[0]?.lanes[0]).toMatchObject({
       state: "malformed",
       phase: "defective",
-      defect: expect.stringContaining("UNAUTHORIZED: policy denied"),
     });
+    expect((outcome.data as Board).projects[0]?.lanes[0]?.defect).toContain(
+      "UNAUTHORIZED: policy denied",
+    );
   });
 
   it.each([0, 1_600, 2_000])(

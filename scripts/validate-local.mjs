@@ -27,7 +27,7 @@ export const integrityCheckCoverage = {
   },
   "Run repository validation": {
     local:
-      "Static checks, selector regressions and plugin tests always run; CLI tests are selected by testPlan.",
+      "Documentation, whole-tree leak checks, static checks, selector regressions and plugin tests always run; CLI tests are selected by testPlan.",
     ciOnly:
       "The complete CLI suite, end-to-end selector benchmark and final build run in CI rather than on every diff.",
   },
@@ -148,6 +148,7 @@ export function validateLocal(
     ? [["pnpm", "validate"]]
     : [
         ["pnpm", "docs:check"],
+        ["pnpm", "leaks:check"],
         ["pnpm", "format:check"],
         ["pnpm", "lint"],
         ["pnpm", "typecheck"],

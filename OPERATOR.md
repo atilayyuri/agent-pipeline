@@ -222,6 +222,16 @@ When a change alters a verb, flag, label, role, skill, limit, or setup step, the
 
 This repository's required CI runs `pnpm docs:check` through `pnpm validate`. It checks relative Markdown link targets in every Git-tracked `.md` file and backticked repository paths in `OPERATOR.md`, `README.md`, `AGENTS.md`, and `plugin/**/*.md`. Empty file inventories fail rather than pass. Intentional runtime artifacts and target-repository examples have exact, documented exceptions in [the checker](scripts/check-docs.mjs).
 
+Immediately afterward, `pnpm leaks:check` rejects machine-local macOS, Linux and
+Windows home paths anywhere in the tracked tree, including code examples. It
+reports each match by file, line and shape, counts binary files skipped because
+they contain a NUL byte, and fails on empty inventories or unreadable tracked
+files. A scheme or hostname before a macOS home path does not change its shape;
+Windows drive letters require a non-letter boundary.
+Exceptions require an exact string, one file and a written reason; only
+the deliberate launchd placeholder in `docs/operations/managed-runtime.md` is
+initially exempt. See [the scanner rules](scripts/README.md#machine-local-path-checks).
+
 ---
 
 ## A normal day
@@ -810,8 +820,9 @@ The limits are guesses. Change them once you've seen your real changes — it's 
 ## Local verification and required CI
 
 This repository's builder adapter runs `pnpm validate:local` through
-`agent-pipeline verify commands`. It always checks documentation, formatting,
-lint, types, validation-selector regressions and plugin scripts. The CLI supplies
+`agent-pipeline verify commands`. It always checks documentation, whole-tree
+home-path leaks, formatting, lint, types, validation-selector regressions and
+plugin scripts. The CLI supplies
 the exact policy-base-to-head changed-file inventory (or the child's verified
 range) in `AGENT_PIPELINE_CHANGED_FILES`, including through the credential-scoped
 runner. If the variable is absent (for example, with an older installed CLI),
@@ -837,8 +848,9 @@ conservatively run all CLI tests. Large or cross-cutting
 changes can therefore take longer than the typical local path; the adapter keeps
 its existing 900-second safety timeout rather than dropping required checks.
 
-CI always requires the complete `pnpm validate`: documentation, format, lint,
-typecheck, validation-selector tests, every CLI test, plugin tests and a build.
+CI always requires the complete `pnpm validate`: documentation, home-path leaks,
+format, lint, typecheck, validation-selector tests, every CLI test, plugin tests
+and a build.
 The existing `Validate / Validate plugin and contracts` and
 `Required CI / Aggregate required checks` checks remain required, and
 `ship check` still requires them on the current PR head. Local evidence never

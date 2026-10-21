@@ -10,6 +10,7 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import YAML from "yaml";
+import { rateLimitFromError } from "./rate-limit.js";
 import {
   BuildRecordSchema,
   CiRerunSchema,
@@ -6875,6 +6876,27 @@ async function commandOperate(
   commandContext: CommandContext,
   parsed: ParsedArguments,
 ): Promise<Outcome> {
+  try {
+    return await calculateNextOperation(commandContext, parsed);
+  } catch (error) {
+    const limit = rateLimitFromError(error);
+    if (limit !== undefined && error instanceof OutcomeError) {
+      throw new OutcomeError("RATE_LIMITED", error.message, {
+        ...limit,
+        phase: "waiting",
+        next: null,
+        stop: "rate-limited",
+        cause: error.outcome,
+      });
+    }
+    throw error;
+  }
+}
+
+async function calculateNextOperation(
+  commandContext: CommandContext,
+  parsed: ParsedArguments,
+): Promise<Outcome> {
   rejectUnknownOptions(parsed, ["issue", "pr", "number"]);
   const issue = option(parsed, "issue");
   const pr = option(parsed, "pr");
@@ -6936,6 +6958,11 @@ async function commandOperate(
       try {
         comments = await githubAdapter.listIssueComments(resource.number);
       } catch (error) {
+        if (
+          error instanceof OutcomeError &&
+          error.outcome.code === "RATE_LIMITED"
+        )
+          throw error;
         const failure = failureFromUnknown(error);
         retryBudget = unreadable(`${failure.code}: ${failure.message}`);
         return answer(null, "retry-budget-unreadable");
@@ -6958,6 +6985,11 @@ async function commandOperate(
       try {
         prs = await githubAdapter.listPullRequests("all");
       } catch (error) {
+        if (
+          error instanceof OutcomeError &&
+          error.outcome.code === "RATE_LIMITED"
+        )
+          throw error;
         const failure = failureFromUnknown(error);
         retryBudget = unreadable(`${failure.code}: ${failure.message}`);
         return answer(null, "retry-budget-unreadable");

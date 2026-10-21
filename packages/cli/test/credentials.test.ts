@@ -75,7 +75,7 @@ const args = process.argv.slice(2);
 if (args.join(' ') === 'auth token --hostname github.com --user personal') {
   if (process.env.GH_TOKEN || process.env.GITHUB_TOKEN) process.exit(9);
   console.log('dummy-personal-profile-token');
-} else if (args.join(' ') === 'api user') {
+} else if (args.join(' ') === 'api user --include') {
   const login = process.env.GH_TOKEN === 'dummy-personal-profile-token' ? 'personal'
     : process.env.GH_TOKEN === 'dummy-org-profile-token' ? 'organization' : 'unexpected';
   console.log(JSON.stringify({login}));
@@ -663,7 +663,7 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
     expect(runner.requests).toHaveLength(1);
     expect(runner.requests[0]).toMatchObject({
       command: "gh",
-      args: ["api", "user"],
+      args: ["api", "user", "--include"],
       githubAuth: true,
       cwd: "/repo",
       inheritEnv: [],

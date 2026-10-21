@@ -404,6 +404,25 @@ interrupted stage whose claim is still live or cannot be tied unambiguously to
 a claim stops at `retry-budget-unreadable`, never at an assumed zero. A stage
 reservation is written before launching the runtime, then completed on GitHub,
 including when the supervisor cancels or fails the stage after claim loss.
+GitHub primary and secondary rate limits return `RATE_LIMITED` (exit 23) with
+the `resetAt` field in `data` from `x-ratelimit-reset` or `retry-after`, or `null` when no
+valid reset is supplied. They never use the 250/500 ms transient retry schedule.
+HTTP 429 is recognized from the response status or an explicit `HTTP 429` error,
+not from a resource number in a request URL. Network timeouts, including
+`context deadline exceeded`, retain transient read retries; ambiguous writes
+still require read-back rather than replay.
+The supervisor reports a rate-limited lane as `phase: waiting`, with reason
+`rate-limited` and `resetAt`, rather than `needs-operator`. A worker-reported
+`RATE_LIMITED` stop retains its reset time without another routing read.
+Retry-stage settlement
+and claim release wait until the reported reset plus one second, or one minute
+when no reset is known, for at most 65 minutes per cleanup operation, independently
+of the worker deadline. If cleanup still fails, its failure remains explicit;
+unpersisted stage outcomes still fail closed. A rate-limited claim release
+preserves an existing `needs-operator` stop, including unreadable retry history
+or exhausted retry/spend budgets; it does not turn that stop into `waiting`.
+Resume a waiting lane after reset;
+rate limits do not authorize skipping the failed operation or resetting budgets.
 If an unfinished reservation belongs to a proven lapsed or released claim lane,
 readers count it as a failed machinery lap without rewriting the original
 record. A claim-renewal failure also spends one machinery lap; restarting does

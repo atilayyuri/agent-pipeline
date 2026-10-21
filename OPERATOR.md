@@ -143,6 +143,7 @@ Launcher skills start a worker rather than doing its job in your conversation.
 | Skill | What it does and who runs it |
 | --- | --- |
 | `adr` | The operator uses this to have the assistant record a proposed decision or a ruling the operator has made. |
+| `architecture-audit` | The operator uses this to inspect one explicit repository-relative folder through three architectural lenses without editing files, then file one issue per explicitly picked, evidence-backed finding after a report dry-run. |
 | `build` | The operator uses this to launch a separate builder that implements a ready issue in its own worktree. |
 | `check-epic-plan` | The operator uses this to launch a separate plan-checker after a person has approved an epic plan. |
 | `front-door` | The operator uses this to ask the assistant what is happening across projects or on one issue, and what needs attention. |

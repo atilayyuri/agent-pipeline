@@ -27,8 +27,9 @@ const skillNames = [
   "handoff",
   "orchestrate",
   "test-audit",
+  "architecture-audit",
 ];
-const readOnlySkills = ["test-audit"];
+const readOnlySkills = ["test-audit", "architecture-audit"];
 const agentNames = [
   "orchestrator",
   "triager",

@@ -188,7 +188,9 @@ Immediately afterward, `pnpm leaks:check` rejects machine-local macOS, Linux and
 Windows home paths anywhere in the tracked tree, including code examples. It
 reports each match by file, line and shape, counts binary files skipped because
 they contain a NUL byte, and fails on empty inventories or unreadable tracked
-files. Exceptions require an exact string, one file and a written reason; only
+files. A scheme or hostname before a macOS home path does not change its shape;
+Windows drive letters require a non-letter boundary.
+Exceptions require an exact string, one file and a written reason; only
 the deliberate launchd placeholder in `docs/operations/managed-runtime.md` is
 initially exempt. See [the scanner rules](scripts/README.md#machine-local-path-checks).
 

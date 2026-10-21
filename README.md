@@ -827,7 +827,9 @@ Both full and local validation then run `pnpm leaks:check`, which tests and scan
 the whole Git-tracked tree for machine-local macOS, Linux and Windows home paths,
 including source and code fences. Matches report file, line and shape; NUL-byte
 binary files are skipped and counted. Empty inventories and unreadable tracked
-files fail closed. Exceptions are exact strings scoped to one file with a written
+files fail closed. Windows drive letters require a non-letter boundary, so a
+scheme or hostname before a macOS home path does not change its shape.
+Exceptions are exact strings scoped to one file with a written
 reason; the only initial exception is the deliberate launchd placeholder in
 `docs/operations/managed-runtime.md`. See [the scanner rules](scripts/README.md#machine-local-path-checks).
 

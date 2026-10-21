@@ -64,6 +64,20 @@ test("classifies a Windows file URL as Windows, not macOS", (t) => {
   ]);
 });
 
+for (const prefix of ["file:", "host:"]) {
+  test(`classifies a macOS home path after ${prefix} as macOS, not Windows`, (t) => {
+    const root = fixture(t, {
+      "example.md": `${prefix}${macHome()}`,
+    });
+    assert.deepEqual(checkLeaks(root).errors, [
+      "example.md:1: macOS home path",
+    ]);
+    const result = runScanner(root);
+    assert.equal(result.status, 1);
+    assert.equal(result.stderr.trim(), "example.md:1: macOS home path");
+  });
+}
+
 test("reports every match, including fenced code and multiple matches on a line", (t) => {
   const root = fixture(t, {
     "example.md": `\`\`\`text\n${macHome()} ${macHome()}\n${linuxHome}\n\`\`\``,

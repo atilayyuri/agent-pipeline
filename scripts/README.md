@@ -36,7 +36,9 @@ slash), `Linux home path` (the `/home/` prefix, a username and a trailing slash)
 and `Windows profile path` (a drive letter, `Users`, a username and a trailing
 separator, using forward slashes or backslashes). Escaped backslashes in source
 strings are detected too. A Windows drive path inside a `file:` URL is a Windows
-match, not a macOS match. Temporary paths are outside this guard's scope.
+match, not a macOS match. Drive letters must start at a non-letter boundary;
+a macOS home path after a scheme or hostname keeps its macOS classification.
+Temporary paths are outside this guard's scope.
 
 Files containing a NUL byte are treated as binary and skipped; the summary
 reports their count, including when text matches fail the scan. An empty tracked

@@ -8,7 +8,8 @@ import { pathToFileURL } from "node:url";
 const shapes = [
   {
     name: "macOS home path",
-    pattern: /(?<![a-z]:)\/Users\/[^/\\\s]+\//gi,
+    // Do not mistake the end of a scheme or hostname for a drive letter.
+    pattern: /(?<!(?<![a-z])[a-z]:)\/Users\/[^/\\\s]+\//gi,
   },
   {
     name: "Linux home path",
@@ -16,7 +17,7 @@ const shapes = [
   },
   {
     name: "Windows profile path",
-    pattern: /[a-z]:(?:\/|\\+)Users(?:\/|\\+)[^/\\\s]+(?:\/|\\+)/gi,
+    pattern: /(?<![a-z])[a-z]:(?:\/|\\+)Users(?:\/|\\+)[^/\\\s]+(?:\/|\\+)/gi,
   },
 ];
 

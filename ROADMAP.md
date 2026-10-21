@@ -150,6 +150,8 @@ Full and local validation run `pnpm leaks:check` immediately after `docs:check`
 to reject machine-local macOS, Linux and Windows home paths throughout the tracked
 tree, including code fences. It reports file, line and shape, counts NUL-byte
 binary skips, and fails closed on empty inventories or unreadable tracked files.
+Windows drive letters require a non-letter boundary; scheme- or hostname-prefixed
+macOS home paths retain their macOS classification.
 Exceptions require an exact string, one file and a reason; only the launchd
 placeholder in `docs/operations/managed-runtime.md` is initially exempt.
 See [the scanner rules](scripts/README.md#machine-local-path-checks).

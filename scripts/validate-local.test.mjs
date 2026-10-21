@@ -268,6 +268,7 @@ test("a failing plugin validator fails local verification without writing succes
     mkdirSync(path.join(root, "scripts"));
     const script = path.join(root, "scripts", "validate-local.mjs");
     copyFileSync(new URL("./validate-local.mjs", import.meta.url), script);
+    writeFileSync(path.join(root, "scripts/validate-local.test.mjs"), "");
     const bin = path.join(root, "bin");
     mkdirSync(bin);
     const pnpm = path.join(bin, "pnpm");

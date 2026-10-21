@@ -212,6 +212,14 @@ function fixture() {
   };
 }
 
+function stageEnvironment(stage: RetryStageUpdate) {
+  return {
+    AGENT_PIPELINE_WORKER_RUN_ID: stage.stageId,
+    AGENT_PIPELINE_ISSUE: String(stage.issue),
+    AGENT_PIPELINE_ROLE: stage.role,
+  };
+}
+
 describe("GitHub-backed lane retry budgets", () => {
   it.each(["completed", "machinery-failed", "stopped"] as const)(
     "keeps %s stage records readable by the released strict v1 reader",
@@ -571,6 +579,143 @@ describe("GitHub-backed lane retry budgets", () => {
     ).rejects.toMatchObject({ outcome: { code: "CONFLICT" } });
   });
 
+  it("exempts only the caller's running reservation without resetting either budget", async () => {
+    const f = fixture();
+    f.pr();
+    f.reject();
+    await recordRetryStage(f.adapter, f.config, f.stage(1), new Date());
+    const own = f.stage(2, "running");
+    await recordRetryStage(f.adapter, f.config, own, new Date());
+    const options = { environment: stageEnvironment(own) };
+    expect(await readRetryBudget(f.adapter, 9, f.config, options)).toEqual({
+      state: "present",
+      value: {
+        issue: 9,
+        repairRounds: { used: 1, limit: 3 },
+        machineryLaps: { used: 1, limit: 3 },
+      },
+    });
+    await recordRetryStage(f.adapter, f.config, f.stage(2), new Date());
+    expect(
+      await readRetryBudget(f.adapter, 9, f.config, options),
+    ).toMatchObject({
+      state: "present",
+      value: { machineryLaps: { used: 2 } },
+    });
+  });
+
+  it.each([
+    {},
+    { AGENT_PIPELINE_WORKER_RUN_ID: undefined },
+    { AGENT_PIPELINE_WORKER_RUN_ID: "not-a-uuid" },
+    { AGENT_PIPELINE_WORKER_RUN_ID: nonce },
+    { AGENT_PIPELINE_ISSUE: undefined },
+    { AGENT_PIPELINE_ISSUE: "10" },
+    { AGENT_PIPELINE_ROLE: undefined },
+    { AGENT_PIPELINE_ROLE: "reviewer" },
+    { AGENT_PIPELINE_EPIC: "10" },
+  ])(
+    "fails closed when the caller does not match its running stage: %j",
+    async (mismatch) => {
+      const f = fixture();
+      const own = f.stage(1, "running");
+      await recordRetryStage(f.adapter, f.config, own, new Date());
+      const environment =
+        Object.keys(mismatch).length === 0
+          ? {}
+          : { ...stageEnvironment(own), ...mismatch };
+      expect(
+        await readRetryBudget(f.adapter, 9, f.config, { environment }),
+      ).toEqual({
+        state: "unreadable",
+        reason: "UNKNOWN: A stage has no durable terminal outcome",
+      });
+    },
+  );
+
+  it("authenticates the caller instead of trusting a matching stage ID alone", async () => {
+    const f = fixture();
+    const own = f.stage(1, "running");
+    await recordRetryStage(f.adapter, f.config, own, new Date());
+    const options = { environment: stageEnvironment(own) };
+    f.setActor("reviewer");
+    expect(await readRetryBudget(f.adapter, 9, f.config, options)).toEqual({
+      state: "unreadable",
+      reason: "UNKNOWN: A stage has no durable terminal outcome",
+    });
+    expect(
+      await readRetryBudget(
+        {
+          ...f.adapter,
+          currentActor: () =>
+            Promise.reject(new OutcomeError("TRANSIENT", "Actor unreadable")),
+        },
+        9,
+        f.config,
+        options,
+      ),
+    ).toEqual({
+      state: "unreadable",
+      reason: "TRANSIENT: Actor unreadable",
+    });
+  });
+
+  it.each([false, true])(
+    "still rejects a foreign running stage (foreign first: %s)",
+    async (foreignFirst) => {
+      const f = fixture();
+      const own = f.stage(1, "running");
+      const foreign = f.stage(2, "running");
+      for (const stage of foreignFirst ? [foreign, own] : [own, foreign]) {
+        f.add(
+          9,
+          encodeArtifact("retry-stage", {
+            version: 1,
+            kind: "retry-stage",
+            ...stage,
+            actor: "builder",
+            createdAt: new Date().toISOString(),
+          }),
+        );
+      }
+      expect(
+        await readRetryBudget(f.adapter, 9, f.config, {
+          environment: stageEnvironment(own),
+        }),
+      ).toEqual({
+        state: "unreadable",
+        reason: "UNKNOWN: A stage has no durable terminal outcome",
+      });
+    },
+  );
+
+  it.each(["duplicate", "malformed", "identity"] as const)(
+    "still rejects %s records matching the caller's stage",
+    async (mode) => {
+      const f = fixture();
+      const own = f.stage(1, "running");
+      await recordRetryStage(f.adapter, f.config, own, new Date());
+      const comment = f.histories.get(9)![0]!;
+      if (mode === "duplicate") f.add(9, comment.body);
+      else {
+        const stage = decodeArtifact(comment.body, "retry-stage")!;
+        comment.body =
+          mode === "malformed"
+            ? comment.body.replace('"status":"running"', '"status":"invalid"')
+            : encodeArtifact("retry-stage", { ...stage, actor: "reviewer" });
+      }
+      const reading = await readRetryBudget(f.adapter, 9, f.config, {
+        environment: stageEnvironment(own),
+      });
+      expect(reading.state).toBe("unreadable");
+      if (reading.state !== "unreadable")
+        throw new Error("Expected an unreadable retry budget");
+      expect(reading.reason).toMatch(
+        mode === "duplicate" ? /^CONFLICT:/ : /^MALFORMED:/,
+      );
+    },
+  );
+
   it("only honors a human reset, clears both counters and retains later failures", async () => {
     const f = fixture();
     f.pr();
@@ -629,6 +774,21 @@ describe("GitHub-backed lane retry budgets", () => {
       state: "present",
       value: { issue: 9, repairRounds: { used: 2 } },
     });
+    const own = f.stage(1, "running");
+    await recordRetryStage(f.adapter, f.config, own, new Date());
+    const environment = {
+      ...stageEnvironment(own),
+      AGENT_PIPELINE_ISSUE: "10",
+      AGENT_PIPELINE_EPIC: "9",
+    };
+    for (const issue of [9, 10]) {
+      expect(
+        await readRetryBudget(f.adapter, issue, f.config, { environment }),
+      ).toMatchObject({
+        state: "present",
+        value: { issue: 9, repairRounds: { used: 2 } },
+      });
+    }
     f.reset();
     expect(await readRetryBudget(f.adapter, 9, f.config)).toMatchObject({
       state: "present",
@@ -676,7 +836,10 @@ describe("GitHub-backed lane retry budgets", () => {
 });
 
 describe("retry routing, status and human-only reset", () => {
-  function commands(f: ReturnType<typeof fixture>) {
+  function commands(
+    f: ReturnType<typeof fixture>,
+    environment: Readonly<Record<string, string | undefined>> = {},
+  ) {
     const runner = new RoutingRunner(async (request) => {
       const args = request.args ?? [];
       const endpoint = args.find((arg) => arg.startsWith("repos/"));
@@ -773,11 +936,64 @@ describe("retry routing, status and human-only reset", () => {
             labels: ["status:repair"],
           }),
         );
+      if (endpoint === "repos/owner/repo/issues/7")
+        return result(
+          JSON.stringify({
+            number: 7,
+            title: "Repair",
+            state: "open",
+            labels: [],
+            pull_request: {},
+          }),
+        );
       throw new Error(`Unexpected request: ${args.join(" ")}`);
     });
     return (args: string[]) =>
-      executeCommand(args, { cwd: process.cwd(), runner });
+      executeCommand(args, { cwd: process.cwd(), runner, environment });
   }
+
+  it("routes the builder inside its own running stage, reproducing the 2026-10-21 failure", async () => {
+    const f = fixture();
+    const own = {
+      ...f.stage(1, "running"),
+      stageId: "efe8fb13-1241-42d5-a074-9c8cf48e685d",
+    };
+    await recordRetryStage(
+      f.adapter,
+      f.config,
+      own,
+      new Date("2026-10-21T08:52:58Z"),
+    );
+    const invoke = commands(f, stageEnvironment(own));
+    expect(await invoke(["operate", "next-state", "9"])).toMatchObject({
+      code: "OK",
+      data: {
+        next: "builder",
+        stop: null,
+        retryBudget: {
+          state: "present",
+          value: { machineryLaps: { used: 0 } },
+        },
+      },
+    });
+    expect(await invoke(["status", "9"])).toMatchObject({
+      data: { retryBudget: { state: "present" } },
+    });
+    f.pr().isDraft = true;
+    expect(await invoke(["operate", "next-state", "--pr", "7"])).toMatchObject({
+      data: { next: "builder", stop: null },
+    });
+    expect(await invoke(["status", "7"])).toMatchObject({
+      data: { retryBudget: { state: "present" } },
+    });
+    expect(await commands(f)(["operate", "next-state", "9"])).toMatchObject({
+      data: { next: null, stop: "retry-budget-unreadable" },
+    });
+    expect(f.histories.get(9)).toHaveLength(1);
+    expect(readReleasedRetryStage(f.histories.get(9)![0]!.body).status).toBe(
+      "running",
+    );
+  });
 
   it.each([
     { credits: 1_599.999999999, budget: "under-budget", stop: null },

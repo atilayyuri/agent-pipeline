@@ -155,7 +155,8 @@ function roleFor(parsed: ParsedArguments): CommandRole {
     return {
       role: "builder",
       protected: true,
-      required: action === "push" || action === "sync",
+      required:
+        action === "push" || action === "sync" || action === "ci-findings",
     };
   if (group === "verify") return { role: "builder", protected: true };
   if (group === "claim")
@@ -392,18 +393,22 @@ async function dispatchCommandOnce(
     return resolved;
   };
 
-  const validate = async (value: RoleCredential, signal?: AbortSignal) => {
+  const validate = async (
+    value: RoleCredential,
+    signal?: AbortSignal,
+    validationRunner = base,
+  ) => {
     if (validated.has(value)) return;
     // A cancelled lane must not poison another lane's in-flight identity check.
     await validateRoleCredential(
-      bindRunner(base, environment, signal),
+      bindRunner(validationRunner, environment, signal),
       value,
       options.cwd,
     );
     if (value.mode === "shared-login") {
       const repo = credentialRepositories.get(value)!;
       const adapter = new GitHubAdapter(
-        withRoleCredentials(base, value),
+        withRoleCredentials(validationRunner, value),
         repo,
         options.cwd,
       );
@@ -662,13 +667,11 @@ async function dispatchCommandOnce(
             "UNAUTHORIZED",
             "Retry recording requires role credentials",
           );
-        await validate(resolved);
         // A lane deadline must not cancel persistence of the failed stage.
+        const recordingRunner = bindRunner(options.runner, environment);
+        await validate(resolved, undefined, recordingRunner);
         const adapter = new GitHubAdapter(
-          withRoleCredentials(
-            bindRunner(options.runner, environment),
-            resolved,
-          ),
+          withRoleCredentials(recordingRunner, resolved),
           repo,
           options.cwd,
         );

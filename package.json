@@ -14,7 +14,9 @@
     "validate": "node scripts/validate.mjs",
     "validate:local": "node scripts/validate-local.mjs",
     "test:validation": "node --test scripts/validate-local*.test.mjs",
+    "test:secret-scan": "node --test scripts/secret-scan-range.test.mjs",
     "docs:check": "node --test scripts/check-docs.test.mjs && node scripts/check-docs.mjs",
+    "leaks:check": "node --test scripts/check-leaks.test.mjs && node scripts/check-leaks.mjs",
     "test:plugin": "node --test plugin/scripts/*.test.mjs"
   },
   "devDependencies": {

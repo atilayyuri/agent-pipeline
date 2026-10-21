@@ -35,7 +35,7 @@ const commandHelp: Readonly<Record<string, string>> = {
   retry:
     "retry reset --issue NUMBER --reason TEXT [--dry-run] (human-only; resets both durable lane counters)",
   build:
-    "build prepare|push --issue NUMBER --lane-nonce UUID [--pr NUMBER]\n       agent-pipeline build sync --issue NUMBER --lane-nonce UUID [--pr NUMBER] [--keep-conflicts|--continue]\n       agent-pipeline build commit --issue NUMBER --lane-nonce UUID --paths FILE1,FILE2 --message TEXT [--pr NUMBER]\n       agent-pipeline build open-pr --issue NUMBER --lane-nonce UUID --evidence PATH --title TEXT --body TEXT --deviations TEXT [--draft] [--dry-run]",
+    "build prepare|push --issue NUMBER --lane-nonce UUID [--pr NUMBER]\n       agent-pipeline build ci-findings --issue NUMBER --lane-nonce UUID --pr NUMBER --sha SHA\n       agent-pipeline build sync --issue NUMBER --lane-nonce UUID [--pr NUMBER] [--keep-conflicts|--continue]\n       agent-pipeline build commit --issue NUMBER --lane-nonce UUID --paths FILE1,FILE2 --message TEXT [--pr NUMBER]\n       agent-pipeline build open-pr --issue NUMBER --lane-nonce UUID --evidence PATH --title TEXT --body TEXT --deviations TEXT [--draft] [--dry-run]",
   verify:
     "verify commands --issue NUMBER --lane-nonce UUID [--pr NUMBER | --base SHA --branch NAME] [--name NAME] [--reading-digest DIGEST] (returns Git-owned data.output)\n       agent-pipeline verify write --pr NUMBER --evidence PATH --lane-nonce UUID [--summary TEXT] [--dry-run]\n       agent-pipeline verify write --issue NUMBER --evidence PATH --lane-nonce UUID [--summary TEXT] [--dry-run] (range evidence, posted on the issue)",
   review:

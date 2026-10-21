@@ -42,6 +42,7 @@ import type { RetryStageUpdate } from "./retry-budget.js";
 import type { WorkerUsage } from "./usage.js";
 import { absent, unreadable } from "./reading.js";
 import { retryTransient } from "./transient-retry.js";
+import { BuildCiFindingsSchema, type BuildCiFindings } from "./ci-findings.js";
 
 export const maximumConcurrency = 8;
 const GIT_DIAGNOSTIC_TAIL_CHARACTERS = 2_048;
@@ -164,6 +165,7 @@ interface Route {
   childBase?: string;
   branch?: string;
   range?: RangeTarget;
+  ciBuildRepair: boolean;
   fingerprint: string;
 }
 
@@ -264,6 +266,13 @@ function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function stringPaths(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.every((file: unknown) => typeof file === "string" && file !== "")
+  );
+}
+
 function missing(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
@@ -315,7 +324,11 @@ function checked(outcome: Outcome): unknown {
   return outcome.data;
 }
 
-function decodeRoute(value: unknown, issue: number): Route {
+function decodeRoute(
+  value: unknown,
+  issue: number,
+  requestedRole?: WorkerRole,
+): Route {
   if (!object(value)) {
     throw new OutcomeError("MALFORMED", "Routing returned no state");
   }
@@ -360,6 +373,10 @@ function decodeRoute(value: unknown, issue: number): Route {
       ? target.branch
       : undefined;
   const range = decodeRange(target.range);
+  const ciBuildRepair =
+    object(value.ci) &&
+    value.ci.classification === "builder" &&
+    value.ci.action === "build-repair";
   if (
     (target.epic !== undefined && epic !== issue) ||
     (target.child !== undefined && child === undefined) ||
@@ -380,6 +397,10 @@ function decodeRoute(value: unknown, issue: number): Route {
       (pr === undefined || headSha === undefined)) ||
     (["ci-healer", "shipper"].includes(String(value.next)) &&
       (pr === undefined || headSha === undefined)) ||
+    (ciBuildRepair &&
+      (value.next !== "builder" ||
+        pr === undefined ||
+        headSha === undefined)) ||
     (range !== undefined && value.next !== "reviewer") ||
     (child !== undefined &&
       value.next !== null &&
@@ -396,6 +417,16 @@ function decodeRoute(value: unknown, issue: number): Route {
       "Routing omitted a required target or stop reason",
     );
   }
+  if (
+    (requestedRole === "reviewer" || requestedRole === "shipper") &&
+    value.next === "builder" &&
+    object(value.blocked) &&
+    value.blocked.ok === false &&
+    value.blocked.code === "STALE" &&
+    typeof value.blocked.message === "string"
+  ) {
+    throw new OutcomeError("STALE", value.blocked.message, value.blocked.data);
+  }
 
   return {
     issue,
@@ -410,6 +441,7 @@ function decodeRoute(value: unknown, issue: number): Route {
     ...(childBase === undefined ? {} : { childBase }),
     ...(branch === undefined ? {} : { branch }),
     ...(range === undefined ? {} : { range }),
+    ciBuildRepair,
     fingerprint: JSON.stringify([
       target.kind,
       target.number,
@@ -422,6 +454,7 @@ function decodeRoute(value: unknown, issue: number): Route {
       baseSha,
       policySha,
       value.configDigest,
+      ciBuildRepair,
       ...(epic === undefined
         ? []
         : [epic, child, childBase, branch, range ?? null]),
@@ -899,6 +932,7 @@ async function readRoute(
       ),
     ),
     issue,
+    role,
   );
 }
 
@@ -956,6 +990,7 @@ async function runLane(
   let activeStage:
     Pick<RetryStageUpdate, "issue" | "stageId" | "role"> | undefined;
   let settlingStage = false;
+  let stageReserved = false;
   let stageUsage: WorkerUsage | undefined;
   const settleStage = async (
     status: RetryStageUpdate["status"],
@@ -963,7 +998,7 @@ async function runLane(
   ) => {
     if (activeStage === undefined) return;
     settlingStage = true;
-    await dependencies.retryStage({
+    await cleanupDependencies.retryStage({
       ...activeStage,
       status,
       usage: stageUsage ?? {
@@ -973,6 +1008,7 @@ async function runLane(
       ...(code === undefined ? {} : { code }),
     });
     activeStage = undefined;
+    stageReserved = false;
     settlingStage = false;
   };
   const readRole = options.requestedRole ?? "builder";
@@ -1040,6 +1076,7 @@ async function runLane(
         return report;
       }
       activeStage = { issue, stageId: randomUUID(), role: route.next };
+      stageReserved = false;
       stageUsage = undefined;
       metadata ??= await laneWorktree(dependencies, context, route);
       if (route.branch !== undefined && route.branch !== metadata.branch) {
@@ -1183,12 +1220,16 @@ async function runLane(
       const workerRole = route.next;
       const managedDirtyResume =
         workerRole === "builder" &&
-        (await git(
+        ((await git(
           dependencies,
           cwd,
           ["status", "--porcelain", "--untracked-files=all"],
           "builder",
-        )) !== "";
+        )) !== "" ||
+          (await new GitAdapter(
+            dependencies.gitRunner?.("builder") ?? dependencies.runner,
+            cwd,
+          ).hasSyncWork()));
       const beforeWorker = await readRoute(
         dependencies,
         issue,
@@ -1199,6 +1240,7 @@ async function runLane(
         beforeWorker.next !== workerRole ||
         beforeWorker.pr !== route.pr ||
         beforeWorker.headSha !== route.headSha ||
+        beforeWorker.ciBuildRepair !== route.ciBuildRepair ||
         beforeWorker.child !== route.child ||
         JSON.stringify(beforeWorker.range) !== JSON.stringify(route.range)
       ) {
@@ -1210,6 +1252,7 @@ async function runLane(
       route = beforeWorker;
       if (lease !== undefined) lease = beforeWorker;
       await dependencies.retryStage({ ...activeStage, status: "running" });
+      stageReserved = true;
       const controller = new AbortController();
       const signal = AbortSignal.any([controller.signal, laneSignal]);
       let lastRenewalError: FailureOutcome | undefined;
@@ -1317,10 +1360,15 @@ async function runLane(
                 });
             }, renewalIntervalMs);
       const workerRecord = path.join(owned.directory, "worker.json");
-      const workerRunId = randomUUID();
+      // Budget readers identify the caller's reservation from the worker environment.
+      const workerRunId = activeStage.stageId;
       const laneNonce = metadata.nonce;
       let preparedIssueContract: { title: string; body: string } | undefined;
       let preparedReviewVerdicts: BuildReviewVerdict[] | undefined;
+      let preparedCiFindings: BuildCiFindings | undefined;
+      let preparedSyncConflict:
+        | { conflicts: string[]; preservedPaths: string[]; snapshotRef: string }
+        | undefined;
       let dirtyContinuation:
         | {
             paths: string[];
@@ -1331,37 +1379,96 @@ async function runLane(
       try {
         if (managedDirtyResume) {
           const worktree = await realpath(cwd);
-          const preflight = async (action: "sync" | "prepare") =>
-            await withManagedDirtyResumeScope(
-              {
-                action,
-                issue: scopeIssue,
-                laneNonce,
-                worktree,
-                role: "builder",
-                workerRunId,
-                stageDirectory,
-                signal,
-              },
-              async () =>
-                await dependencies.execute(
-                  [
-                    "build",
-                    action,
-                    "--issue",
-                    String(scopeIssue),
-                    "--lane-nonce",
-                    laneNonce,
-                    ...(route.pr === undefined
-                      ? []
-                      : ["--pr", String(route.pr)]),
-                  ],
-                  { cwd, role: "builder", signal },
-                ),
-            );
+          const preflight = async (
+            action: "sync" | "prepare",
+            keepConflicts = false,
+          ) => {
+            try {
+              return await withManagedDirtyResumeScope(
+                {
+                  action,
+                  issue: scopeIssue,
+                  laneNonce,
+                  worktree,
+                  role: "builder",
+                  workerRunId,
+                  stageDirectory,
+                  signal,
+                },
+                async () =>
+                  await dependencies.execute(
+                    [
+                      "build",
+                      action,
+                      "--issue",
+                      String(scopeIssue),
+                      "--lane-nonce",
+                      laneNonce,
+                      ...(route.pr === undefined
+                        ? []
+                        : ["--pr", String(route.pr)]),
+                      ...(keepConflicts ? ["--keep-conflicts"] : []),
+                    ],
+                    { cwd, role: "builder", signal },
+                  ),
+              );
+            } catch (error) {
+              if (
+                action !== "sync" ||
+                !(error instanceof OutcomeError) ||
+                error.outcome.code !== "BLOCKED"
+              )
+                throw error;
+              return error.outcome;
+            }
+          };
           // Syncing would rewrite the earlier children's approved ranges.
-          if (route.epic === undefined) checked(await preflight("sync"));
-          const prepared = checked(await preflight("prepare"));
+          let conflictContext: unknown;
+          if (route.epic === undefined) {
+            let synchronized = await preflight("sync");
+            const restored: unknown = synchronized.data;
+            if (
+              !synchronized.ok &&
+              synchronized.code === "BLOCKED" &&
+              object(restored) &&
+              restored.restored === true &&
+              stringPaths(restored.conflicts) &&
+              restored.conflicts.length > 0 &&
+              typeof restored.snapshotRef === "string" &&
+              /^refs\/agent-pipeline\/sync\/[0-9a-f-]{36}$/.test(
+                restored.snapshotRef,
+              )
+            )
+              synchronized = await preflight("sync", true);
+            const data: unknown = synchronized.data;
+            if (
+              !synchronized.ok &&
+              synchronized.code === "BLOCKED" &&
+              object(data) &&
+              data.syncWork === true &&
+              data.issue === scopeIssue &&
+              data.kept === true &&
+              data.restored === false &&
+              stringPaths(data.conflicts) &&
+              data.conflicts.length > 0 &&
+              stringPaths(data.preservedPaths) &&
+              typeof data.snapshotRef === "string" &&
+              /^refs\/agent-pipeline\/sync\/[0-9a-f-]{36}$/.test(
+                data.snapshotRef,
+              )
+            ) {
+              preparedSyncConflict = {
+                conflicts: data.conflicts,
+                preservedPaths: data.preservedPaths,
+                snapshotRef: data.snapshotRef,
+              };
+              conflictContext = data;
+            } else checked(synchronized);
+          }
+          // Never run setup against unresolved conflicts. The guarded sync
+          // supplies the same freshly read contract and repair findings.
+          const prepared =
+            conflictContext ?? checked(await preflight("prepare"));
           if (
             !object(prepared) ||
             !object(prepared.untrustedContract) ||
@@ -1394,6 +1501,15 @@ async function runLane(
             }
             return parsed.data;
           });
+          if (route.pr !== undefined) {
+            const ci = BuildCiFindingsSchema.safeParse(prepared.ciFindings);
+            if (!ci.success || ci.data.sha !== route.headSha)
+              throw new OutcomeError(
+                "MALFORMED",
+                "Build preparation returned no matching CI findings state",
+              );
+            preparedCiFindings = ci.data;
+          }
           const resumedGit = new GitAdapter(
             dependencies.gitRunner?.("builder") ?? dependencies.runner,
             cwd,
@@ -1404,6 +1520,45 @@ async function runLane(
               route.headSha ?? metadata.baseSha,
             ),
           };
+        }
+        if (
+          workerRole === "builder" &&
+          route.ciBuildRepair &&
+          !managedDirtyResume
+        ) {
+          const findings = checked(
+            await dependencies.execute(
+              [
+                "build",
+                "ci-findings",
+                "--issue",
+                String(scopeIssue),
+                "--lane-nonce",
+                laneNonce,
+                "--pr",
+                String(route.pr),
+                "--sha",
+                route.headSha!,
+              ],
+              { cwd, role: "builder", signal },
+            ),
+          );
+          const ci = BuildCiFindingsSchema.safeParse(
+            object(findings) ? findings.ciFindings : undefined,
+          );
+          if (
+            !object(findings) ||
+            findings.issue !== scopeIssue ||
+            findings.pr !== route.pr ||
+            findings.sha !== route.headSha ||
+            !ci.success ||
+            ci.data.sha !== route.headSha
+          )
+            throw new OutcomeError(
+              "MALFORMED",
+              "CI findings returned no matching head-bound findings state",
+            );
+          preparedCiFindings = ci.data;
         }
         await writeFile(
           path.join(owned.directory, "owner.json"),
@@ -1496,6 +1651,10 @@ async function runLane(
             ...(preparedReviewVerdicts === undefined
               ? {}
               : { preparedReviewVerdicts }),
+            ...(preparedCiFindings === undefined ? {} : { preparedCiFindings }),
+            ...(preparedSyncConflict === undefined
+              ? {}
+              : { preparedSyncConflict }),
             ...(dirtyContinuation === undefined ? {} : { dirtyContinuation }),
           },
           dependencies,
@@ -1514,7 +1673,7 @@ async function runLane(
           worker.stopReason !== undefined;
         const machineryFailure =
           deadline.signal.aborted ||
-          (renewalFailure !== undefined && machineryOutcome(renewalFailure)) ||
+          renewalFailure !== undefined ||
           (renewalFailure === undefined &&
             failed &&
             !worker.cancelled &&
@@ -1674,13 +1833,14 @@ async function runLane(
     ) {
       report.reason = error.outcome.message;
       report.phase = "needs-operator";
-      activeStage = undefined;
+      if (!stageReserved) activeStage = undefined;
     }
     if (activeStage !== undefined && !settlingStage) {
       try {
         const failure = failureFromUnknown(error);
         await settleStage(
           deadline.signal.aborted ||
+            renewalFailure !== undefined ||
             (!options.signal?.aborted && machineryOutcome(failure))
             ? "machinery-failed"
             : "stopped",
@@ -1910,7 +2070,7 @@ export async function runAgentStage(
       "The PR has no verified issue identity for an isolated role stage",
     );
   }
-  const initialRoute = decodeRoute(value, issue);
+  const initialRoute = decodeRoute(value, issue, options.role);
   if (options.pr !== undefined && initialRoute.pr !== options.pr) {
     throw new OutcomeError(
       "MALFORMED",

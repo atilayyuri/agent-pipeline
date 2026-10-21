@@ -26,6 +26,7 @@ The project is inspired by the MIT-licensed [kamp.us fabrika](https://github.com
 - SHA-bound verification evidence and review verdicts. A new commit invalidates both.
 - **An opt-in trivial tier**: a small, low-risk diff is reviewed under one namespace instead of several, routed default-deny by a pure function and never by an agent.
 - Renewable lane claims, with a lapsed claim reported as distinct from an unclaimed issue, so an abandoned lane is findable.
+- Durable retry outcomes even when a supervisor cancels a stage or loses its claim. An unfinished stage tied unambiguously to a lapsed or released claim counts against the machinery budget; live or ambiguous stages still fail closed.
 - GitHub-backed stage AI credits with a repository lane cap (2,000 credits by default), an 80% warning in `status`/`board`, and `spend-cap-reached` parking at 100%. Unknown stage costs stay incomplete, not under budget; optional repository builder/reviewer credit limits apply to Copilot workers unless the flag overrides them. Usage is stored separately from unchanged retry records so older CLIs can still read retry history; spend checks require a spend-aware CLI. See [spend settings](OPERATOR.md#lane-spend-and-worker-limits).
 - Trusted base-branch policy loading rather than pull-request-controlled policy.
 - **A two-tier decision corpus.** Rulings that govern pipeline behaviour live in [`.decisions/`](.decisions/README.md) here and apply to every repository; project-specific choices stay in that project. Recording one is refused to every role agent.
@@ -118,10 +119,13 @@ needs-triage
 ```
 
 A failed review or deterministic code failure returns work to repair. An unknown condition, exhausted retry budget, missing platform capability, or unresolved product decision parks the lane for a human.
+Managed workers can inspect routing and retry budgets during their own running
+stage: the supervisor binds the worker environment to that reservation.
+Foreign running stages and malformed retry history still fail closed.
 
 ### The orchestrator's seat
 
-The stages above are run by role agents. Four more skills are run by the person steering them, and they are the operator's own working surface rather than part of the delivery chain.
+The stages above are run by role agents. Seven more skills are run by the person steering them, and they are the operator's own working surface rather than part of the delivery chain.
 
 | Skill | What you say | What it does |
 | --- | --- | --- |
@@ -129,6 +133,9 @@ The stages above are run by role agents. Four more skills are run by the person 
 | `graduate` | "graduate this", "this is decided, write it up" | Turns one cleared trail into exactly one buildable issue. Refuses while a question is open. |
 | `adr` | "rule on this", "record that decision" | Records a ruling into the decision corpus. |
 | `handoff` | "let's get ready for compaction", "I'm running out of context" | Seals the session onto the issue so a fresh one resumes from the issue number alone. |
+| `test-audit` | "audit these tests", "find low-value tests" | Inspects explicit test files or one test folder without edits or test runs. Presents evidence and files only operator-selected, ready findings after a report dry-run. |
+| `architecture-audit` | "architecture audit", "audit this folder" | Inspects one explicit repository-relative folder through three architectural lenses without edits. Presents source-backed findings and files one issue per explicit operator pick after a report dry-run. |
+| `deslop-comments` | "deslop comments", "audit these comments", "clean up comments" | Audits comments in explicit files or one folder without edits. Uses CUT, COLLAPSE, REHOME, and KEEP verdicts; files only operator-picked comment-only cleanup groups after a report dry-run, with unhoused reasons routed to `adr` first. |
 
 The shape of a working session is **fog → `grilling` → `graduate` → issue → delegate → walk away**: heavily involved at the front, absent in the middle, present again only at release.
 
@@ -184,15 +191,31 @@ Suppose issue `#123` requests an API endpoint and React screen.
 
 If another commit is pushed at step 5 or 6, the old evidence and verdicts become stale and cannot authorize the new code.
 
+If the base branch advances, `operate next-state` routes an unqueued stale PR to a builder `build sync` stage before CI or review routing, even with no verdict on its head. `agent run --role builder --issue <number>` can perform that stage; an explicitly requested reviewer stage and `ship check` still refuse the stale head with `STALE`. The existing active merge-queue exception is unchanged.
+
+An approved PR in `ready-to-ship` can take this same sync path without human retriage. It must start clean at the published PR head and supply `--pr`; a current or queued head cannot use this exception. The guarded sync returns the issue to `review` before merging, so other builder work is not permitted while it remains `ready-to-ship`. After publication, fresh verification, CI, and independent approval are required on the new head; the old approval cannot authorize it.
+
 If `build sync` reports a conflict and confirms a clean restoration, the builder retries once with `--keep-conflicts`, resolves only the reported conflicted files while preserving both changes, and completes the merge with `--continue`. It then prepares the new head and reruns required verification without reusing old evidence. A resolution that would expand the issue's scope or alter the base change's behaviour stops for the operator instead; raw Git merge, rebase, and force push are never permitted.
 
+If `main` advances while a builder is editing, `build commit` synchronizes the exact trusted base before committing the scoped changes and records the synchronization in its outcome. Managed dirty continuations also synchronize instead of parking `DIRTY`. Tracked, staged, and untracked work is saved in a Git-owned snapshot, outside published branch history and the shared stash. Snapshot creation uses an explicit temporary index only for local Git `read-tree`, `add`, and `write-tree`; ambient overrides, transport probes, and verification commands cannot inherit it. The outcome's `snapshotRef` retains both the original index and worktree; if staging alone cannot be reapplied, `indexRestored: false` reports that the original index remains in that snapshot while the edits are restored. Conflicts return `BLOCKED` with their paths and preserved-work snapshot. The supervisor launches a builder repair in the same worktree, without running setup on conflict markers. The builder resolves the reported paths, runs `build sync --continue`, commits any retained edits, then prepares the resulting head and freshly verifies. Dirty preparation remains supervisor-only. The final published head must still descend from the current trusted base.
+
 A repair worker may resume local commits that descend from the published PR head. Guarded `build sync` and `build prepare` report the validated heads and inherited commits in `data.repair`; the next builder freshly verifies and pushes that local head without needing another commit. A repair stage that commits without publishing reports `delivery: "committed-unpushed"` and `BUILD_PUSH_REQUIRED` (exit 21), not delivery success. Resume it through the supervisor. A non-descendant stops with `OPERATE_RECOVER_REQUIRED` (exit 22) and an `operate recover` argv for checking stopped lane ownership before operator reconciliation; recovery does not reset or discard diverged history.
+
+For CI `build-repair` stages, the supervisor includes untrusted CI findings in the builder brief. Read-only `build ci-findings --issue <number> --lane-nonce <nonce> --pr <number> --sha <published-head>` reads failing check names, run IDs, and failing-step log tails through the CLI using the builder's existing credential, without changing synchronization or conflict recovery. Repair `build prepare` also returns these findings. They are bound to the exact published PR head, and each step's excerpt is capped at 4,096 UTF-8 bytes. Findings distinguish `present`, proven `empty`, and explicitly `unreadable` states; unavailable logs never become an all-clear. Builders fix the CI failure first within the issue contract and run the failing command locally before pushing, without gaining new GitHub authority or running `gh`.
+
+Each check receives only its own Actions job's steps, and unreadable sibling logs do not discard readable checks. The full findings JSON is capped at 32,768 UTF-8 bytes, including escaping and metadata; overflow omits trailing checks, records `omittedChecks`, and marks findings `unreadable` while retaining the readable prefix.
+
+A failed check's logs remain explicitly `unreadable` while sibling jobs keep its workflow running, without making review-repair preparation stale. With an older CLI, missing CI fields are not empty findings: builders check the build command inventory with `agent-pipeline build prepare --help` and use the CI verb only when advertised and allowed by the supervisor. Unsupported CI diagnostics stop a CI `build-repair` stage for an operator to align the CLI and plugin; review-only repairs may continue with trusted findings while reporting that limitation. Workers never fall back to direct GitHub access.
 
 Local validation uses the CLI's explicit changed-file inventory, preserved by
 credential-scoped verification. If an older installed CLI omits
 `AGENT_PIPELINE_CHANGED_FILES`, `pnpm validate:local` reports the fallback and runs
-the complete `pnpm validate`; malformed or empty inventories still fail. Required
-CI always runs full validation. Local CLI tests use at most two workers to avoid
+the complete `pnpm validate`; malformed or empty inventories still fail. Any
+`plugin/` change also runs `node plugin/scripts/validate.mjs` locally and fails
+verification if the validator fails; other diffs omit this extra check.
+The local validator inventories integrity-job coverage and CI-only reasons,
+with a regression test that rejects unaccounted-for CI steps.
+Required CI always runs full validation. Local CLI tests use at most two workers to avoid
 delivery-suite contention, while CI retains up to six; fixture cleanup retries
 transient removal errors without suppressing exhausted failures.
 Reviewers flag adapter, configuration and worker-brief
@@ -357,6 +380,32 @@ Edit `.agent-pipeline.yml` to define:
 
 Commands are arrays of arguments rather than shell snippets. They may invoke `just`, Make, package scripts, `uv`, Docker Compose, or another repository-native task runner.
 
+Existing repository labels can be mapped without relabeling issues:
+
+```yaml
+lifecycle:
+  statusAliases:
+    ready: ready-for-agent
+    blocked: parked
+```
+
+This reviewed adapter option renames labels, not states or transitions. All
+readers accept the aliases, writers prefer them, and duplicate status labels
+remain malformed. `config validate` rejects canonical alias keys and duplicate
+alias keys case-insensitively, plus duplicate targets, unknown states and aliases
+for pipeline-owned states. With aliases,
+`onboard inspect` and `repository doctor` report the effective label inventory in
+`data.statusLabels.present` and `.missing`, without proposing canonical labels
+for aliased states. No aliases means unchanged label behavior. See
+[status label compatibility](OPERATOR.md#keep-your-repositorys-status-labels)
+for allowed targets and setup details.
+
+`onboard inspect` validates an existing adapter before preserving nonempty
+aliases. Invalid alias-bearing configuration returns `CONFIG_INVALID`; correct
+the reported errors before retrying. Adapters without aliases (including an
+empty map) retain the existing default-proposal behavior, even when invalid;
+use `config validate` to diagnose them.
+
 Validate the adapter and local repository:
 
 ```bash
@@ -411,6 +460,8 @@ python3 .github/bootstrap-labels.py \
 ```
 
 The bootstrap creates or updates pipeline labels and leaves unrelated labels intact.
+If `lifecycle.statusAliases` is configured, replace the corresponding canonical
+names in the copied manifest with the alias names before running the bootstrap.
 
 ### 5. Configure GitHub protection
 
@@ -515,6 +566,9 @@ The operator's own skills are usually reached by saying what you want rather tha
 /agent-pipeline:graduate
 /agent-pipeline:adr
 /agent-pipeline:handoff 123
+/agent-pipeline:test-audit <test files or one test folder>
+/agent-pipeline:architecture-audit <one repository-relative folder>
+/agent-pipeline:deslop-comments <files or one repository-relative folder>
 /agent-pipeline:orchestrate 12 34 56
 ```
 
@@ -627,6 +681,8 @@ sweep:
 An absent file is reported as absent rather than as a failure. A file that exists and does not parse is a failure, because a misconfigured orchestrator identity must never read as none.
 
 The global decision corpus resolves from `AGENT_PIPELINE_DECISIONS`, then the optional `globalDecisions` key, then by discovery from the installed pipeline. Discovery deliberately stops at a `node_modules` boundary: an installed copy must never adopt the host project's `.decisions/` as the law governing the pipeline.
+
+Without `--tier`, `decide show` and `decide list` treat byte-identical same-id records in both tiers as one decision, represented by the global copy. This also applies inside managed worktrees of this repository. Different contents still require `decide show --tier global|project` to resolve the conflict; explicit tier reads and id allocation remain tier-specific.
 
 Preview supported mutations without writing:
 
@@ -807,6 +863,26 @@ Any new pull request commit invalidates evidence and verdicts bound to the previ
 Builders must update `OPERATOR.md`, `README.md`, and `ROADMAP.md` whenever a change affects an operator-visible verb, flag, label, role, skill, limit, or setup step. Reviewers request changes when those updates are missing, including in the trivial tier.
 
 Required CI includes `pnpm docs:check` in `pnpm validate`: relative Markdown link targets must resolve in every Git-tracked `.md` file, and backticked repository paths must exist in `OPERATOR.md`, `README.md`, `AGENTS.md`, and `plugin/**/*.md`. Both file inventories fail closed when empty. See [the checker](scripts/check-docs.mjs) for exact exceptions for runtime artifacts and target-repository examples.
+
+Both full and local validation then run `pnpm leaks:check`, which tests and scans
+the whole Git-tracked tree for machine-local macOS, Linux and Windows home paths,
+including source and code fences. Matches report file, line and shape; NUL-byte
+binary files are skipped and counted. Empty inventories and unreadable tracked
+files fail closed. Windows drive letters require a non-letter boundary, so a
+scheme or hostname before a macOS home path does not change its shape.
+Exceptions are exact strings scoped to one file with a written
+reason; the only initial exception is the deliberate launchd placeholder in
+`docs/operations/managed-runtime.md`. See [the scanner rules](scripts/README.md#machine-local-path-checks).
+
+The separate `Secret scan` CI job uses checksum-verified gitleaks v8.30.1 with
+fully redacted findings. Pull requests and merge groups scan merge-base-to-head
+commits; pushes to `main` scan the pushed range. Missing bases, empty ranges,
+findings and tool errors fail closed, and a failed or skipped scan fails
+`Required CI / Aggregate required checks`. Local and full validation run
+`pnpm test:secret-scan` regressions; the released binary runs in CI.
+See [secret scanning](scripts/README.md#secret-scanning) for finding triage,
+exact file-and-pattern exceptions and the operator-only throwaway-PR check.
+Changing the repository ruleset's required-check list remains an operator act.
 
 Start with whichever question you actually have.
 

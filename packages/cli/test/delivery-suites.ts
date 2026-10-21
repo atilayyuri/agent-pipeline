@@ -492,6 +492,368 @@ export function setupTests() {
 
 export function synchronizationTests() {
   describe("real CLI local delivery: synchronization", () => {
+    it("delivers a PR when documentation lands on main between prepare and a dirty scoped commit", async () => {
+      const f = await fixture();
+      const scope = ["--issue", "9", "--lane-nonce", nonce];
+      expect(f.cli("build", "prepare", ...scope)).toMatchObject({ ok: true });
+      await writeFile(path.join(f.repo, "src/main.txt"), "implementation\n");
+      f.git("add", "src/main.txt");
+      await writeFile(
+        path.join(f.repo, "src/new.txt"),
+        "untracked implementation\n",
+      );
+      const other = path.join(f.root, "base-docs");
+      f.git("worktree", "add", "--quiet", "--detach", other, f.baseSha);
+      await mkdir(path.join(other, ".decisions"));
+      await writeFile(
+        path.join(other, ".decisions/0014-fixture.md"),
+        "Trusted ruling\n",
+      );
+      await writeFile(path.join(other, "ROADMAP.md"), "Updated roadmap\n");
+      f.git("-C", other, "add", ".");
+      f.git(
+        "-C",
+        other,
+        "commit",
+        "--quiet",
+        "-m",
+        "Update trusted documentation",
+      );
+      const base = f.git("-C", other, "rev-parse", "HEAD");
+      f.git("-C", other, "push", "--quiet", f.remote, "HEAD:main");
+      await f.update({ baseSha: base });
+      const committed = f.cli(
+        "build",
+        "commit",
+        ...scope,
+        "--paths",
+        "src/main.txt,src/new.txt",
+        "--message",
+        "Implement issue after main moves",
+      );
+      expect(committed, JSON.stringify(committed)).toMatchObject({
+        ok: true,
+        data: {
+          synchronization: {
+            beforeSha: f.baseSha,
+            policySha: base,
+            idempotent: false,
+            preservedPaths: ["src/main.txt", "src/new.txt"],
+            indexRestored: true,
+          },
+        },
+      });
+      const sync = committed.data.synchronization as {
+        sha: string;
+        snapshotRef: string;
+      };
+      expect(f.git("show", `${sync.sha}:src/main.txt`)).toBe("base");
+      expect(f.git("show", `${sync.snapshotRef}:src/new.txt`)).toBe(
+        "untracked implementation",
+      );
+      expect(f.git("show", "HEAD:ROADMAP.md")).toBe("Updated roadmap");
+      expect(f.git("merge-base", base, "HEAD")).toBe(base);
+      expect(f.git("status", "--porcelain")).toBe("");
+      expect(f.cli("build", "prepare", ...scope)).toMatchObject({ ok: true });
+      const verified = f.cli("verify", "commands", ...scope);
+      expect(verified).toMatchObject({
+        ok: true,
+        data: { evidence: { sha: committed.data.sha, policySha: base } },
+      });
+      expect(f.cli("build", "push", ...scope)).toMatchObject({ ok: true });
+      expect(
+        f.cli(
+          "build",
+          "open-pr",
+          ...scope,
+          "--evidence",
+          String(verified.data.output),
+          "--title",
+          "fix: preserve work across a base merge",
+          "--body",
+          "Retains the implementation and trusted documentation.",
+          "--deviations",
+          "None.",
+        ),
+      ).toMatchObject({ ok: true });
+      const state = JSON.parse(await readFile(f.statePath, "utf8")) as {
+        prs: Record<string, { headSha: string; state: string }>;
+      };
+      expect(state.prs["7"]).toMatchObject({
+        headSha: committed.data.sha,
+        state: "open",
+      });
+    }, 90_000);
+
+    it("keeps conflicting commit-time edits on the trusted base until guarded continuation resolves them", async () => {
+      const f = await fixture();
+      const scope = ["--issue", "9", "--lane-nonce", nonce];
+      expect(f.cli("build", "prepare", ...scope)).toMatchObject({ ok: true });
+      await writeFile(
+        path.join(f.repo, "src/main.txt"),
+        "builder implementation\n",
+      );
+      await writeFile(path.join(f.repo, "src/new.txt"), "retained new file\n");
+      const base = await advanceSiblingLane(f, true);
+      const blocked = f.cli(
+        "build",
+        "commit",
+        ...scope,
+        "--paths",
+        "src/main.txt,src/new.txt",
+        "--message",
+        "Implement issue",
+      );
+      expect(blocked, JSON.stringify(blocked)).toMatchObject({
+        ok: false,
+        code: "BLOCKED",
+        data: {
+          syncWork: true,
+          kept: true,
+          restored: false,
+          conflicts: ["src/main.txt"],
+          policySha: base,
+          untrustedContract: { title: "Change file" },
+          reviewVerdicts: [],
+        },
+      });
+      const merged = f.git("rev-parse", "HEAD");
+      expect(f.git("merge-base", base, merged)).toBe(base);
+      expect(f.git("show", "HEAD:src/main.txt")).toBe("sibling implementation");
+      expect(await readFile(path.join(f.repo, "src/new.txt"), "utf8")).toBe(
+        "retained new file\n",
+      );
+      expect(f.cli("build", "push", ...scope)).toMatchObject({ code: "DIRTY" });
+      expect(f.cli("build", "sync", ...scope, "--continue")).toMatchObject({
+        code: "BLOCKED",
+        message: "Conflict markers remain in the conflicted paths",
+      });
+      await writeFile(
+        path.join(f.repo, "src/main.txt"),
+        "sibling implementation\nbuilder implementation\n",
+      );
+      expect(f.cli("build", "sync", ...scope, "--continue")).toMatchObject({
+        ok: true,
+        data: { sha: merged, resolved: ["src/main.txt"] },
+      });
+      expect(f.git("rev-parse", "HEAD")).toBe(merged);
+      expect(
+        f.cli(
+          "build",
+          "commit",
+          ...scope,
+          "--paths",
+          "src/main.txt,src/new.txt",
+          "--message",
+          "Resolve and retain implementation",
+        ),
+      ).toMatchObject({ ok: true });
+      expect(f.cli("build", "prepare", ...scope)).toMatchObject({ ok: true });
+      expect(f.cli("verify", "commands", ...scope)).toMatchObject({ ok: true });
+    }, 90_000);
+
+    it("synchronizes an approved PR behind main and requires a fresh review on the published head", async () => {
+      const f = await fixture();
+      const scope = ["--issue", "9", "--lane-nonce", nonce];
+      const repair = [...scope, "--pr", "7"];
+      const readState = async () =>
+        JSON.parse(await readFile(f.statePath, "utf8")) as {
+          issues: Record<string, { labels: string[] }>;
+          prs: Record<string, { headSha: string; baseSha?: string }>;
+          comments: Record<string, Array<{ body: string }>>;
+        };
+      await writeFile(path.join(f.repo, "src/main.txt"), "implementation\n");
+      const committed = f.cli(
+        "build",
+        "commit",
+        ...scope,
+        "--paths",
+        "src/main.txt",
+        "--message",
+        "Implement issue",
+      );
+      expect(committed).toMatchObject({ ok: true });
+      const verified = f.cli("verify", "commands", ...scope);
+      expect(verified).toMatchObject({ ok: true });
+      expect(f.cli("build", "push", ...scope)).toMatchObject({ ok: true });
+      expect(
+        f.cli(
+          "build",
+          "open-pr",
+          ...scope,
+          "--evidence",
+          String(verified.data.output),
+          "--title",
+          "feat: change the file",
+          "--body",
+          "Implementation",
+          "--deviations",
+          "None.",
+        ),
+      ).toMatchObject({ ok: true });
+      await f.update({ actor: "reviewer" });
+      expect(
+        f.cli(
+          "review",
+          "post",
+          "--pr",
+          "7",
+          "--sha",
+          String(committed.data.sha),
+          "--namespace",
+          "source",
+          "--verdict",
+          "approve",
+          "--summary",
+          "Approved before the sibling merge",
+        ),
+      ).toMatchObject({ ok: true });
+      expect((await readState()).issues["9"]!.labels).toEqual([
+        "status:ready-to-ship",
+      ]);
+      await f.update({ actor: "shipper" });
+      expect(f.cli("ship", "check", "--pr", "7")).toMatchObject({ ok: true });
+      await f.update({ actor: "builder" });
+      for (const action of ["prepare", "push"]) {
+        expect(f.cli("build", action, ...repair)).toMatchObject({
+          ok: false,
+          code: "BLOCKED",
+        });
+      }
+      expect(f.cli("verify", "commands", ...repair)).toMatchObject({
+        ok: false,
+        code: "BLOCKED",
+      });
+      expect(f.cli("build", "sync", ...repair)).toMatchObject({
+        ok: false,
+        code: "BLOCKED",
+      });
+      const approved = await readState();
+      approved.prs["7"]!.baseSha = f.baseSha;
+      await f.update({ prs: approved.prs });
+      const base = await advanceSiblingLane(f);
+      expect(f.cli("operate", "next-state", "9")).toMatchObject({
+        ok: true,
+        data: {
+          next: "builder",
+          stop: null,
+          blocked: { code: "STALE", data: { baseSha: base } },
+        },
+      });
+      expect(f.cli("build", "sync", ...scope)).toMatchObject({
+        ok: false,
+        code: "BLOCKED",
+      });
+      await f.update({
+        branchRules: [
+          { type: "merge_queue" },
+          {
+            type: "required_status_checks",
+            parameters: {
+              strict_required_status_checks_policy: false,
+              required_status_checks: [{ context: "test" }],
+            },
+          },
+        ],
+      });
+      expect(f.cli("operate", "next-state", "9")).toMatchObject({
+        ok: true,
+        data: { next: "shipper", stop: null },
+      });
+      expect(f.cli("build", "sync", ...repair)).toMatchObject({
+        ok: false,
+        code: "BLOCKED",
+      });
+      await f.update({ branchRules: [], mergeQueueEntry: { position: 1 } });
+      expect(f.cli("build", "sync", ...repair)).toMatchObject({
+        ok: false,
+        code: "BLOCKED",
+      });
+      await f.update({ mergeQueueEntry: null });
+      await writeFile(
+        path.join(f.repo, "src/main.txt"),
+        "unreviewed changes\n",
+      );
+      expect(
+        f.cli(
+          "build",
+          "commit",
+          ...repair,
+          "--paths",
+          "src/main.txt",
+          "--message",
+          "Unreviewed changes",
+        ),
+      ).toMatchObject({ ok: false, code: "BLOCKED" });
+      expect(f.cli("build", "sync", ...repair)).toMatchObject({
+        ok: false,
+        code: "DIRTY",
+      });
+      await writeFile(path.join(f.repo, "src/main.txt"), "implementation\n");
+      expect((await readState()).issues["9"]!.labels).toEqual([
+        "status:ready-to-ship",
+      ]);
+      const synced = f.cli("build", "sync", ...repair);
+      expect(synced, JSON.stringify(synced)).toMatchObject({
+        ok: true,
+        data: {
+          beforeSha: committed.data.sha,
+          policySha: base,
+          idempotent: false,
+        },
+      });
+      const head = String(synced.data.sha);
+      expect(
+        f.git("rev-list", "--parents", "-n", "1", "HEAD").split(" "),
+      ).toEqual([head, committed.data.sha, base]);
+      expect(f.git("show", "HEAD:src/main.txt")).toBe("implementation");
+      expect(f.git("show", "HEAD:src/sibling.txt")).toBe(
+        "sibling implementation",
+      );
+      expect(f.cli("build", "prepare", ...repair)).toMatchObject({ ok: true });
+      const fresh = f.cli("verify", "commands", ...repair);
+      expect(fresh).toMatchObject({ ok: true });
+      expect(f.cli("build", "push", ...repair)).toMatchObject({ ok: true });
+      const pushed = await readState();
+      pushed.prs["7"]!.headSha = head;
+      pushed.prs["7"]!.baseSha = base;
+      await f.update({ prs: pushed.prs });
+      expect(
+        f.cli(
+          "verify",
+          "write",
+          "--pr",
+          "7",
+          "--evidence",
+          String(fresh.data.output),
+          "--lane-nonce",
+          nonce,
+        ),
+      ).toMatchObject({ ok: true });
+      const published = await readState();
+      expect(published.issues["9"]!.labels).toEqual(["status:review"]);
+      expect(
+        published.comments["7"]!.map((comment) =>
+          decodeArtifact(comment.body, "review-verdict"),
+        ).filter((verdict) => verdict !== undefined),
+      ).toEqual([
+        expect.objectContaining({
+          sha: committed.data.sha,
+          verdict: "approve",
+        }),
+      ]);
+      expect(f.cli("operate", "next-state", "9")).toMatchObject({
+        ok: true,
+        data: { next: "reviewer", stop: null },
+      });
+      await f.update({ actor: "shipper" });
+      expect(f.cli("ship", "check", "--pr", "7")).toMatchObject({
+        ok: false,
+        code: "BLOCKED",
+        data: { missingVerdicts: ["source"] },
+      });
+    }, 120_000);
+
     it("prepares repair findings and publishes disagreement evidence on a fresh head", async () => {
       const f = await fixture({
         worktreeSetup: {
@@ -1310,17 +1672,19 @@ process.stdout.write(JSON.stringify({result:${JSON.stringify(explanation)}})+'\\
       expect(JSON.stringify(state.comments)).not.toContain(outputFile);
     }, 120_000);
 
-    it("resumes an edit-only stage through real scheduler preflight and publishes verified delivery", async () => {
-      const f = await fixture(
-        {},
-        path.resolve("test/fixtures/dispatch-main.mjs"),
-        false,
-      );
-      const workerLog = path.join(f.home, "managed-worker.jsonl");
-      const worker = path.join(f.root, "bin", "copilot");
-      await writeFile(
-        worker,
-        `#!/usr/bin/env node
+    it.each([false, true])(
+      "resumes dirty work after main moves through scheduler preflight (conflict: %s)",
+      async (conflict) => {
+        const f = await fixture(
+          {},
+          path.resolve("test/fixtures/dispatch-main.mjs"),
+          false,
+        );
+        const workerLog = path.join(f.home, "managed-worker.jsonl");
+        const worker = path.join(f.root, "bin", "copilot");
+        await writeFile(
+          worker,
+          `#!/usr/bin/env node
 import {appendFileSync,readFileSync,writeFileSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
 import path from 'node:path';
@@ -1352,8 +1716,16 @@ const invoke = (...args) => {
 };
 const issue = process.env.AGENT_PIPELINE_ISSUE;
 const lane = process.env.AGENT_PIPELINE_LANE_NONCE;
+if (${conflict}) {
+  const prompt = process.argv.join('\\n');
+  if (!prompt.includes('Guarded synchronization conflict inventory') ||
+      !prompt.includes('src/main.txt')) throw new Error('Missing conflict repair brief');
+  writeFileSync(target, 'managed continuation\\nsibling implementation\\n');
+  invoke('build','sync','--issue',issue,'--lane-nonce',lane,'--continue');
+}
 invoke('build','commit','--issue',issue,'--lane-nonce',lane,
   '--paths','src/main.txt','--message','Resume managed builder work');
+invoke('build','prepare','--issue',issue,'--lane-nonce',lane);
 const evidence = invoke('verify','commands','--issue',issue,'--lane-nonce',lane);
 invoke('build','push','--issue',issue,'--lane-nonce',lane);
 invoke('build','open-pr','--issue',issue,'--lane-nonce',lane,
@@ -1361,128 +1733,151 @@ invoke('build','open-pr','--issue',issue,'--lane-nonce',lane,
   '--body','Publishes retained scoped work.','--deviations','None.');
 process.stdout.write('{"result":"published"}\\n');
 `,
-      );
-      await chmod(worker, 0o755);
+        );
+        await chmod(worker, 0o755);
 
-      const runStage = () =>
-        f.runCli(
-          f.repo,
-          [
-            "agent",
-            "run",
-            "--role",
-            "builder",
+        const runStage = () =>
+          f.runCli(
+            f.repo,
+            [
+              "agent",
+              "run",
+              "--role",
+              "builder",
+              "--issue",
+              "9",
+              "--runtime",
+              "copilot",
+            ],
+            {},
+            90_000,
+          );
+        const firstStage = runStage();
+        expect(firstStage, JSON.stringify(firstStage)).toMatchObject({
+          ok: false,
+          code: "COMMAND_FAILED",
+          data: { workerCount: 1, delivery: "not-asserted" },
+        });
+        expect(firstStage.message).toContain("Builder produced no change");
+
+        const metadata = JSON.parse(
+          await readFile(
+            path.join(f.repo, ".git/agent-pipeline/lanes/9.json"),
+            "utf8",
+          ),
+        ) as { branch: string; nonce: string; worktree: string };
+        expect(
+          await readFile(path.join(metadata.worktree, "src/main.txt"), "utf8"),
+        ).toBe("managed continuation\n");
+        expect(
+          f.cliAt(
+            metadata.worktree,
+            "claim",
+            "acquire",
             "--issue",
             "9",
-            "--runtime",
-            "copilot",
-          ],
-          {},
-          90_000,
-        );
-      const firstStage = runStage();
-      expect(firstStage, JSON.stringify(firstStage)).toMatchObject({
-        ok: false,
-        code: "COMMAND_FAILED",
-        data: { workerCount: 1, delivery: "not-asserted" },
-      });
-      expect(firstStage.message).toContain("Builder produced no change");
+            "--lane-nonce",
+            metadata.nonce,
+          ),
+        ).toMatchObject({ ok: true });
+        expect(
+          f.cliAt(
+            metadata.worktree,
+            "build",
+            "sync",
+            "--issue",
+            "9",
+            "--lane-nonce",
+            metadata.nonce,
+          ),
+        ).toMatchObject({ ok: false, code: "DIRTY" });
 
-      const metadata = JSON.parse(
-        await readFile(
-          path.join(f.repo, ".git/agent-pipeline/lanes/9.json"),
-          "utf8",
-        ),
-      ) as { branch: string; nonce: string; worktree: string };
-      expect(
-        await readFile(path.join(metadata.worktree, "src/main.txt"), "utf8"),
-      ).toBe("managed continuation\n");
-      expect(
-        f.cliAt(
-          metadata.worktree,
-          "claim",
-          "acquire",
-          "--issue",
-          "9",
-          "--lane-nonce",
-          metadata.nonce,
-        ),
-      ).toMatchObject({ ok: true });
-      expect(
-        f.cliAt(
-          metadata.worktree,
-          "build",
-          "sync",
-          "--issue",
-          "9",
-          "--lane-nonce",
-          metadata.nonce,
-        ),
-      ).toMatchObject({ ok: false, code: "DIRTY" });
-
-      const resumedStage = runStage();
-      expect(
-        resumedStage,
-        JSON.stringify({
+        const base = await advanceSiblingLane(f, conflict);
+        const resumedStage = runStage();
+        expect(
           resumedStage,
-          workerLog: await readFile(workerLog, "utf8"),
-        }),
-      ).toMatchObject({
-        ok: true,
-        code: "OK",
-        data: { workerCount: 1, delivery: "pull-request" },
-      });
-      const state = JSON.parse(await readFile(f.statePath, "utf8")) as {
-        actor: string;
-        prs: Record<
-          string,
-          { body: string; headSha: string; state: string; title: string }
-        >;
-        comments: Record<
-          string,
-          Array<{ body: string; user: { login: string } }>
-        >;
-      };
-      const pr = state.prs["7"]!;
-      const verificationComment = state.comments["7"]!.find((comment) =>
-        comment.body.includes("agent-pipeline:verification:"),
-      )!;
-      const build = decodeArtifact(pr.body, "build-record");
-      const evidence = decodeArtifact(verificationComment.body, "verification");
-      const head = f.git("-C", metadata.worktree, "rev-parse", "HEAD");
-      expect(pr).toMatchObject({
-        headSha: head,
-        state: "open",
-        title: "feat: resume managed builder work",
-      });
-      expect(state.actor).toBe("builder");
-      expect(verificationComment.user.login).toBe("builder");
-      expect(build).toMatchObject({
-        issue: 9,
-        sha: head,
-        builder: "builder",
-        claimant: "builder",
-        laneNonce: metadata.nonce,
-        evidenceDigest: evidence?.digest,
-      });
-      expect(evidence).toMatchObject({ issue: 9, sha: head, actor: "builder" });
-      expect(
-        f
-          .git("ls-remote", f.remote, `refs/heads/${metadata.branch}`)
-          .split(/\s+/)[0],
-      ).toBe(head);
-      expect(f.git("-C", metadata.worktree, "status", "--porcelain")).toBe("");
-      const workerRuns = (await readFile(workerLog, "utf8"))
-        .trim()
-        .split("\n")
-        .map(
-          (line) => JSON.parse(line) as { first: boolean; authority: string[] },
+          JSON.stringify({
+            resumedStage,
+            workerLog: await readFile(workerLog, "utf8"),
+          }),
+        ).toMatchObject({
+          ok: true,
+          code: "OK",
+          data: { workerCount: 1, delivery: "pull-request" },
+        });
+        const state = JSON.parse(await readFile(f.statePath, "utf8")) as {
+          actor: string;
+          prs: Record<
+            string,
+            { body: string; headSha: string; state: string; title: string }
+          >;
+          comments: Record<
+            string,
+            Array<{ body: string; user: { login: string } }>
+          >;
+        };
+        const pr = state.prs["7"]!;
+        const verificationComment = state.comments["7"]!.find((comment) =>
+          comment.body.includes("agent-pipeline:verification:"),
+        )!;
+        const build = decodeArtifact(pr.body, "build-record");
+        const evidence = decodeArtifact(
+          verificationComment.body,
+          "verification",
         );
-      expect(workerRuns).toEqual([
-        { first: true, authority: [] },
-        { first: false, authority: [] },
-      ]);
-    }, 120_000);
+        const head = f.git("-C", metadata.worktree, "rev-parse", "HEAD");
+        expect(f.git("-C", metadata.worktree, "merge-base", base, head)).toBe(
+          base,
+        );
+        expect(
+          await readFile(path.join(metadata.worktree, "src/main.txt"), "utf8"),
+        ).toBe(
+          conflict
+            ? "managed continuation\nsibling implementation\n"
+            : "managed continuation\n",
+        );
+        expect(pr).toMatchObject({
+          headSha: head,
+          state: "open",
+          title: "feat: resume managed builder work",
+        });
+        expect(state.actor).toBe("builder");
+        expect(verificationComment.user.login).toBe("builder");
+        expect(build).toMatchObject({
+          issue: 9,
+          sha: head,
+          builder: "builder",
+          claimant: "builder",
+          laneNonce: metadata.nonce,
+          evidenceDigest: evidence?.digest,
+        });
+        expect(evidence).toMatchObject({
+          issue: 9,
+          sha: head,
+          actor: "builder",
+        });
+        expect(
+          f
+            .git("ls-remote", f.remote, `refs/heads/${metadata.branch}`)
+            .split(/\s+/)[0],
+        ).toBe(head);
+        expect(f.git("-C", metadata.worktree, "status", "--porcelain")).toBe(
+          "",
+        );
+        const workerRuns = (await readFile(workerLog, "utf8"))
+          .trim()
+          .split("\n")
+          .map(
+            (line) =>
+              JSON.parse(line) as { first: boolean; authority: string[] },
+          );
+        expect(workerRuns).toEqual([
+          { first: true, authority: [] },
+          { first: false, authority: [] },
+        ]);
+      },
+      120_000,
+    );
 
     it("rejects a no-op repair and resumes a committed-unpushed repair without another commit", async () => {
       const f = await fixture(
@@ -1682,6 +2077,198 @@ process.stdout.write('{"result":"published"}\\n');
 
 export function siblingLaneTests() {
   describe("real CLI local delivery: sibling lanes", () => {
+    it("routes green CI without a verdict behind main through a managed builder sync stage", async () => {
+      const f = await fixture(
+        {},
+        path.resolve("test/fixtures/dispatch-main.mjs"),
+        false,
+      );
+      await writeFile(
+        path.join(f.home, "pipeline-config/config.yml"),
+        JSON.stringify({
+          schemaVersion: 1,
+          orchestrator: "human",
+          credentials: {
+            builder: { actor: "builder", tokenEnv: "BUILDER_FIXTURE_TOKEN" },
+            reviewer: { actor: "reviewer", tokenEnv: "REVIEWER_FIXTURE_TOKEN" },
+            shipper: { actor: "shipper", tokenEnv: "SHIPPER_FIXTURE_TOKEN" },
+          },
+        }),
+      );
+      const worker = path.join(f.root, "bin", "copilot");
+      const workerLog = path.join(f.home, "sync-worker.jsonl");
+      await writeFile(
+        worker,
+        `#!/usr/bin/env node
+import {appendFileSync,readFileSync,writeFileSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
+const issue = process.env.AGENT_PIPELINE_ISSUE;
+const lane = process.env.AGENT_PIPELINE_LANE_NONCE;
+const pr = process.env.AGENT_PIPELINE_PR;
+appendFileSync(${JSON.stringify(workerLog)}, JSON.stringify({pr:pr ?? null})+'\\n');
+const invoke = (...args) => {
+  const result = spawnSync('agent-pipeline', args, {
+    cwd:process.cwd(), env:process.env, encoding:'utf8'
+  });
+  const outcome = JSON.parse(result.stdout);
+  if (result.status !== 0 || !outcome.ok) throw new Error(JSON.stringify(outcome));
+  return outcome;
+};
+const scope = ['--issue',issue,'--lane-nonce',lane,...(pr ? ['--pr',pr] : [])];
+invoke('build','sync',...scope);
+let prepared = invoke('build','prepare',...scope);
+if (!pr) {
+  writeFileSync('src/main.txt','remaining lane implementation\\n');
+  invoke('build','commit',...scope,
+    '--paths','src/main.txt','--message','Implement remaining lane');
+  prepared = invoke('build','prepare',...scope);
+}
+const evidence = invoke('verify','commands',...scope);
+invoke('build','push',...scope);
+if (pr) {
+  const file = ${JSON.stringify(f.statePath)};
+  const state = JSON.parse(readFileSync(file,'utf8'));
+  state.prs[pr].headSha = prepared.data.sha;
+  state.prs[pr].baseSha = state.baseSha;
+  writeFileSync(file,JSON.stringify(state));
+  invoke('verify','write','--pr',pr,'--evidence',evidence.data.output,'--lane-nonce',lane);
+} else {
+  invoke('build','open-pr',...scope,'--evidence',evidence.data.output,
+    '--title','fix: implement remaining lane','--body','Implements the issue.','--deviations','None.');
+}
+process.stdout.write('{"result":"published"}\\n');
+`,
+      );
+      await chmod(worker, 0o755);
+      const runBuilder = () =>
+        f.runCli(
+          f.repo,
+          [
+            "agent",
+            "run",
+            "--role",
+            "builder",
+            "--issue",
+            "9",
+            "--runtime",
+            "copilot",
+          ],
+          {},
+          90_000,
+        );
+      const initial = runBuilder();
+      expect(initial, JSON.stringify(initial)).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: { workerCount: 1, delivery: "pull-request" },
+      });
+      const state = JSON.parse(await readFile(f.statePath, "utf8")) as {
+        prs: Record<
+          string,
+          { headSha: string; baseSha?: string; headRef: string }
+        >;
+        comments: Record<string, Array<{ body: string }>>;
+        checks: Array<{ status: string; conclusion: string }>;
+      };
+      const before = state.prs["7"]!.headSha;
+      expect(state.checks).toEqual([
+        expect.objectContaining({ status: "completed", conclusion: "success" }),
+      ]);
+      expect(
+        state.comments["7"]!.some(
+          (comment) =>
+            decodeArtifact(comment.body, "review-verdict") !== undefined,
+        ),
+      ).toBe(false);
+      state.prs["7"]!.baseSha = f.baseSha;
+      await f.update({ prs: state.prs });
+      const base = await advanceSiblingLane(f);
+      expect(f.git("merge-base", base, before)).not.toBe(base);
+      for (const target of ["9", "7"]) {
+        const routed = f.cli("operate", "next-state", target);
+        expect(routed, JSON.stringify(routed)).toMatchObject({
+          ok: true,
+          code: "OK",
+          data: {
+            target: { kind: "pull-request", number: 7, issue: 9, sha: before },
+            next: "builder",
+            stop: null,
+            blocked: { code: "STALE", data: { baseSha: base } },
+          },
+        });
+        expect(routed).toHaveProperty(
+          "data.reason",
+          expect.stringContaining("build sync"),
+        );
+      }
+      for (const role of ["reviewer", "shipper"]) {
+        await f.update({ actor: role });
+        const tokenEnv = `${role.toUpperCase()}_FIXTURE_TOKEN`;
+        const refused = f.runCli(
+          f.repo,
+          ["agent", "run", "--role", role, "--pr", "7", "--runtime", "copilot"],
+          { [tokenEnv]: `local-delivery-${role}-fixture-secret` },
+        );
+        expect(refused, JSON.stringify(refused)).toMatchObject({
+          ok: false,
+          code: "STALE",
+          data: { sha: before, baseSha: base },
+        });
+      }
+      expect(
+        f.runCli(f.repo, ["ship", "check", "--pr", "7"], {
+          SHIPPER_FIXTURE_TOKEN: "local-delivery-shipper-fixture-secret",
+        }),
+      ).toMatchObject({ ok: false, code: "STALE" });
+      await f.update({ actor: "builder" });
+      const synchronized = runBuilder();
+      expect(synchronized, JSON.stringify(synchronized)).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: {
+          workerCount: 1,
+          delivery: "pull-request",
+          observation: {
+            pullRequest: { number: 7, before },
+            observed: { pr: 7, next: "reviewer" },
+          },
+        },
+      });
+      const published = JSON.parse(
+        await readFile(f.statePath, "utf8"),
+      ) as typeof state;
+      const after = published.prs["7"]!.headSha;
+      expect(after).not.toBe(before);
+      expect(f.git("merge-base", base, after)).toBe(base);
+      expect(f.git("show", `${after}:src/main.txt`)).toBe(
+        "remaining lane implementation",
+      );
+      expect(f.git("show", `${after}:src/sibling.txt`)).toBe(
+        "sibling implementation",
+      );
+      expect(
+        f
+          .git(
+            "ls-remote",
+            f.remote,
+            `refs/heads/${published.prs["7"]!.headRef}`,
+          )
+          .split(/\s+/)[0],
+      ).toBe(after);
+      const verification = published.comments["7"]!.map((comment) =>
+        decodeArtifact(comment.body, "verification"),
+      )
+        .filter((artifact) => artifact !== undefined)
+        .at(-1);
+      expect(verification).toMatchObject({ sha: after, policySha: base });
+      expect(
+        (await readFile(workerLog, "utf8"))
+          .trim()
+          .split("\n")
+          .map((line): unknown => JSON.parse(line)),
+      ).toEqual([{ pr: null }, { pr: "7" }]);
+    }, 180_000);
+
     it("honors a rejecting merge hook and restores only its own uncommitted merge", async () => {
       const f = await fixture(
         {},

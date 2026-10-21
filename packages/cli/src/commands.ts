@@ -9,6 +9,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
+import YAML from "yaml";
 import {
   BuildRecordSchema,
   CiRerunSchema,
@@ -70,6 +71,7 @@ import {
   configToYaml,
   createDefaultConfig,
   loadConfig,
+  parseConfigText,
   pipelineConfigJsonSchema,
   type PipelineConfig,
 } from "./config.js";
@@ -90,6 +92,7 @@ import {
   triageApproveTargets,
   routeState,
   stateFromLabels,
+  statusLabel,
   type LifecycleState,
   type NextOperation,
   type OperationTarget,
@@ -147,6 +150,7 @@ import {
   type RetryBudget,
 } from "./retry-budget.js";
 import { readLaneSpend, spendCapReached, type LaneSpend } from "./spend.js";
+import { latestChecks, readBuildCiFindings } from "./ci-findings.js";
 
 export interface CommandEnvironment {
   cwd: string;
@@ -1034,18 +1038,6 @@ function independentRangeReviewer(
     : !rangeParticipantActors(verified).has(reviewer.actor);
 }
 
-function latestChecks(
-  checks: readonly GitHubCheck[],
-): Map<string, GitHubCheck> {
-  const result = new Map<string, GitHubCheck>();
-  for (const check of checks) {
-    const current = result.get(check.name);
-    if (current === undefined || check.id > current.id)
-      result.set(check.name, check);
-  }
-  return result;
-}
-
 async function inspectRepository(
   commandContext: CommandContext,
 ): Promise<Record<string, unknown>> {
@@ -1150,11 +1142,48 @@ async function commandOnboard(
     inspection.projectName as string,
     inspection.repository as string | undefined,
   );
+  const configPath = path.resolve(commandContext.cwd, ".agent-pipeline.yml");
+  let configText: string | undefined;
+  try {
+    configText = await readFile(configPath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  if (configText !== undefined) {
+    // Inspect nodes without validating alias-free adapters, which historically
+    // receive a default proposal even when their existing config is invalid.
+    const document = YAML.parseDocument(configText, {
+      strict: true,
+      uniqueKeys: true,
+    });
+    const configuredLifecycle = YAML.isMap(document.contents)
+      ? document.contents.get("lifecycle", true)
+      : undefined;
+    const lifecycle = YAML.isAlias(configuredLifecycle)
+      ? configuredLifecycle.resolve(document)
+      : configuredLifecycle;
+    if (YAML.isMap(lifecycle) && lifecycle.has("statusAliases")) {
+      const configuredAliases = lifecycle.get("statusAliases", true);
+      const aliases = YAML.isAlias(configuredAliases)
+        ? configuredAliases.resolve(document)
+        : configuredAliases;
+      if (!YAML.isMap(aliases) || aliases.items.length > 0)
+        proposedConfig.lifecycle = parseConfigText(
+          configText,
+          configPath,
+        ).lifecycle;
+    }
+  }
   const readFirst = await onboardingReading(commandContext.cwd);
   if (readFirst.length > 0) proposedConfig.readFirst = readFirst;
+  const statusLabels = await aliasedStatusLabels(
+    commandContext,
+    proposedConfig,
+  );
   return success("Repository inspected for onboarding", {
     inspection,
     proposedConfig,
+    ...(statusLabels === undefined ? {} : { statusLabels }),
     // Proposed for the SAME human approval as the adapter. It points at the
     // pipeline's contract rather than copying it, so the rules cannot drift
     // per project.
@@ -1163,6 +1192,22 @@ async function commandOnboard(
       text: renderProjectAgents(proposedConfig),
     },
   });
+}
+
+async function aliasedStatusLabels(
+  commandContext: CommandContext,
+  config: PipelineConfig,
+): Promise<{ present: string[]; missing: string[] } | undefined> {
+  const aliases = config.lifecycle?.statusAliases;
+  if (aliases === undefined || Object.keys(aliases).length === 0)
+    return undefined;
+  const adapter = await github(commandContext);
+  const existing = new Set(await adapter.listRepositoryLabels());
+  const expected = lifecycleStates.map((state) => statusLabel(state, aliases));
+  return {
+    present: expected.filter((label) => existing.has(label)),
+    missing: expected.filter((label) => !existing.has(label)),
+  };
 }
 
 async function onboardingReading(cwd: string): Promise<string[]> {
@@ -1386,6 +1431,7 @@ async function commandDoctor(
     );
   }
   const enforcement = await enforcementReport(githubAdapter, policy.refName);
+  const statusLabels = await aliasedStatusLabels(commandContext, policy.config);
   return success(
     credentials.warnings.length === 0
       ? "Repository doctor checks passed"
@@ -1399,6 +1445,7 @@ async function commandDoctor(
       // What the PLATFORM enforces, separate from what the pipeline enforces.
       // A pipeline gate holding is not evidence that a branch is guarded.
       enforcement,
+      ...(statusLabels === undefined ? {} : { statusLabels }),
       ...credentials,
     },
   );
@@ -1423,7 +1470,9 @@ async function commandReport(
   const request = {
     title,
     body: `## Report\n\n${body}\n\n_Reported through agent-pipeline v${CLI_VERSION}._`,
-    labels: ["status:needs-triage"],
+    labels: [
+      statusLabel("needs-triage", policy.config.lifecycle?.statusAliases),
+    ],
   };
   await assertPolicyCurrent(githubAdapter, policy);
   if (booleanOption(parsed, "dry-run")) {
@@ -1453,7 +1502,10 @@ async function commandTriageInspect(
       labels: issue.labels,
       untrustedBody: issue.body,
     },
-    currentState: stateFromLabels(issue.labels),
+    currentState: stateFromLabels(
+      issue.labels,
+      policy.config.lifecycle?.statusAliases,
+    ),
     policySha: policy.commitSha,
   });
 }
@@ -1492,7 +1544,10 @@ async function commandTriageApply(
       : policy.config.roles.triagers,
     humanApproval ? "human approver" : "triager",
   );
-  const current = stateFromLabels(issue.labels);
+  const current = stateFromLabels(
+    issue.labels,
+    policy.config.lifecycle?.statusAliases,
+  );
   if (!sources.includes(current) || !targets.includes(next)) {
     throw new OutcomeError(
       "UNAUTHORIZED",
@@ -1518,7 +1573,7 @@ async function commandTriageApply(
   const readBack = await githubAdapter.transitionStatusLabel(
     issueNumber,
     issue.labels,
-    `status:${next}`,
+    statusLabel(next, policy.config.lifecycle?.statusAliases),
   );
   return success("Triage transition completed", {
     issue: issueNumber,
@@ -1530,9 +1585,10 @@ async function commandTriageApply(
 
 function inactiveIssueReason(
   issue: Pick<GitHubIssue, "state" | "labels">,
+  config: PipelineConfig,
 ): string | undefined {
   if (issue.state.toLowerCase() !== "open") return "issue is closed";
-  const state = stateFromLabels(issue.labels);
+  const state = stateFromLabels(issue.labels, config.lifecycle?.statusAliases);
   if (state === "parked" || state === "ready-for-human")
     return "waiting on a human";
   return undefined;
@@ -1541,8 +1597,9 @@ function inactiveIssueReason(
 async function requireActiveIssue(
   adapter: GitHubAdapter,
   issue: number,
+  config: PipelineConfig,
 ): Promise<void> {
-  const reason = inactiveIssueReason(await adapter.getIssue(issue));
+  const reason = inactiveIssueReason(await adapter.getIssue(issue), config);
   if (reason !== undefined)
     throw new OutcomeError("BLOCKED", reason, { issue });
 }
@@ -1551,9 +1608,13 @@ async function recordIssueState(
   adapter: GitHubAdapter,
   issueNumber: number,
   next: LifecycleState,
+  config: PipelineConfig,
 ): Promise<void> {
   const issue = await adapter.getIssue(issueNumber);
-  const current = stateFromLabels(issue.labels);
+  const current = stateFromLabels(
+    issue.labels,
+    config.lifecycle?.statusAliases,
+  );
   if (current === next) return;
   if (current === "parked" || current === "ready-for-human") {
     throw new OutcomeError(
@@ -1564,7 +1625,7 @@ async function recordIssueState(
   await adapter.transitionStatusLabel(
     issueNumber,
     issue.labels,
-    `status:${next}`,
+    statusLabel(next, config.lifecycle?.statusAliases),
   );
 }
 
@@ -2116,7 +2177,12 @@ async function commandEpicMaterialize(
       const child = await githubAdapter.createIssue({
         title: task.title,
         body: epicChildBody(epic, planDigest, task),
-        labels: ["status:ready-for-human"],
+        labels: [
+          statusLabel(
+            "ready-for-human",
+            policy.config.lifecycle?.statusAliases,
+          ),
+        ],
       });
       issue = child.number;
       labels = child.labels;
@@ -2141,11 +2207,14 @@ async function commandEpicMaterialize(
         actor,
       );
     }
-    if (stateFromLabels(labels) === "ready-for-human") {
+    if (
+      stateFromLabels(labels, policy.config.lifecycle?.statusAliases) ===
+      "ready-for-human"
+    ) {
       await githubAdapter.transitionStatusLabel(
         issue,
         labels,
-        "status:ready-for-agent",
+        statusLabel("ready-for-agent", policy.config.lifecycle?.statusAliases),
       );
     }
     children.push({ taskId: task.id, issue });
@@ -2174,11 +2243,16 @@ async function commandEpicMaterialize(
   }
   // `check epic-plan` parks the epic for this human step; the epic lane can
   // only claim it once it is ready for an agent again.
-  if (stateFromLabels(epicIssue.labels) === "ready-for-human") {
+  if (
+    stateFromLabels(
+      epicIssue.labels,
+      policy.config.lifecycle?.statusAliases,
+    ) === "ready-for-human"
+  ) {
     await githubAdapter.transitionStatusLabel(
       epic,
       epicIssue.labels,
-      "status:ready-for-agent",
+      statusLabel("ready-for-agent", policy.config.lifecycle?.statusAliases),
     );
   }
   return success(
@@ -2338,7 +2412,12 @@ async function commandPlanEpicPropose(
     encodeArtifact("epic-plan", artifact),
     actor,
   );
-  await recordIssueState(githubAdapter, issueNumber, "ready-for-human");
+  await recordIssueState(
+    githubAdapter,
+    issueNumber,
+    "ready-for-human",
+    policy.config,
+  );
   return success("Epic plan posted", { artifact });
 }
 
@@ -2406,10 +2485,13 @@ async function commandPlanEpicApprove(
   await githubAdapter.transitionStatusLabel(
     issueNumber,
     issue.labels,
-    decision === "approve" &&
-      !(current.checked && current.plan?.artifact.planDigest === planDigest)
-      ? "status:ready-for-agent"
-      : "status:ready-for-human",
+    statusLabel(
+      decision === "approve" &&
+        !(current.checked && current.plan?.artifact.planDigest === planDigest)
+        ? "ready-for-agent"
+        : "ready-for-human",
+      policy.config.lifecycle?.statusAliases,
+    ),
   );
   return success("Epic approval recorded", { artifact });
 }
@@ -2475,7 +2557,12 @@ async function commandCheckEpicPlan(
     encodeArtifact("plan-verdict", artifact),
     actor,
   );
-  await recordIssueState(githubAdapter, issueNumber, "ready-for-human");
+  await recordIssueState(
+    githubAdapter,
+    issueNumber,
+    "ready-for-human",
+    policy.config,
+  );
   return success(
     "Epic plan validated; a human approver runs epic materialize to create its child issues",
     { artifact },
@@ -2559,7 +2646,8 @@ async function claimOperation(
     if (
       !booleanOption(parsed, "dry-run") &&
       prNumber === undefined &&
-      stateFromLabels(issue.labels) === "ready-for-agent"
+      stateFromLabels(issue.labels, policy.config.lifecycle?.statusAliases) ===
+        "ready-for-agent"
     ) {
       await githubAdapter.transitionStatusLabel(
         issueNumber,
@@ -2594,13 +2682,19 @@ async function claimOperation(
           prNumber === undefined &&
           live.length === 0 &&
           ["claimed", "building", "repair"].includes(
-            stateFromLabels(issue.labels),
+            stateFromLabels(
+              issue.labels,
+              policy.config.lifecycle?.statusAliases,
+            ),
           )
         ) {
           await githubAdapter.transitionStatusLabel(
             issueNumber,
             issue.labels,
-            "status:ready-for-agent",
+            statusLabel(
+              "ready-for-agent",
+              policy.config.lifecycle?.statusAliases,
+            ),
           );
         }
         return success("Claim release is already recorded", {
@@ -2656,13 +2750,15 @@ async function claimOperation(
     if (
       prNumber === undefined &&
       readBack.length === 0 &&
-      ["claimed", "building", "repair"].includes(stateFromLabels(issue.labels))
+      ["claimed", "building", "repair"].includes(
+        stateFromLabels(issue.labels, policy.config.lifecycle?.statusAliases),
+      )
     ) {
       await assertPolicyCurrent(githubAdapter, policy);
       await githubAdapter.transitionStatusLabel(
         issueNumber,
         issue.labels,
-        "status:ready-for-agent",
+        statusLabel("ready-for-agent", policy.config.lifecycle?.statusAliases),
       );
     }
     return success("Claim released", { issue: issueNumber, release });
@@ -2789,12 +2885,13 @@ async function claimOperation(
   // a lane, so its next claim needs no lapse to resume the repair.
   if (
     prNumber === undefined &&
-    stateFromLabels(issue.labels) !== "ready-for-agent" &&
+    stateFromLabels(issue.labels, policy.config.lifecycle?.statusAliases) !==
+      "ready-for-agent" &&
     !(
       (claimState.lapsed.length > 0 ||
         linkedEpicChild(comments, policy.config) !== undefined) &&
       ["claimed", "planned", "building", "repair"].includes(
-        stateFromLabels(issue.labels),
+        stateFromLabels(issue.labels, policy.config.lifecycle?.statusAliases),
       )
     ) &&
     live.length === 0
@@ -2883,7 +2980,14 @@ async function assertBuildReady(
   issueNumber: number,
   laneNonce: string,
   prNumber?: number,
-  mode: "clean" | "dirty" | "sync" | "resume" | "merge" | "range" = "clean",
+  mode:
+    | "clean"
+    | "dirty"
+    | "commit"
+    | "sync"
+    | "resume"
+    | "merge"
+    | "range" = "clean",
 ): Promise<{
   policy: TrustedPolicy;
   github: GitHubAdapter;
@@ -2916,7 +3020,11 @@ async function assertBuildReady(
       );
     }
   }
-  if (mode === "resume") await commandContext.git.assertNoOperation();
+  if (["resume", "commit", "dirty"].includes(mode))
+    await commandContext.git.assertNoOperation();
+  if (!["sync", "merge"].includes(mode)) {
+    await commandContext.git.assertNoSyncWork();
+  }
   const githubAdapter = await github(commandContext);
   const policy = await resolveBuilderPolicy(githubAdapter, prNumber);
   const [actor, issue, comments] = await Promise.all([
@@ -2940,10 +3048,13 @@ async function assertBuildReady(
       { claims },
     );
   }
+  const state = stateFromLabels(
+    issue.labels,
+    policy.config.lifecycle?.statusAliases,
+  );
   if (
-    !["claimed", "planned", "building", "repair", "review"].includes(
-      stateFromLabels(issue.labels),
-    )
+    !["claimed", "planned", "building", "repair", "review"].includes(state) &&
+    !(state === "ready-to-ship" && mode === "sync" && prNumber !== undefined)
   ) {
     throw new OutcomeError(
       "BLOCKED",
@@ -2958,6 +3069,7 @@ async function assertBuildReady(
   if (
     mode !== "sync" &&
     mode !== "merge" &&
+    mode !== "commit" &&
     mode !== "range" &&
     !(
       (await commandContext.git.hasCommit(policy.commitSha)) &&
@@ -3032,14 +3144,14 @@ async function commandBuildCommit(
       "--paths must list explicit repository-relative files, excluding pipeline state",
     );
   }
-  const ready = await assertBuildReady(
+  let ready = await assertBuildReady(
     commandContext,
     integerOption(parsed, "issue"),
     requiredOption(parsed, "lane-nonce"),
     option(parsed, "pr") === undefined
       ? undefined
       : integerOption(parsed, "pr"),
-    "dirty",
+    "commit",
   );
   if (
     path.resolve(commandContext.cwd) !==
@@ -3061,6 +3173,34 @@ async function commandBuildCommit(
         requested,
       },
     );
+  }
+  let synchronization: unknown;
+  if (
+    !(await commandContext.git.hasCommit(ready.policy.commitSha)) ||
+    !(await commandContext.git.isAncestor(ready.policy.commitSha, ready.sha))
+  ) {
+    refuseEpicChild(ready);
+    const synced = await commandBuildSync(commandContext, parsed, true);
+    if (!synced.ok)
+      throw new OutcomeError(synced.code, synced.message, synced.data);
+    synchronization = synced.data;
+    ready = await assertBuildReady(
+      commandContext,
+      ready.issue.number,
+      requiredOption(parsed, "lane-nonce"),
+      option(parsed, "pr") === undefined
+        ? undefined
+        : integerOption(parsed, "pr"),
+      "dirty",
+    );
+    const remaining = await commandContext.git.dirtyPaths();
+    if (stableJson(remaining) !== stableJson(requested)) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Dirty paths must exactly match the explicit issue scope",
+        { dirty: remaining, requested, synchronization },
+      );
+    }
   }
   const identity = await ready.github.currentActorIdentity();
   if (identity.login !== ready.actor) {
@@ -3096,8 +3236,8 @@ async function commandBuildCommit(
         "Branch, claim or policy changed during formatting",
       );
     }
-    await assertPolicyCurrent(ready.github, ready.policy);
   }
+  await assertPolicyCurrent(ready.github, ready.policy);
   const sha = await commandContext.git.commitPaths(
     requested,
     message,
@@ -3126,6 +3266,7 @@ async function commandBuildCommit(
     sha,
     paths: requested,
     format,
+    ...(synchronization === undefined ? {} : { synchronization }),
   });
 }
 
@@ -3310,6 +3451,7 @@ async function commandBuildPush(
 async function commandBuildSync(
   commandContext: CommandContext,
   parsed: ParsedArguments,
+  ownedDirtyCommit = false,
 ): Promise<Outcome> {
   rejectUnknownOptions(parsed, [
     "issue",
@@ -3317,6 +3459,7 @@ async function commandBuildSync(
     "pr",
     "keep-conflicts",
     "continue",
+    ...(ownedDirtyCommit ? ["paths", "message"] : []),
   ]);
   const issue = integerOption(parsed, "issue");
   const laneNonce = requiredOption(parsed, "lane-nonce");
@@ -3342,7 +3485,7 @@ async function commandBuildSync(
     issue,
     laneNonce,
     pr,
-    resume ? "merge" : "sync",
+    resume ? "merge" : ownedDirtyCommit ? "commit" : "sync",
   );
   if (
     path.resolve(commandContext.cwd) !==
@@ -3357,6 +3500,53 @@ async function commandBuildSync(
     pr === undefined
       ? undefined
       : await repairBuildState(commandContext, ready, pr, true);
+  const syncOperation = async <T>(operation: () => Promise<T>): Promise<T> => {
+    try {
+      return await operation();
+    } catch (error) {
+      if (!(error instanceof OutcomeError) || error.outcome.code !== "BLOCKED")
+        throw error;
+      const data: unknown = error.outcome.data;
+      if (
+        typeof data !== "object" ||
+        data === null ||
+        !("syncWork" in data) ||
+        data.syncWork !== true
+      )
+        throw error;
+      const current = await assertBuildReady(
+        commandContext,
+        issue,
+        laneNonce,
+        pr,
+        "merge",
+      );
+      const pending = await commandContext.git.pendingSyncWork(
+        current.policy.commitSha,
+        current,
+        { issue, laneNonce },
+      );
+      if (
+        pending === undefined ||
+        current.claim.tokenNonce !== ready.claim.tokenNonce
+      )
+        throw new OutcomeError(
+          "STALE",
+          "Saved conflict or lane claim changed during synchronization",
+        );
+      await assertPolicyCurrent(current.github, current.policy);
+      throw new OutcomeError("BLOCKED", error.message, {
+        ...data,
+        issue,
+        policySha: current.policy.commitSha,
+        untrustedContract: {
+          title: current.issue.title,
+          body: current.issue.body,
+        },
+        ...(await buildRepairContext(commandContext, current, pr)),
+      });
+    }
+  };
   if (resume) {
     const identity = await ready.github.currentActorIdentity();
     if (identity.login !== ready.actor) {
@@ -3366,22 +3556,35 @@ async function commandBuildSync(
       );
     }
     await assertPolicyCurrent(ready.github, ready.policy);
-    const completed = await commandContext.git.completeTrustedBaseMerge(
-      ready.policy.commitSha,
-      ready,
-      identity,
+    const completed = await syncOperation(() =>
+      commandContext.git.continueSyncWork(
+        ready.policy.commitSha,
+        ready,
+        identity,
+        { issue, laneNonce },
+      ),
     );
     const observed = await assertBuildReady(
       commandContext,
       issue,
       laneNonce,
       pr,
-      "sync",
+      "merge",
     );
     const observedRepair =
       repair === undefined
         ? undefined
         : await repairBuildState(commandContext, observed, repair.pr);
+    if (
+      !(await commandContext.git.isAncestor(
+        ready.policy.commitSha,
+        completed.sha,
+      ))
+    )
+      throw new OutcomeError(
+        "MOVED",
+        "Resolved builder head does not contain the trusted base",
+      );
     if (
       observed.sha !== completed.sha ||
       observed.branch !== ready.branch ||
@@ -3396,19 +3599,35 @@ async function commandBuildSync(
       );
     }
     return success(
-      "Conflicted trusted-base merge completed; fresh verification evidence is required",
+      "snapshotRef" in completed
+        ? "Preserved builder work restored after conflict resolution; scoped commit and fresh verification are required"
+        : "Conflicted trusted-base merge completed; fresh verification evidence is required",
       {
         issue,
         branch: ready.branch,
         beforeSha: ready.sha,
         sha: completed.sha,
         resolved: completed.resolved,
+        ...("snapshotRef" in completed
+          ? {
+              snapshotRef: completed.snapshotRef,
+              preservedPaths: completed.preservedPaths,
+            }
+          : {}),
         policySha: ready.policy.commitSha,
         configDigest: ready.policy.configDigest,
         ...(observedRepair === undefined ? {} : { repair: observedRepair }),
       },
     );
   }
+  await syncOperation(async () => {
+    const pending = await commandContext.git.pendingSyncWork(
+      ready.policy.commitSha,
+      ready,
+      { issue, laneNonce },
+    );
+    if (pending !== undefined) throw commandContext.git.syncConflict(pending);
+  });
   await commandContext.git.assertNoOperation();
   await commandContext.git.fetchCommit(
     ready.github.repository,
@@ -3419,7 +3638,7 @@ async function commandBuildSync(
     issue,
     laneNonce,
     pr,
-    "sync",
+    ownedDirtyCommit ? "commit" : "sync",
   );
   const checkedRepair =
     repair === undefined
@@ -3450,26 +3669,71 @@ async function commandBuildSync(
     ready.policy.commitSha,
     ready.sha,
   );
-  if (!containsTrustedBase && !(await commandContext.git.isClean())) {
-    throw new OutcomeError(
-      "DIRTY",
-      "Dirty managed worktrees can resume synchronization only when they already contain the trusted base",
+  if (
+    stateFromLabels(
+      checked.issue.labels,
+      checked.policy.config.lifecycle?.statusAliases,
+    ) === "ready-to-ship"
+  ) {
+    if (checkedRepair?.state !== "at-pr-head") {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Ready-to-ship synchronization must start at the published PR head",
+      );
+    }
+    await commandContext.git.assertClean();
+    const pull = await ready.github.getPullRequest(checkedRepair.pr);
+    if (pull.headSha !== ready.sha) {
+      throw new OutcomeError(
+        "STALE",
+        "Published PR head changed before synchronization",
+      );
+    }
+    const queue = await ready.github.mergeQueueState(pull.number);
+    if (queue.queued || pull.autoMergeEnabled) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Queued pull requests cannot reopen review through synchronization",
+      );
+    }
+    let stale = false;
+    try {
+      await requireCurrentBase(ready.github, pull);
+    } catch (error) {
+      if (!(error instanceof OutcomeError) || error.outcome.code !== "STALE")
+        throw error;
+      stale = true;
+    }
+    if (!stale) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Ready-to-ship synchronization requires a stale PR head without the active merge-queue exception",
+      );
+    }
+    await assertPolicyCurrent(ready.github, ready.policy);
+    await ready.github.transitionStatusLabel(
+      issue,
+      checked.issue.labels,
+      "status:review",
     );
   }
   const merged = containsTrustedBase
     ? { sha: ready.sha, idempotent: true }
-    : await commandContext.git.mergeTrustedBase(
-        ready.policy.commitSha,
-        ready,
-        identity,
-        keepConflicts,
+    : await syncOperation(() =>
+        commandContext.git.synchronizeTrustedBase(
+          ready.policy.commitSha,
+          ready,
+          identity,
+          { issue, laneNonce },
+          keepConflicts,
+        ),
       );
   const observed = await assertBuildReady(
     commandContext,
     issue,
     laneNonce,
     pr,
-    "sync",
+    ownedDirtyCommit ? "commit" : "sync",
   );
   const observedRepair =
     repair === undefined
@@ -3500,6 +3764,13 @@ async function commandBuildSync(
       policySha: ready.policy.commitSha,
       configDigest: ready.policy.configDigest,
       idempotent: merged.idempotent,
+      ...("snapshotRef" in merged
+        ? {
+            snapshotRef: merged.snapshotRef,
+            preservedPaths: merged.preservedPaths,
+            indexRestored: merged.indexRestored,
+          }
+        : {}),
       ...(observedRepair === undefined ? {} : { repair: observedRepair }),
     },
   );
@@ -3513,21 +3784,7 @@ async function repairBuildState(
   pull?: GitHubPullRequest,
 ) {
   pull ??= await ready.github.getPullRequest(prNumber);
-  const build = decodeArtifact(pull.body, "build-record");
-  if (
-    pull.state.toLowerCase() !== "open" ||
-    pull.author !== ready.actor ||
-    pull.headRef !== ready.branch ||
-    pull.baseRef !== ready.policy.refName ||
-    build?.issue !== ready.issue.number ||
-    build.builder !== ready.actor ||
-    build.laneNonce !== ready.claim.laneNonce
-  ) {
-    throw new OutcomeError(
-      "BLOCKED",
-      "PR identity does not match the claimed issue branch",
-    );
-  }
+  assertRepairPullIdentity(ready, pull);
   if (!(await commandContext.git.hasCommit(pull.headSha))) {
     if (!fetchMissing) {
       throw new OutcomeError(
@@ -3571,12 +3828,88 @@ async function repairBuildState(
   };
 }
 
+function assertRepairPullIdentity(
+  ready: Awaited<ReturnType<typeof assertBuildReady>>,
+  pull: GitHubPullRequest,
+): void {
+  const build = decodeArtifact(pull.body, "build-record");
+  if (
+    pull.state.toLowerCase() !== "open" ||
+    pull.author !== ready.actor ||
+    pull.headRef !== ready.branch ||
+    pull.baseRef !== ready.policy.refName ||
+    build?.issue !== ready.issue.number ||
+    build.builder !== ready.actor ||
+    build.laneNonce !== ready.claim.laneNonce
+  ) {
+    throw new OutcomeError(
+      "BLOCKED",
+      "PR identity does not match the claimed issue branch",
+    );
+  }
+}
+
+function assertRepairPullUnchanged(
+  pull: GitHubPullRequest,
+  observed: GitHubPullRequest,
+): void {
+  if (
+    observed.headSha !== pull.headSha ||
+    observed.baseSha !== pull.baseSha ||
+    observed.baseRef !== pull.baseRef ||
+    observed.headRef !== pull.headRef ||
+    observed.author !== pull.author ||
+    observed.state !== pull.state ||
+    observed.body !== pull.body
+  ) {
+    throw new OutcomeError(
+      "STALE",
+      "PR identity, head or trusted base changed while reading repair findings",
+    );
+  }
+}
+
+async function commandBuildCiFindings(
+  commandContext: CommandContext,
+  parsed: ParsedArguments,
+): Promise<Outcome> {
+  rejectUnknownOptions(parsed, ["issue", "lane-nonce", "pr", "sha"]);
+  const expectedSha = requiredOption(parsed, "sha");
+  if (!/^[0-9a-f]{40}$/.test(expectedSha))
+    throw new OutcomeError(
+      "INVALID_INPUT",
+      "CI findings require an exact head SHA",
+    );
+  const prNumber = integerOption(parsed, "pr");
+  // This read must work before synchronization, including when the base moved.
+  const ready = await assertBuildReady(
+    commandContext,
+    integerOption(parsed, "issue"),
+    requiredOption(parsed, "lane-nonce"),
+    prNumber,
+    "sync",
+  );
+  const pull = await ready.github.getPullRequest(prNumber);
+  assertRepairPullIdentity(ready, pull);
+  if (pull.headSha !== expectedSha)
+    throw new OutcomeError("STALE", "CI findings PR head moved");
+  const ciFindings = await readBuildCiFindings(ready.github, expectedSha);
+  assertRepairPullUnchanged(pull, await ready.github.getPullRequest(prNumber));
+  return success("Builder CI findings read", {
+    issue: ready.issue.number,
+    pr: prNumber,
+    sha: expectedSha,
+    ciFindings,
+  });
+}
+
 async function buildRepairContext(
   commandContext: CommandContext,
   ready: Awaited<ReturnType<typeof assertBuildReady>>,
   prNumber: number | undefined,
 ) {
   const reviewVerdicts: BuildReviewVerdict[] = [];
+  let ciFindings: Awaited<ReturnType<typeof readBuildCiFindings>> | undefined;
   let repair: Awaited<ReturnType<typeof repairBuildState>> | undefined;
   if (prNumber !== undefined) {
     const pull = await ready.github.getPullRequest(prNumber);
@@ -3605,23 +3938,17 @@ async function buildRepairContext(
         untrustedSummary: artifact.summary,
       });
     }
-    const observed = await ready.github.getPullRequest(prNumber);
-    if (
-      observed.headSha !== pull.headSha ||
-      observed.baseSha !== pull.baseSha ||
-      observed.baseRef !== pull.baseRef ||
-      observed.headRef !== pull.headRef ||
-      observed.author !== pull.author ||
-      observed.state !== pull.state ||
-      observed.body !== pull.body
-    ) {
-      throw new OutcomeError(
-        "STALE",
-        "PR identity, head or trusted base changed while reading review findings",
-      );
-    }
+    ciFindings = await readBuildCiFindings(ready.github, pull.headSha);
+    assertRepairPullUnchanged(
+      pull,
+      await ready.github.getPullRequest(prNumber),
+    );
   }
-  return { reviewVerdicts, ...(repair === undefined ? {} : { repair }) };
+  return {
+    reviewVerdicts,
+    ...(ciFindings === undefined ? {} : { ciFindings }),
+    ...(repair === undefined ? {} : { repair }),
+  };
 }
 
 async function commandBuildPrepare(
@@ -4189,9 +4516,16 @@ async function commandRangeVerifyWrite(
     const issue = await githubAdapter.getIssue(issueNumber);
     if (
       !booleanOption(parsed, "dry-run") &&
-      ["claimed", "building", "repair"].includes(stateFromLabels(issue.labels))
+      ["claimed", "building", "repair"].includes(
+        stateFromLabels(issue.labels, policy.config.lifecycle?.statusAliases),
+      )
     ) {
-      await recordIssueState(githubAdapter, issueNumber, "review");
+      await recordIssueState(
+        githubAdapter,
+        issueNumber,
+        "review",
+        policy.config,
+      );
     }
     return success("Range verification evidence is idempotently recorded", {
       shape: "range",
@@ -4223,7 +4557,7 @@ async function commandRangeVerifyWrite(
     body,
     actor,
   );
-  await recordIssueState(githubAdapter, issueNumber, "review");
+  await recordIssueState(githubAdapter, issueNumber, "review", policy.config);
   return success("Range verification evidence posted", {
     shape: "range",
     issue: issueNumber,
@@ -4355,9 +4689,19 @@ async function commandVerifyWrite(
     const issue = await githubAdapter.getIssue(evidence.issue);
     if (
       !booleanOption(parsed, "dry-run") &&
-      ["claimed", "building", "repair"].includes(stateFromLabels(issue.labels))
+      ["claimed", "building", "repair"].includes(
+        stateFromLabels(
+          issue.labels,
+          scope.policy.config.lifecycle?.statusAliases,
+        ),
+      )
     ) {
-      await recordIssueState(githubAdapter, evidence.issue, "review");
+      await recordIssueState(
+        githubAdapter,
+        evidence.issue,
+        "review",
+        scope.policy.config,
+      );
     }
     return success("Verification evidence is idempotently recorded", {
       pr: prNumber,
@@ -4402,7 +4746,12 @@ async function commandVerifyWrite(
       "Pull request head changed while evidence was posted",
     );
   }
-  await recordIssueState(githubAdapter, evidence.issue, "review");
+  await recordIssueState(
+    githubAdapter,
+    evidence.issue,
+    "review",
+    scope.policy.config,
+  );
   return success("Verification evidence posted", {
     pr: prNumber,
     sha: evidence.sha,
@@ -4589,7 +4938,12 @@ async function commandBuildOpenPr(
   }
   for (const link of assembly?.links ?? []) {
     const child = await ready.github.getIssue(link.issue);
-    if (stateFromLabels(child.labels) === "review") {
+    if (
+      stateFromLabels(
+        child.labels,
+        ready.policy.config.lifecycle?.statusAliases,
+      ) === "review"
+    ) {
       await ready.github.transitionStatusLabel(
         link.issue,
         child.labels,
@@ -5045,7 +5399,12 @@ async function commandRangeReviewPost(
     actor,
   );
   if (parsedVerdict.data.verdict === "request-changes") {
-    await recordIssueState(githubAdapter, scope.issue, "repair");
+    await recordIssueState(
+      githubAdapter,
+      scope.issue,
+      "repair",
+      scope.policy.config,
+    );
   }
   return success("Range verdict posted", {
     shape: "range",
@@ -5297,7 +5656,12 @@ async function commandReviewPost(
     );
   }
   if (parsedVerdict.data.verdict === "request-changes") {
-    await recordIssueState(githubAdapter, verified.build.issue, "repair");
+    await recordIssueState(
+      githubAdapter,
+      verified.build.issue,
+      "repair",
+      scope.policy.config,
+    );
   } else {
     let shipReady = false;
     try {
@@ -5312,6 +5676,7 @@ async function commandReviewPost(
         githubAdapter,
         verified.build.issue,
         "ready-to-ship",
+        scope.policy.config,
       );
   }
   return success("Review verdict posted", {
@@ -5596,7 +5961,11 @@ async function verifyShip(
   }
   const currentBase = await requireCurrentBase(githubAdapter, scope.pr);
   const verified = await verifiedBuild(githubAdapter, scope);
-  await requireActiveIssue(githubAdapter, verified.build.issue);
+  await requireActiveIssue(
+    githubAdapter,
+    verified.build.issue,
+    scope.policy.config,
+  );
   const checks = latestChecks(await githubAdapter.listChecks(scope.pr.headSha));
   const requiredChecks = [
     ...new Set([
@@ -5752,7 +6121,7 @@ async function recordEpicChildrenState(
       config,
     ).at(-1)?.artifact.children ?? [];
   for (const child of children) {
-    await recordIssueState(githubAdapter, child.issue, next);
+    await recordIssueState(githubAdapter, child.issue, next, config);
   }
   return children.map((child) => child.issue);
 }
@@ -5826,7 +6195,12 @@ async function commandShipEnqueue(
         mergeCommitSha: observed.mergeCommitSha,
       });
     }
-    await recordIssueState(githubAdapter, identity.issue, "merged");
+    await recordIssueState(
+      githubAdapter,
+      identity.issue,
+      "merged",
+      policy.config,
+    );
     const children = await recordEpicChildrenState(
       githubAdapter,
       policy.config,
@@ -5862,7 +6236,11 @@ async function commandShipEnqueue(
       "Requested head differs from verified head",
     );
   }
-  await requireActiveIssue(githubAdapter, verified.verified.build.issue);
+  await requireActiveIssue(
+    githubAdapter,
+    verified.verified.build.issue,
+    verified.scope.policy.config,
+  );
   const currentBase = await requireCurrentBase(
     githubAdapter,
     verified.scope.pr,
@@ -5912,6 +6290,7 @@ async function commandShipEnqueue(
     githubAdapter,
     verified.verified.build.issue,
     merged ? "merged" : "merge-queued",
+    verified.scope.policy.config,
   );
   const children = await recordEpicChildrenState(
     githubAdapter,
@@ -6217,7 +6596,10 @@ async function commandStatus(
         : {
             kind: "issue",
             number: resource.number,
-            state: stateFromLabels(resource.labels),
+            state: stateFromLabels(
+              resource.labels,
+              policy.config.lifecycle?.statusAliases,
+            ),
           },
     );
     return success("Pipeline status inspected", {
@@ -6248,6 +6630,10 @@ async function commandStatus(
               githubAdapter,
               build.issue,
               policy.config,
+              {
+                now: commandContext.clock.now(),
+                environment: commandContext.environment ?? process.env,
+              },
             ),
             spend: await readLaneSpend(
               githubAdapter,
@@ -6257,7 +6643,10 @@ async function commandStatus(
           }),
     });
   }
-  const state = stateFromLabels(resource.labels);
+  const state = stateFromLabels(
+    resource.labels,
+    policy.config.lifecycle?.statusAliases,
+  );
   return success("Issue status inspected", {
     kind: "issue",
     number: resource.number,
@@ -6268,6 +6657,10 @@ async function commandStatus(
       githubAdapter,
       resource.number,
       policy.config,
+      {
+        now: commandContext.clock.now(),
+        environment: commandContext.environment ?? process.env,
+      },
     ),
   });
 }
@@ -6436,7 +6829,10 @@ async function routeEpic(
   if (issue.state.toLowerCase() !== "open") {
     return stop(`child #${child} is closed`, { child, ...located });
   }
-  const state = stateFromLabels(issue.labels);
+  const state = stateFromLabels(
+    issue.labels,
+    policy.config.lifecycle?.statusAliases,
+  );
   if (CHILD_BUILD_STATES.includes(state)) {
     return {
       next: "builder",
@@ -6506,8 +6902,11 @@ async function commandOperate(
     const githubAdapter = await github(commandContext);
     const resource = await githubAdapter.getIssueResource(Number(value));
     if (!resource.isPullRequest) {
-      const state = stateFromLabels(resource.labels);
       const policy = await resolveDefaultPolicy(githubAdapter);
+      const state = stateFromLabels(
+        resource.labels,
+        policy.config.lifecycle?.statusAliases,
+      );
       const target: OperationTarget = {
         kind: "issue",
         number: resource.number,
@@ -6570,6 +6969,8 @@ async function commandOperate(
         {
           comments,
           pullRequests: prs,
+          now: commandContext.clock.now(),
+          environment: commandContext.environment ?? process.env,
         },
       );
       const budgetStop = retryBudgetStop(retryBudget);
@@ -6703,17 +7104,22 @@ async function commandOperate(
     );
   }
   if (linkedIssue !== undefined) {
-    const reason = inactiveIssueReason(
-      await githubAdapter.getIssue(linkedIssue),
-    );
-    if (reason !== undefined) return answer(null, reason);
+    const issue = await githubAdapter.getIssue(linkedIssue);
+    if (issue.state.toLowerCase() !== "open")
+      return answer(null, "issue is closed");
     const policy = await resolvePullRequestBasePolicy(githubAdapter, live);
+    const reason = inactiveIssueReason(issue, policy.config);
+    if (reason !== undefined) return answer(null, reason);
     spend = await readLaneSpend(githubAdapter, linkedIssue, policy.config);
     if (spendCapReached(spend)) return answer(null, "spend-cap-reached");
     const retryBudget = await readRetryBudget(
       githubAdapter,
       linkedIssue,
       policy.config,
+      {
+        now: commandContext.clock.now(),
+        environment: commandContext.environment ?? process.env,
+      },
     );
     const stop = retryBudgetStop(retryBudget);
     if (stop !== undefined) return answer(null, stop, { retryBudget });
@@ -6723,6 +7129,17 @@ async function commandOperate(
   const queue = await githubAdapter.mergeQueueState(prNumber);
   if (queue.queued || live.autoMergeEnabled)
     return answer(null, "merge is queued", { queue });
+  try {
+    await requireCurrentBase(githubAdapter, live);
+  } catch (error) {
+    if (error instanceof OutcomeError && error.outcome.code === "STALE") {
+      return answer("builder", null, {
+        reason: error.outcome.message,
+        blocked: error.outcome,
+      });
+    }
+    throw error;
+  }
   const scope = await reviewScope(githubAdapter, prNumber);
   try {
     await verifiedBuild(githubAdapter, scope);
@@ -6752,6 +7169,12 @@ async function commandOperate(
     const ship = await verifyShip(githubAdapter, prNumber);
     return answer("shipper", null, { ship: ship.data });
   } catch (error) {
+    if (error instanceof OutcomeError && error.outcome.code === "STALE") {
+      return answer("builder", null, {
+        reason: error.outcome.message,
+        blocked: error.outcome,
+      });
+    }
     if (error instanceof OutcomeError && error.outcome.code === "BLOCKED") {
       if (error.outcome.message.includes("human approval")) {
         return answer(null, "current human review is required", {
@@ -6930,6 +7353,8 @@ async function executeCommandOnce(
   if (group === "verify" && second === "write")
     return await commandVerifyWrite(commandContext, parsed);
   if (group === "build") {
+    if (second === "ci-findings" && third === undefined)
+      return await commandBuildCiFindings(commandContext, parsed);
     if (second === "sync") {
       if (third !== undefined)
         throw new OutcomeError(

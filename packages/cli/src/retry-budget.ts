@@ -4,7 +4,8 @@ import {
   RetryStageSchema,
   type RetryStage,
 } from "./artifacts.js";
-import type { PipelineConfig } from "./config.js";
+import { resolveClaimState, type ClaimState } from "./claims.js";
+import { configDigest, type PipelineConfig } from "./config.js";
 import type {
   GitHubAdapter,
   GitHubComment,
@@ -94,17 +95,44 @@ function latestRetryReset(
   return reset;
 }
 
+function abandonedStage(stage: RetryStage, claims: ClaimState): boolean {
+  const started = Date.parse(stage.createdAt);
+  const candidates = [
+    ...claims.live,
+    ...claims.lapsed,
+    ...claims.released.filter(
+      (claim) => started <= Date.parse(claim.releasedAt),
+    ),
+  ].filter(
+    (claim) =>
+      (stage.role !== "builder" || claim.actor === stage.actor) &&
+      Date.parse(claim.createdAt) <= started &&
+      started < Date.parse(claim.expiresAt),
+  );
+  // V1 stages have no lane nonce. Only an unambiguous acquisition window
+  // can tie an interrupted stage to a claim without changing the wire format.
+  if (candidates.length !== 1) return false;
+  const claim = candidates[0]!;
+  return !claims.live.some((live) => live.laneNonce === claim.laneNonce);
+}
+
 export async function readRetryBudget(
-  adapter: Pick<GitHubAdapter, "listIssueComments" | "listPullRequests">,
+  adapter: Pick<
+    GitHubAdapter,
+    "currentActor" | "listIssueComments" | "listPullRequests"
+  >,
   issue: number,
   config: PipelineConfig,
-  cached: {
+  options: {
     comments?: readonly GitHubComment[];
     pullRequests?: readonly GitHubPullRequest[];
+    now?: Date;
+    environment?: Readonly<Record<string, string | undefined>>;
   } = {},
 ): Promise<Reading<RetryBudget>> {
   try {
-    let comments = cached.comments ?? (await adapter.listIssueComments(issue));
+    const environment = options.environment ?? process.env;
+    let comments = options.comments ?? (await adapter.listIssueComments(issue));
     const root = retryLaneIssue(comments, issue, config);
     if (root !== issue) comments = await adapter.listIssueComments(root);
     const issues = new Set([root]);
@@ -124,6 +152,7 @@ export async function readRetryBudget(
     const afterReset = (comment: GitHubComment) =>
       reset === undefined || compareComments(comment, reset) > 0;
     const stages = new Map<string, RetryStage>();
+    let claims: ClaimState | undefined;
     for (const comment of comments) {
       if (
         !Object.values(config.roles).some((actors) =>
@@ -144,14 +173,40 @@ export async function readRetryBudget(
       if (stages.has(stage.stageId)) {
         throw new OutcomeError("CONFLICT", "Duplicate retry stage records");
       }
-      if (stage.status === "running") {
-        throw new OutcomeError(
-          "UNKNOWN",
-          "A stage has no durable terminal outcome",
-          {
-            stageId: stage.stageId,
-          },
+      if (
+        stage.status === "running" &&
+        !(
+          stage.stageId === environment.AGENT_PIPELINE_WORKER_RUN_ID &&
+          String(root) ===
+            (environment.AGENT_PIPELINE_EPIC ??
+              environment.AGENT_PIPELINE_ISSUE) &&
+          stage.role === environment.AGENT_PIPELINE_ROLE &&
+          stage.actor === (await adapter.currentActor())
+        )
+      ) {
+        // Claim provenance is checked by canonical config digest, not base SHA.
+        claims ??= resolveClaimState(
+          comments,
+          root,
+          config,
+          "",
+          configDigest(config),
+          options.now ?? new Date(),
         );
+        if (!abandonedStage(stage, claims)) {
+          throw new OutcomeError(
+            "UNKNOWN",
+            "A stage has no durable terminal outcome",
+            {
+              stageId: stage.stageId,
+            },
+          );
+        }
+        stages.set(stage.stageId, {
+          ...stage,
+          status: "machinery-failed",
+        });
+        continue;
       }
       stages.set(stage.stageId, stage);
     }
@@ -166,7 +221,7 @@ export async function readRetryBudget(
           comments: await adapter.listIssueComments(child),
         });
     }
-    const prs = cached.pullRequests ?? (await adapter.listPullRequests("all"));
+    const prs = options.pullRequests ?? (await adapter.listPullRequests("all"));
     for (const pr of prs) {
       if (!config.roles.builders.includes(pr.author)) continue;
       const build = decodeArtifact(pr.body, "build-record");
@@ -318,6 +373,7 @@ export async function recordRetryStage(
   if (update.status === "running") {
     const budget = await readRetryBudget(adapter, update.issue, config, {
       comments,
+      now,
     });
     const stop = retryBudgetStop(budget);
     if (stop !== undefined)

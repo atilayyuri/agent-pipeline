@@ -13,6 +13,55 @@ import {
 
 const plugin = fileURLToPath(new URL("../", import.meta.url));
 
+test("validator accepts the read-only audit skills", () => {
+  const result = spawnSync(
+    process.execPath,
+    [path.join(plugin, "scripts/validate-plugin.mjs")],
+    { encoding: "utf8", env: { PATH: process.env.PATH } },
+  );
+  assert.equal(result.status, 0, result.stderr);
+});
+
+for (const skill of ["test-audit", "architecture-audit", "deslop-comments"]) {
+  for (const [label, tools] of [
+    ...["Edit", "Write", "MultiEdit", "NotebookEdit", "Write(**)"].map(
+      (tool) => [tool, `allowed-tools: Bash Read Grep Glob ${tool}\n`],
+    ),
+    ["Write in a YAML list", "allowed-tools:\n  - Bash\n  - Read\n  - Write\n"],
+  ]) {
+    test(`validator rejects ${skill} allowing ${label}`, async () => {
+      const directory = await mkdtemp(
+        path.join(os.tmpdir(), "pipeline-read-only-skill-"),
+      );
+      try {
+        const copy = path.join(directory, "plugin");
+        await cp(plugin, copy, { recursive: true });
+        const file = path.join(copy, "skills", skill, "SKILL.md");
+        const source = await readFile(file, "utf8");
+        assert.match(source, /allowed-tools: Bash Read Grep Glob\n/);
+        await writeFile(
+          file,
+          source.replace("allowed-tools: Bash Read Grep Glob\n", tools),
+        );
+        const result = spawnSync(
+          process.execPath,
+          [path.join(copy, "scripts/validate-plugin.mjs")],
+          { encoding: "utf8", env: { PATH: process.env.PATH } },
+        );
+        assert.equal(result.status, 1, result.stdout);
+        assert.ok(
+          result.stderr.includes(
+            `skills/${skill}/SKILL.md: read-only skills must not allow`,
+          ),
+          result.stderr,
+        );
+      } finally {
+        await rm(directory, { recursive: true });
+      }
+    });
+  }
+}
+
 test("builder command documentation exactly matches the Bash policy", async () => {
   const brief = await readFile(path.join(plugin, "agents/builder.md"), "utf8");
   const section = brief.match(
@@ -58,6 +107,43 @@ test("builder uses only its contract and repository files for implementation fac
     /If the issue contract lacks a fact the change needs, stop and name the missing fact/,
   );
   assert.match(brief, /Do not run unlisted commands as context probes\./);
+});
+
+test("builder fails closed on older CLIs without CI diagnostics support", async () => {
+  const brief = await readFile(path.join(plugin, "agents/builder.md"), "utf8");
+  assert.match(
+    brief,
+    /Use the supervisor's CI output or `data\.ciFindings` when supplied\./,
+  );
+  assert.match(
+    brief,
+    /If both are missing, do not infer `empty`: read the build command inventory with `agent-pipeline build prepare --help` before attempting a separate CI read\./,
+  );
+  assert.equal(
+    evaluatePipelineArguments(["build", "prepare", "--help"], "builder", {})
+      .allowed,
+    true,
+  );
+  assert.match(
+    brief,
+    /Invoke `build ci-findings` only if help advertises it and the supervisor's stage allowlist permits it\./,
+  );
+  assert.match(
+    brief,
+    /If either condition is unmet, report `CI findings unreadable: installed CLI or stage permissions do not support CI diagnostics`/,
+  );
+  assert.match(
+    brief,
+    /On a CI `build-repair` stage, stop for an operator to align the CLI and plugin; do not spend a no-change verification run or push without diagnostics\./,
+  );
+  assert.match(
+    brief,
+    /A review-only repair may continue with its trusted review findings, explicitly reporting unavailable CI diagnostics\./,
+  );
+  assert.match(
+    brief,
+    /Never use `gh` or another GitHub read as a fallback, and any nonzero CLI outcome still stops the stage\./,
+  );
 });
 
 test("builder permits only bounded, diagnosed commit-scope and verification repair loops", async () => {

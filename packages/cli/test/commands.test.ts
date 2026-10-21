@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { ESLint } from "eslint";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { createServer } from "node:net";
@@ -24,6 +25,7 @@ import {
 import {
   configDigest,
   configToYaml,
+  createDefaultConfig,
   type PipelineConfig,
 } from "../src/config.js";
 import { resolveClaimState } from "../src/claims.js";
@@ -59,6 +61,18 @@ afterEach(async () => {
 });
 
 describe("repository ignore rules", () => {
+  it("ignores interrupted test workspaces during linting without excluding CLI sources", async () => {
+    const eslint = new ESLint();
+    expect(
+      await eslint.isPathIgnored(
+        path.resolve("test/.work/interrupted/src/resumed.ts"),
+      ),
+    ).toBe(true);
+    expect(await eslint.isPathIgnored(path.resolve("src/commands.ts"))).toBe(
+      false,
+    );
+  });
+
   it("keeps interrupted test workspaces out of Git status", async () => {
     const directory = await workspace("interrupted-workspace");
     try {
@@ -592,6 +606,7 @@ describe("shipping against the current base", () => {
       rules?: unknown[];
       rulesResponse?: ReturnType<typeof result>;
       config?: PipelineConfig;
+      queued?: boolean;
     } = {},
   ) {
     const root = await workspace("ship-current-base");
@@ -600,6 +615,26 @@ describe("shipping against the current base", () => {
     const liveBase = options.liveBase ?? advancedBase;
     const runner = new RoutingRunner(async (request) => {
       const joined = request.args?.join(" ");
+      if (
+        options.queued === false &&
+        request.args?.[1] === "graphql" &&
+        request.args.some((argument) => argument.includes("mergeQueueEntry"))
+      ) {
+        return result(
+          JSON.stringify({
+            data: { repository: { pullRequest: { mergeQueueEntry: null } } },
+          }),
+        );
+      }
+      if (
+        joined ===
+        "api --paginate --slurp repos/owner/repo/pulls?state=all&per_page=100"
+      )
+        return result(
+          JSON.stringify([
+            [prJson(encodeArtifact("build-record", built.build))],
+          ]),
+        );
       if (joined === "api repos/owner/repo/commits/main")
         return result(JSON.stringify({ sha: liveBase }));
       if (joined === comparePath(liveBase))
@@ -616,6 +651,98 @@ describe("shipping against the current base", () => {
     });
     return { ...built, runner, root };
   }
+
+  it.each([false, true])(
+    "routes a green PR behind main to builder sync with a current verdict: %s",
+    async (hasVerdict) => {
+      const f = await fixture({ queued: false });
+      if (!hasVerdict) f.comments.splice(2, 1);
+      const routed = await executeCommand(
+        ["operate", "next-state", "--pr", "7"],
+        { cwd: f.root, runner: f.runner },
+      );
+      expect(routed).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: {
+          next: "builder",
+          stop: null,
+          blocked: {
+            code: "STALE",
+            data: { sha: headSha, baseSha: advancedBase },
+          },
+        },
+      });
+      expect(routed).toHaveProperty(
+        "data.reason",
+        expect.stringContaining("build sync"),
+      );
+      expect(
+        f.runner.requests.some((request) =>
+          request.args?.some((argument) => argument.includes("/check-runs")),
+        ),
+      ).toBe(false);
+    },
+  );
+
+  it.each([false, true])(
+    "preserves effective merge-queue routing with a current verdict: %s",
+    async (hasVerdict) => {
+      const f = await fixture({
+        queued: false,
+        rules: [{ type: "merge_queue" }, checksRule],
+      });
+      if (!hasVerdict) f.comments.splice(2, 1);
+      expect(
+        await executeCommand(["operate", "next-state", "--pr", "7"], {
+          cwd: f.root,
+          runner: f.runner,
+        }),
+      ).toMatchObject({
+        ok: true,
+        data: { next: hasVerdict ? "shipper" : "reviewer", stop: null },
+      });
+    },
+  );
+
+  it("routes builder sync if the base advances after the initial freshness check", async () => {
+    const f = await fixture({
+      queued: false,
+      liveBase: baseSha,
+      mergeBase: baseSha,
+    });
+    f.comments.splice(2, 1);
+    let baseReads = 0;
+    const runner = new RoutingRunner(async (request) => {
+      const joined = request.args?.join(" ");
+      if (joined === "api repos/owner/repo/commits/main") {
+        baseReads += 1;
+        return result(
+          JSON.stringify({ sha: baseReads === 1 ? baseSha : advancedBase }),
+        );
+      }
+      if (joined === comparePath(advancedBase))
+        return result(JSON.stringify({ merge_base_commit: { sha: baseSha } }));
+      return await f.runner.run(request);
+    });
+    const routed = await executeCommand(
+      ["operate", "next-state", "--pr", "7"],
+      { cwd: f.root, runner },
+    );
+    expect(routed).toMatchObject({
+      ok: true,
+      data: {
+        next: "builder",
+        stop: null,
+        blocked: { code: "STALE", data: { baseSha: advancedBase } },
+      },
+    });
+    expect(routed).toHaveProperty(
+      "data.reason",
+      expect.stringContaining("build sync"),
+    );
+    expect(baseReads).toBe(2);
+  });
 
   it.each([baseSha, advancedBase])(
     "refuses green CI and review when live base %s is not an ancestor, even with a recorded PR base",
@@ -874,13 +1001,207 @@ describe("repository doctor base enforcement", () => {
   );
 });
 
+describe("status alias setup inspection", () => {
+  it.each([
+    "lifecycle:\n  statusAliases: null\n",
+    "lifecycle:\n  statusAliases: { ready: unknown }\n",
+    "lifecycle:\n  statusAliases: { ready: ready-for-agent }\n",
+    "aliases: &aliases { ready: ready-for-agent }\nlifecycle:\n  statusAliases: *aliases\n",
+    "mapping: &mapping { statusAliases: { ready: ready-for-agent } }\nlifecycle: *mapping\n",
+  ])(
+    "onboard inspect reports an invalid existing adapter with lifecycle %j",
+    async (lifecycleYaml) => {
+      const root = await workspace("onboard-invalid-adapter");
+      directories.push(root);
+      await writeFile(
+        path.join(root, ".agent-pipeline.yml"),
+        `${configToYaml(policyConfig()).replace("schemaVersion: 1", "schemaVersion: 2")}\n${lifecycleYaml}`,
+      );
+      const runner = new RoutingRunner((request) => {
+        const joined = request.args?.join(" ");
+        if (joined === "rev-parse --show-toplevel") return result(root);
+        if (joined === "remote get-url origin")
+          return result("https://github.com/owner/repo.git");
+        if (joined === "branch --show-current") return result("main");
+        if (joined === "status --porcelain=v1 --untracked-files=all")
+          return result();
+        throw new Error(`Unexpected request: ${request.command} ${joined}`);
+      });
+      await expect(
+        executeCommand(["onboard", "inspect"], { cwd: root, runner }),
+      ).rejects.toMatchObject({ outcome: { code: "CONFIG_INVALID" } });
+    },
+  );
+
+  it.each([
+    ["no lifecycle", ""],
+    ["empty lifecycle", "lifecycle: {}\n"],
+    ["invalid lifecycle without aliases", "lifecycle: false\n"],
+    ["empty aliases", "lifecycle:\n  statusAliases: {}\n"],
+    [
+      "empty aliases through a YAML reference",
+      "empty: &empty {}\nlifecycle:\n  statusAliases: *empty\n",
+    ],
+    [
+      "empty lifecycle through a YAML reference",
+      "empty: &empty {}\nlifecycle: *empty\n",
+    ],
+    ["malformed YAML without aliases", "project: [unfinished\n"],
+  ])(
+    "onboard inspect keeps its default proposal for an invalid adapter with %s",
+    async (_name, lifecycleYaml) => {
+      const root = await workspace("onboard-no-aliases");
+      directories.push(root);
+      await writeFile(
+        path.join(root, ".agent-pipeline.yml"),
+        `${configToYaml(policyConfig()).replace("schemaVersion: 1", "schemaVersion: 2")}\n${lifecycleYaml}`,
+      );
+      const runner = new RoutingRunner((request) => {
+        const joined = request.args?.join(" ");
+        if (joined === "rev-parse --show-toplevel") return result(root);
+        if (joined === "remote get-url origin")
+          return result("https://github.com/owner/repo.git");
+        if (joined === "branch --show-current") return result("main");
+        if (joined === "status --porcelain=v1 --untracked-files=all")
+          return result();
+        throw new Error(`Unexpected request: ${request.command} ${joined}`);
+      });
+      const outcome = await executeCommand(["onboard", "inspect"], {
+        cwd: root,
+        runner,
+      });
+      expect(outcome).toMatchObject({
+        ok: true,
+        code: "OK",
+      });
+      expect(outcome.data).toHaveProperty(
+        "proposedConfig",
+        createDefaultConfig(path.basename(root), "owner/repo"),
+      );
+      expect(outcome.data).not.toHaveProperty("statusLabels");
+      expect(outcome.data).toHaveProperty("proposedAgents");
+    },
+  );
+
+  it.each([
+    "    ready: unknown\n",
+    "    ready-for-agent: parked\n",
+    "    Ready-For-Agent: parked\n",
+    "    Ready: ready-for-agent\n    ready: parked\n",
+    "    ready: parked\n    READY: ready-for-agent\n",
+    "    first: parked\n    second: parked\n",
+    "    busy: building\n",
+  ])("config validate refuses invalid aliases: %j", async (aliases) => {
+    const root = await workspace("invalid-status-alias");
+    directories.push(root);
+    await writeFile(
+      path.join(root, ".agent-pipeline.yml"),
+      `${configToYaml(policyConfig())}\nlifecycle:\n  statusAliases:\n${aliases}`,
+    );
+    await expect(
+      executeCommand(["config", "validate"], {
+        cwd: root,
+        runner: new RoutingRunner(() => {
+          throw new Error("Validation must not use GitHub");
+        }),
+      }),
+    ).rejects.toMatchObject({ outcome: { code: "CONFIG_INVALID" } });
+  });
+
+  it.each([
+    ["onboard", "inspect"],
+    ["repository", "doctor"],
+  ])(
+    "reports aliased labels without proposing canonical replacements through %j",
+    async (...argv) => {
+      const root = await workspace("status-alias-setup");
+      directories.push(root);
+      const config = policyConfig({
+        lifecycle: {
+          statusAliases: { ready: "ready-for-agent", blocked: "parked" },
+        },
+      });
+      await writeFile(
+        path.join(root, ".agent-pipeline.yml"),
+        configToYaml(config),
+      );
+      const runner = new RoutingRunner((request) => {
+        const policy = policyRoute(request, config);
+        if (policy !== undefined) return policy;
+        const joined = request.args?.join(" ");
+        if (
+          joined === "auth status" ||
+          joined === "status --porcelain=v1 --untracked-files=all"
+        )
+          return result();
+        if (joined === "rev-parse --show-toplevel") return result(root);
+        if (joined === "branch --show-current") return result("main");
+        if (
+          joined ===
+          "api --paginate --slurp repos/owner/repo/labels?per_page=100"
+        )
+          return result(
+            JSON.stringify([
+              [{ name: "status:ready" }],
+              [{ name: "status:blocked" }],
+            ]),
+          );
+        if (joined === "api repos/owner/repo/branches/main/protection")
+          return result("{}");
+        if (joined === "api repos/owner/repo/rulesets?includes_parents=true")
+          return result("[]");
+        if (
+          joined ===
+          "api --paginate --slurp repos/owner/repo/rules/branches/main?per_page=100"
+        )
+          return result("[[]]");
+        if (
+          joined === "api repos/owner/repo/contents/.github/CODEOWNERS?ref=main"
+        )
+          return result("", 1, "gh: Not Found (HTTP 404)");
+        throw new Error(`Unexpected request: ${request.command} ${joined}`);
+      });
+      const outcome = await executeCommand(argv, { cwd: root, runner });
+      expect(outcome.data).toMatchObject({
+        statusLabels: {
+          present: ["status:ready", "status:blocked"],
+          missing: [
+            "status:needs-triage",
+            "status:ready-for-human",
+            "status:claimed",
+            "status:planned",
+            "status:building",
+            "status:review",
+            "status:repair",
+            "status:ci-healing",
+            "status:ready-to-ship",
+            "status:merge-queued",
+            "status:merged",
+          ],
+        },
+      });
+      if (argv[0] === "onboard") {
+        expect(outcome.data).toMatchObject({
+          proposedConfig: { lifecycle: config.lifecycle },
+        });
+      }
+      await expect(
+        executeCommand(["config", "validate"], { cwd: root, runner }),
+      ).resolves.toMatchObject({ code: "OK" });
+    },
+  );
+});
+
 describe("builder repair findings", () => {
-  async function repairFixture(overrides: Partial<PipelineConfig> = {}) {
+  async function repairFixture(
+    overrides: Partial<PipelineConfig> = {},
+    label = "status:repair",
+  ) {
     const root = await workspace("builder-repair");
     directories.push(root);
     const config = policyConfig(overrides);
     const fixture = shipRunner(config, "builder", [], undefined, undefined, {
-      label: "status:repair",
+      label,
     });
     const options: {
       commentsResponse?: ReturnType<typeof result>;
@@ -888,6 +1209,10 @@ describe("builder repair findings", () => {
       prBody?: string;
       localSha?: string;
       diverged?: boolean;
+      ciResponse?: ReturnType<typeof result>;
+      ciJobsResponse?: ReturnType<typeof result>;
+      ciLogResponse?: ReturnType<typeof result>;
+      ciRunStatus?: string;
     } = {};
     let prReads = 0;
     const runner = new RoutingRunner(async (request) => {
@@ -910,10 +1235,29 @@ describe("builder repair findings", () => {
           return result();
         if (joined === "rev-parse --absolute-git-dir")
           return result(path.join(root, ".git"));
+        if (joined === "rev-parse --show-toplevel") return result(root);
+        if (args[0] === "fetch") return result();
+        if (joined === `rev-parse --verify ${baseSha}^{commit}`)
+          return result(baseSha);
         if (joined === "rev-parse HEAD")
           return result(options.localSha ?? headSha);
         if (joined === "branch --show-current") return result("feature");
       }
+      if (request.command === "gh" && joined === "api user")
+        return result(JSON.stringify({ login: "builder", id: 25 }));
+      if (args.includes("--log-failed") && options.ciLogResponse !== undefined)
+        return options.ciLogResponse;
+      if (
+        joined.includes("/actions/runs/55/attempts/1/jobs?") &&
+        options.ciJobsResponse !== undefined
+      )
+        return options.ciJobsResponse;
+      if (
+        joined ===
+          `api --paginate --slurp repos/owner/repo/commits/${headSha}/check-runs?per_page=100` &&
+        options.ciResponse !== undefined
+      )
+        return options.ciResponse;
       if (
         joined ===
           "api --paginate --slurp repos/owner/repo/issues/7/comments?per_page=100" &&
@@ -922,6 +1266,21 @@ describe("builder repair findings", () => {
         return options.commentsResponse;
       }
       const response = await fixture.runner.run(request);
+      if (
+        args[0] === "run" &&
+        args[1] === "view" &&
+        args.includes("--json") &&
+        options.ciRunStatus !== undefined
+      ) {
+        const run = JSON.parse(response.stdout) as Record<string, unknown>;
+        return result(
+          JSON.stringify({
+            ...run,
+            status: options.ciRunStatus,
+            conclusion: null,
+          }),
+        );
+      }
       if (joined === "api repos/owner/repo/pulls/7") {
         prReads += 1;
         const pull = JSON.parse(response.stdout) as Record<string, unknown>;
@@ -937,17 +1296,36 @@ describe("builder repair findings", () => {
       runner,
       clock: { now: () => new Date("2026-08-19T09:59:59.000Z") },
     };
-    const prepare = () =>
+    const build = (action: "prepare" | "sync") =>
       executeCommand(
         [
           "build",
-          "prepare",
+          action,
           "--issue",
           "9",
           "--pr",
           "7",
           "--lane-nonce",
           "11111111-1111-4111-8111-111111111111",
+        ],
+        environment,
+      );
+    const ciFindings = (
+      sha = headSha,
+      laneNonce = "11111111-1111-4111-8111-111111111111",
+    ) =>
+      executeCommand(
+        [
+          "build",
+          "ci-findings",
+          "--issue",
+          "9",
+          "--pr",
+          "7",
+          "--lane-nonce",
+          laneNonce,
+          "--sha",
+          sha,
         ],
         environment,
       );
@@ -971,8 +1349,152 @@ describe("builder repair findings", () => {
         environment,
       );
     };
-    return { ...fixture, options, config, prepare, write };
+    return {
+      ...fixture,
+      options,
+      config,
+      prepare: () => build("prepare"),
+      sync: () => build("sync"),
+      write,
+      ciFindings,
+      requests: runner.requests,
+    };
   }
+
+  it.each(["status:planned", "status:scheduled"])(
+    "prepares and synchronizes a builder from %s with a configured planned alias",
+    async (label) => {
+      const f = await repairFixture(
+        { lifecycle: { statusAliases: { scheduled: "planned" } } },
+        label,
+      );
+      expect(await f.prepare()).toMatchObject({ ok: true, code: "OK" });
+      expect(await f.sync()).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: { sha: headSha, idempotent: true },
+      });
+    },
+  );
+
+  it.each(["present", "empty", "unreadable"] as const)(
+    "reads %s CI through the claimed builder CLI at the exact PR head",
+    async (state) => {
+      const f = await repairFixture();
+      f.options.ciResponse = result(
+        JSON.stringify([
+          {
+            check_runs:
+              state === "empty"
+                ? []
+                : [
+                    {
+                      id: 91,
+                      name: "Validate",
+                      status: "completed",
+                      conclusion: "failure",
+                      details_url:
+                        "https://github.com/owner/repo/actions/runs/55/job/91",
+                    },
+                  ],
+          },
+        ]),
+      );
+      f.options.ciJobsResponse = result(
+        JSON.stringify([
+          {
+            jobs: [
+              {
+                id: 91,
+                run_id: 55,
+                head_sha: headSha,
+                name: "Validate",
+                steps: [
+                  {
+                    number: 2,
+                    name: "pnpm validate",
+                    status: "completed",
+                    conclusion: "failure",
+                  },
+                ],
+              },
+            ],
+          },
+        ]),
+      );
+      f.options.ciLogResponse =
+        state === "unreadable"
+          ? result("", 1, "gh: Not Found (HTTP 404)")
+          : result(
+              "Validate\tpnpm validate\tunsupported CLI command handoff claim",
+            );
+      expect(await f.ciFindings()).toMatchObject({
+        ok: true,
+        data: {
+          issue: 9,
+          pr: 7,
+          sha: headSha,
+          ciFindings: { state, sha: headSha },
+        },
+      });
+    },
+  );
+
+  it("reads CI before synchronization without adopting or mutating local commits", async () => {
+    const f = await repairFixture();
+    f.options.diverged = true;
+    f.options.localSha = "e".repeat(40);
+    expect(await f.ciFindings()).toMatchObject({
+      ok: true,
+      data: { ciFindings: { state: "empty" } },
+    });
+    expect(
+      f.requests.filter(
+        (request) =>
+          request.command === "git" &&
+          ["fetch", "merge", "merge-base", "cat-file"].includes(
+            request.args?.[0] ?? "",
+          ),
+      ),
+    ).toEqual([]);
+  });
+
+  it.each([
+    { sha: "invalid", code: "INVALID_INPUT" },
+    { sha: "f".repeat(40), code: "STALE" },
+  ] as const)(
+    "rejects a nonmatching CI target: $code",
+    async ({ sha, code }) => {
+      const f = await repairFixture();
+      await expect(f.ciFindings(sha)).rejects.toMatchObject({
+        outcome: { code },
+      });
+    },
+  );
+
+  it("stops the CI read when the PR moves during collection", async () => {
+    const f = await repairFixture();
+    f.options.moveHeadAtRead = 3;
+    await expect(f.ciFindings()).rejects.toMatchObject({
+      outcome: { code: "STALE" },
+    });
+  });
+
+  it("rejects CI reads outside the claimed issue's PR", async () => {
+    const f = await repairFixture();
+    const build = decodeArtifact(f.comments[0]!.body, "build-record")!;
+    f.options.prBody = encodeArtifact("build-record", { ...build, issue: 10 });
+    await expect(f.ciFindings()).rejects.toMatchObject({
+      outcome: { code: "BLOCKED" },
+    });
+  });
+
+  it("requires the unique live builder claim for a CI read", async () => {
+    const f = await repairFixture();
+    await expect(
+      f.ciFindings(headSha, "99999999-9999-4999-8999-999999999999"),
+    ).rejects.toMatchObject({ outcome: { code: "UNAUTHORIZED" } });
+  });
 
   it("returns the latest current trusted verdict per namespace with untrusted summaries", async () => {
     const f = await repairFixture();
@@ -1007,6 +1529,7 @@ describe("builder repair findings", () => {
         sha: f.options.localSha,
         setup: { state: "not-configured" },
         untrustedContract: { title: "Original issue" },
+        ciFindings: { state: "empty", sha: headSha, failures: [] },
         repair: {
           pr: 7,
           publishedHeadSha: headSha,
@@ -1055,6 +1578,82 @@ describe("builder repair findings", () => {
       },
     });
   });
+
+  it("passes unreadable CI through preparation instead of claiming no failures", async () => {
+    const f = await repairFixture();
+    f.options.ciResponse = result("", 1, "gh: Forbidden (HTTP 403)");
+    expect(await f.prepare()).toMatchObject({
+      ok: true,
+      data: {
+        ciFindings: {
+          state: "unreadable",
+          sha: headSha,
+          reason: "UNAUTHORIZED: GitHub CLI request failed",
+          failures: [],
+        },
+      },
+    });
+  });
+
+  it.each(["prepare", "ciFindings"] as const)(
+    "keeps %s available when a failed check's sibling jobs are still running",
+    async (command) => {
+      const f = await repairFixture();
+      f.options.ciRunStatus = "in_progress";
+      f.options.ciResponse = result(
+        JSON.stringify([
+          {
+            check_runs: [
+              {
+                id: 91,
+                name: "Validate",
+                status: "completed",
+                conclusion: "failure",
+                details_url:
+                  "https://github.com/owner/repo/actions/runs/55/job/91",
+              },
+              {
+                id: 92,
+                name: "Sibling job",
+                status: "in_progress",
+                conclusion: null,
+                details_url:
+                  "https://github.com/owner/repo/actions/runs/55/job/92",
+              },
+            ],
+          },
+        ]),
+      );
+      const outcome = await f[command]();
+      expect(outcome).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: {
+          ciFindings: {
+            state: "unreadable",
+            sha: headSha,
+            failures: [
+              {
+                id: 91,
+                name: "Validate",
+                runId: 55,
+                state: "unreadable",
+                reason:
+                  "GITHUB_FAILURE: CI workflow is not completed; failing step logs are not yet available",
+              },
+            ],
+          },
+        },
+      });
+      if (command === "prepare")
+        expect(outcome).toMatchObject({
+          data: { reviewVerdicts: [{ verdict: "approve" }] },
+        });
+      expect(
+        f.requests.some((request) => request.args?.includes("--log-failed")),
+      ).toBe(false);
+    },
+  );
 
   it("names operator recovery instead of adopting a non-descendant repair head", async () => {
     const f = await repairFixture();
@@ -1803,12 +2402,14 @@ describe("compact claim lifecycle commands", () => {
   const commentListRequest =
     "api --paginate --slurp repos/owner/repo/issues/9/comments?per_page=100";
 
-  async function fixture() {
+  async function fixture(
+    config = policyConfig(),
+    initialLabels = ["status:ready-for-agent"],
+  ) {
     const root = await workspace("compact-claims");
     directories.push(root);
-    const config = policyConfig();
     let time = Date.parse("2026-08-19T10:00:00.000Z");
-    let labels = ["status:ready-for-agent"];
+    let labels = initialLabels;
     const comments: Array<{
       id: number;
       body: string;
@@ -1932,11 +2533,46 @@ describe("compact claim lifecycle commands", () => {
       state,
       addRelease,
       run,
+      labels: () => labels,
       advance: (seconds: number) => {
         time += seconds * 1_000;
       },
     };
   }
+
+  it("claims an aliased ready issue and releases back to exactly the aliased label", async () => {
+    const f = await fixture(
+      policyConfig({
+        lifecycle: { statusAliases: { ready: "ready-for-agent" } },
+      }),
+      ["type:bug", "status:ready"],
+    );
+    await expect(f.run("acquire")).resolves.toMatchObject({ ok: true });
+    expect(f.labels()).toEqual(["type:bug", "status:claimed"]);
+    f.advance(1);
+    await expect(f.run("release")).resolves.toMatchObject({ ok: true });
+    expect(f.labels()).toEqual(["type:bug", "status:ready"]);
+    await expect(f.run("release")).resolves.toMatchObject({
+      data: { idempotent: true },
+    });
+    expect(f.labels()).toEqual(["type:bug", "status:ready"]);
+  });
+
+  it("refuses to claim an alias combined with its canonical label", async () => {
+    const f = await fixture(
+      policyConfig({
+        lifecycle: { statusAliases: { ready: "ready-for-agent" } },
+      }),
+      ["status:ready", "status:ready-for-agent"],
+    );
+    await expect(f.run("acquire")).rejects.toMatchObject({
+      outcome: { code: "MALFORMED" },
+    });
+    expect(f.comments).toEqual([]);
+    expect(
+      f.runner.requests.some((request) => request.args?.includes("PUT")),
+    ).toBe(false);
+  });
 
   it("bounds repeated runs to three readable comments per run, independent of heartbeat count", async () => {
     const f = await fixture();
@@ -3048,6 +3684,8 @@ describe("trusted evidence policy", () => {
   it.each([
     { label: "status:ready-for-human" },
     { label: "status:parked" },
+    { label: "status:blocked" },
+    { label: "status:decision" },
     { state: "closed" },
   ])(
     "blocks PR routing and merging for an inactive linked issue: %j",
@@ -3055,7 +3693,11 @@ describe("trusted evidence policy", () => {
       const cwd = await workspace("paused-pr");
       directories.push(cwd);
       const { runner } = shipRunner(
-        policyConfig(),
+        policyConfig({
+          lifecycle: {
+            statusAliases: { blocked: "parked", decision: "ready-for-human" },
+          },
+        }),
         "shipper",
         [],
         undefined,

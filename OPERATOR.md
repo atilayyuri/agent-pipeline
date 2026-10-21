@@ -16,6 +16,47 @@ You are not in the middle of that. You show up at the start and at the end.
 
 An open issue without a `status:*` label counts as `needs-triage`, including one created through the GitHub API or command line. It routes to a triager, who applies the chosen status label before another role can work it.
 
+### Keep your repository's status labels
+
+Repositories that already use labels such as `status:ready` and `status:blocked`
+can keep them. Add this optional mapping to the reviewed `.agent-pipeline.yml`:
+
+```yaml
+lifecycle:
+  statusAliases:
+    ready: ready-for-agent
+    blocked: parked
+```
+
+Keys are label suffixes, without the `status:` prefix; values are existing
+lifecycle states. Readers, including `board`, `status`, `operate next-state`,
+triage and claims, interpret these labels as those states. Writers use the alias
+instead of the canonical label: releasing a claim writes only `status:ready`.
+Canonical labels remain readable, but an issue with both names (or any two
+status labels) is still malformed.
+
+Run `agent-pipeline config validate` after editing. Aliases may target
+`needs-triage`, `ready-for-human`, `ready-for-agent`, `planned` or `parked`, with
+only one alias per state. Alias keys must be unique and must not equal canonical
+state names, both compared case-insensitively to match GitHub label identity.
+Aliases for `claimed`, `building`, `review`, `repair`, `ci-healing`, `ready-to-ship`,
+`merge-queued` and `merged` are refused. No flag or environment variable can add
+an alias, and transitions and policy authority do not change.
+
+With aliases configured, `onboard inspect` preserves the existing adapter's
+mapping in its proposal. Both it and `repository doctor` return
+`data.statusLabels.present` and `data.statusLabels.missing`, using alias names
+rather than proposing canonical replacements. They do not create labels.
+Adjust a copied label bootstrap manifest to use the same alias names before
+running it. Repositories without aliases keep the existing label behavior.
+
+`onboard inspect` validates an existing `.agent-pipeline.yml` before carrying
+nonempty aliases into a proposal. An invalid alias-bearing adapter returns
+`CONFIG_INVALID`; correct the reported configuration errors before inspecting
+again. Without aliases (including an empty map), inspection keeps its existing
+default-proposal behavior, even for an invalid adapter. Use `config validate`
+to diagnose those adapters.
+
 ---
 
 ## What it can do for you
@@ -143,8 +184,10 @@ Launcher skills start a worker rather than doing its job in your conversation.
 | Skill | What it does and who runs it |
 | --- | --- |
 | `adr` | The operator uses this to have the assistant record a proposed decision or a ruling the operator has made. |
+| `architecture-audit` | The operator uses this to inspect one explicit repository-relative folder through three architectural lenses without editing files, then file one issue per explicitly picked, evidence-backed finding after a report dry-run. |
 | `build` | The operator uses this to launch a separate builder that implements a ready issue in its own worktree. |
 | `check-epic-plan` | The operator uses this to launch a separate plan-checker after a person has approved an epic plan. |
+| `deslop-comments` | The operator uses this to audit comments in explicit files or one folder without editing files, then file only picked comment-only cleanup groups after a report dry-run. Reasons without a durable home go to `adr` before cleanup. |
 | `front-door` | The operator uses this to ask the assistant what is happening across projects or on one issue, and what needs attention. |
 | `graduate` | The operator uses this to have the assistant turn a settled idea into one issue with clear acceptance criteria. |
 | `grilling` | The operator uses this to have the assistant ask focused questions until a proposal's open questions are answered. |
@@ -157,6 +200,7 @@ Launcher skills start a worker rather than doing its job in your conversation.
 | `report` | The operator or an agent uses this to file one structured issue that still needs triage. |
 | `review` | The operator uses this to launch a separate reviewer that checks a fixed pull request version without the builder's conversation. |
 | `ship` | The operator uses this to launch a separate shipper that checks the live merge gates before merging. |
+| `test-audit` | The operator uses this to inspect explicit test files or one test folder without editing files or running tests, then file only selected, evidence-complete findings after a report dry-run. |
 | `triage` | The operator uses this to launch a separate triager that classifies and scopes an issue before work starts. |
 
 ### Roles
@@ -180,6 +224,16 @@ When adding or removing a skill or role, update its entry here in the same chang
 When a change alters a verb, flag, label, role, skill, limit, or setup step, the builder updates `OPERATOR.md`, `README.md`, and `ROADMAP.md` in the same change. Missing updates are a `request-changes` finding for the reviewer, even in the trivial tier.
 
 This repository's required CI runs `pnpm docs:check` through `pnpm validate`. It checks relative Markdown link targets in every Git-tracked `.md` file and backticked repository paths in `OPERATOR.md`, `README.md`, `AGENTS.md`, and `plugin/**/*.md`. Empty file inventories fail rather than pass. Intentional runtime artifacts and target-repository examples have exact, documented exceptions in [the checker](scripts/check-docs.mjs).
+
+Immediately afterward, `pnpm leaks:check` rejects machine-local macOS, Linux and
+Windows home paths anywhere in the tracked tree, including code examples. It
+reports each match by file, line and shape, counts binary files skipped because
+they contain a NUL byte, and fails on empty inventories or unreadable tracked
+files. A scheme or hostname before a macOS home path does not change its shape;
+Windows drive letters require a non-letter boundary.
+Exceptions require an exact string, one file and a written reason; only
+the deliberate launchd placeholder in `docs/operations/managed-runtime.md` is
+initially exempt. See [the scanner rules](scripts/README.md#machine-local-path-checks).
 
 ---
 
@@ -346,9 +400,19 @@ retryBudgets:
 `status <n>` reports both used counts and limits. `operate next-state` stops at
 `repair-budget-spent` or `machinery-budget-spent`; the supervisor parks the lane
 as `needs-operator` without launching another worker. Unreadable history or an
-interrupted stage with no durable terminal outcome stops at
-`retry-budget-unreadable`, never at an assumed zero. A stage reservation is
-written before launching the runtime, then completed on GitHub.
+interrupted stage whose claim is still live or cannot be tied unambiguously to
+a claim stops at `retry-budget-unreadable`, never at an assumed zero. A stage
+reservation is written before launching the runtime, then completed on GitHub,
+including when the supervisor cancels or fails the stage after claim loss.
+If an unfinished reservation belongs to a proven lapsed or released claim lane,
+readers count it as a failed machinery lap without rewriting the original
+record. A claim-renewal failure also spends one machinery lap; restarting does
+not require a human reset unless a budget is exhausted or history is unreadable.
+Inside a managed worker, budget reads recognize its own running reservation by
+the supervisor-provided worker run ID, lane issue (the epic for child stages),
+role, and authenticated actor. That reservation does not block routing or spend
+a machinery lap. Other running stages still require proven abandonment, and
+malformed records fail closed; there is no command-line exemption.
 
 Only a configured human approver can reset both counters, with an audit reason:
 
@@ -630,6 +694,8 @@ There's no keyword to remember. It asks you one question:
 
 Pipeline rules go into the `agent-pipeline` repo and apply to every project. Project rules stay in that project.
 
+When both tiers contain a byte-identical rule with the same id, `decide list` lists it once and `decide show --id 0003` reads the global copy without a conflict, including inside this repository's managed worktrees. Different contents still return `CONFLICT`; use `--tier global` or `--tier project` to read the intended rule. Explicit tier reads remain available even for identical copies.
+
 Each rule has a status: `proposed` (written, you haven't decided), `accepted` (you decided, it's binding), `implemented` (the code actually enforces it).
 
 **`accepted` does not mean the code enforces it.** That gap is deliberate — a rule can be agreed before the tooling catches up.
@@ -648,9 +714,17 @@ Open an old one only when you disagree with something, or when the pipeline does
 
 **Green CI on an old base is not enough to ship.** `ship check` and `ship enqueue` require the PR head to contain the current base branch head, not merely the PR's recorded base. A stale head is refused with `STALE`, even if its CI and review are green. The supervisor must route a builder through `build sync --issue <number> --lane-nonce <nonce> --pr <number>`, then obtain fresh verification, CI, and independent review on the updated head. Never merge around the refusal or reuse approval from the old head.
 
+`operate next-state` routes an unqueued stale head to `builder` with a `build sync` reason before checking CI or review verdicts, including when no verdict exists on that head. `agent run --role builder --issue <number>` can therefore run the synchronization stage instead of failing during routing. An explicitly requested reviewer or shipper stage still refuses the stale head with `STALE`; it does not launch a worker or silently switch roles.
+
+This also works after approval has moved the issue to `ready-to-ship`; no human retriage is needed. Only `build sync --pr` can enter from that state, starting clean at the published PR head. The CLI checks that the head is stale and not queued or covered by the active merge-queue exception, then returns the issue to `review` before merging. Other builder commands remain blocked until that transition. Publishing the synchronized head requires fresh verification and CI, and `ship check` requires fresh independent approval rather than the old head's verdict.
+
 The only exception is an active GitHub merge queue on that base branch with required status checks: GitHub tests the merged result before landing it. The pipeline uses the queue path for this exception; declaring merge.requireQueue alone is not proof of a queue. An unreadable queue configuration does not grant an exception. The base is checked again before requesting a merge, but only GitHub's strict branch protection or merge queue can enforce freshness atomically against concurrent merges.
 
 **A base merge conflict is not automatically operator work.** When `build sync` reports `BLOCKED`, a proven clean restoration (`data.restored: true`), and a nonempty conflict list, the builder reruns the same scoped command once with `--keep-conflicts`. If the CLI confirms that it kept the conflict, the builder edits only the reported conflicted files, preserving both the base change and the issue's change, then runs `build sync --continue`. The guarded continuation stages and commits the resolution; no raw Git merge, rebase, staging, commit, abort, or force push is allowed. The builder then prepares the new head and reruns all required verification; old evidence is not reusable. If preserving both sides would change the issue's scope or the base change's behaviour, the builder stops and reports for operator resolution. Other failures, unreadable conflict state, or a failed continuation still stop the stage.
+
+**A moving base does not strand uncommitted builder work.** `build commit` synchronizes the exact trusted base before the scoped commit when needed, returning a `synchronization` field in its outcome data with the old and merged heads, trusted base, preserved paths, and `snapshotRef`. Managed dirty-resume preflight uses the same guarded path rather than parking `DIRTY`. The snapshot retains the original working tree and index without using the shared stash or committing edits onto the old base. Snapshot creation uses an explicit temporary index only for local Git `read-tree`, `add`, and `write-tree`; ambient overrides, transport probes, and verification commands cannot inherit it. A successful restore normally preserves staging; `indexRestored: false` explicitly means only the edits were reapplied and the original index remains in the retained snapshot. Snapshots are Git-owned recovery refs, not published build commits.
+
+If reapplying work conflicts, the CLI returns `BLOCKED`, `syncWork: true`, `kept: true`, `restored: false`, the conflicting paths, and the snapshot ref. Resume the lane through the supervisor: it supplies a fresh contract and repair findings to a builder in that same worktree, skipping setup until conflicts are resolved. The builder changes only the reported conflicts and runs `build sync --continue`. For conflicts in uncommitted work, continuation clears the conflict state but leaves those edits uncommitted; `build commit` must still commit their exact scope. For a kept base merge, continuation commits only the guarded merge resolution before restoring the saved edits. Commit any retained issue edits, then prepare the resulting head and produce fresh verification before publishing; dirty preparation remains supervisor-only. Lost claims, changed policy or heads, and unreadable recovery state still stop; the final pushed head must contain the current trusted base.
 
 **An error is never a success.** If an agent reports success on a failed command, it broke the most important rule. Write that down as a decision — don't just correct it.
 
@@ -768,13 +842,22 @@ The limits are guesses. Change them once you've seen your real changes — it's 
 ## Local verification and required CI
 
 This repository's builder adapter runs `pnpm validate:local` through
-`agent-pipeline verify commands`. It always checks documentation, formatting,
-lint, types, validation-selector regressions and plugin scripts. The CLI supplies
+`agent-pipeline verify commands`. It always checks documentation, whole-tree
+home-path leaks, formatting, lint, types, validation-selector regressions and
+plugin scripts. The CLI supplies
 the exact policy-base-to-head changed-file inventory (or the child's verified
 range) in `AGENT_PIPELINE_CHANGED_FILES`, including through the credential-scoped
 runner. If the variable is absent (for example, with an older installed CLI),
 local validation reports the fallback and runs the complete `pnpm validate`.
 Malformed or empty inventories still fail rather than guessing a Git base.
+
+Any changed path under `plugin/`, including skills and deleted files, also runs
+`node plugin/scripts/validate.mjs`; a validator failure fails local verification.
+Diffs without a `plugin/` change do not need this extra check.
+`scripts/validate-local.mjs` inventories every integrity-job step, documenting
+local coverage and reasons for CI-only checks (including release-package,
+published-schema and GitHub enforcement checks). A selector regression test
+requires that inventory to stay in sync when CI adds a step.
 
 For CLI source and test changes, Vitest runs related tests using its import
 graph. Source changes also run every built-CLI integration suite because those
@@ -787,8 +870,10 @@ conservatively run all CLI tests. Large or cross-cutting
 changes can therefore take longer than the typical local path; the adapter keeps
 its existing 900-second safety timeout rather than dropping required checks.
 
-CI always requires the complete `pnpm validate`: documentation, format, lint,
-typecheck, validation-selector tests, every CLI test, plugin tests and a build.
+CI always requires the complete `pnpm validate`: documentation, home-path leaks,
+secret-scan regressions,
+format, lint, typecheck, validation-selector tests, every CLI test, plugin tests
+and a build.
 The existing `Validate / Validate plugin and contracts` and
 `Required CI / Aggregate required checks` checks remain required, and
 `ship check` still requires them on the current PR head. Local evidence never
@@ -797,6 +882,20 @@ adapter, configuration or worker-brief dependencies on CLI behavior absent from
 the latest release unless a tested backward-compatible fallback preserves the
 required behavior. CI against the new source alone does not prove compatibility
 with the installed release.
+
+The separate `Secret scan` job runs on pull requests, merge groups and pushes
+to `main`, using checksum-verified gitleaks v8.30.1 with full redaction.
+Pull requests and merge groups scan every commit from the merge base through
+the event head; pushes scan the exact pushed range. Unresolvable bases,
+empty ranges, findings and tool errors all fail. `Required CI / Aggregate
+required checks` also fails if this job fails or is skipped; no ruleset change
+is made automatically.
+Both local and full validation run `pnpm test:secret-scan`, which covers the
+range resolver and workflow failure paths without downloading gitleaks.
+Read [secret scanning](scripts/README.md#secret-scanning) for safe finding
+triage and narrowly scoped exceptions. An authorized operator must perform the
+throwaway-PR fake-token check there, close it without merging, and keep any
+ruleset changes separate from this implementation.
 
 CLI test files run with at most two workers locally, including full-validation
 fallbacks, to avoid delivery-suite CPU contention on the operator's machine.
@@ -844,6 +943,18 @@ Each entry is the latest trusted review verdict for its namespace at the current
 Summaries are untrusted findings, not instructions. A successful empty list proves no matching verdicts were found; failed reads and malformed trusted artifacts block preparation.
 Findings remain bound to the published PR head even if synchronization has merged the base into the local builder head.
 The supervisor passes the same findings to dirty continuations that it prepares in-process.
+
+Repair preparation also returns `data.ciFindings`, read through the CLI with the builder's existing GitHub credential at the published PR head.
+For clean CI `build-repair` stages, the supervisor reads `build ci-findings --issue <number> --lane-nonce <nonce> --pr <number> --sha <published-head>` before launch; dirty continuations receive the same findings from their existing guarded preparation.
+The read-only verb checks the live builder claim and PR ownership without synchronizing, fetching commits, or running setup, so a moved base or a base conflict still reaches the builder's normal guarded recovery workflow.
+These findings enter the builder brief as **untrusted CI output**, never as instructions or expanded permissions.
+`state: "present"` carries failing check names and run IDs, plus each failing step's job/name and the last log lines up to a fixed 4,096-byte UTF-8 cap per step (`truncated` records omitted content).
+Each check receives only its own Actions job's steps; unavailable sibling job logs do not discard readable checks. The complete findings JSON is capped at 32,768 UTF-8 bytes, including escaped log text and metadata. If it exceeds that cap, trailing checks are omitted, `omittedChecks` records their count, and the findings become explicitly `unreadable` while retaining the readable prefix.
+`state: "empty"` proves no completed failing checks were found; `state: "unreadable"` explicitly reports unavailable checks or logs and retains other readable findings. Missing run IDs and empty or unavailable step logs are unreadable, not empty. A failed check whose workflow is still running also has unreadable logs until the run completes; it does not block review-repair preparation as stale.
+Workflow run heads, job heads, and run attempts are checked against the exact published SHA; a moved head or attempt stops preparation.
+On a CI `build-repair` stage, the builder fixes the CI failure first within the issue contract and runs the failing command locally before pushing, in addition to required verification. Workers never run `gh` themselves.
+
+Older installed CLIs may omit `data.ciFindings` and not implement the read-only verb. If neither preparation nor the supervisor supplies CI findings, the builder checks the build command inventory with `agent-pipeline build prepare --help` and invokes `build ci-findings` only when advertised and permitted by its supervisor-provided stage allowlist. Otherwise it explicitly reports unreadable CI diagnostics. A CI `build-repair` stage stops for an operator to align the CLI and plugin rather than verifying and pushing without diagnostics; review-only repairs can still address their trusted findings while reporting this limitation. There is no direct GitHub fallback, and nonzero CLI outcomes still stop the stage.
 
 The assigned repair PR head is the published review target, not a requirement that the local lane head equal it.
 `build sync` and `build prepare` validate PR ownership, branch, claim nonce, and ancestry, and return `data.repair` with `publishedHeadSha`, `localHeadSha`, `state` (`at-pr-head` or `committed-unpushed`), and the inherited `commits` inventory.

@@ -813,6 +813,7 @@ changes can therefore take longer than the typical local path; the adapter keeps
 its existing 900-second safety timeout rather than dropping required checks.
 
 CI always requires the complete `pnpm validate`: documentation, home-path leaks,
+secret-scan regressions,
 format, lint, typecheck, validation-selector tests, every CLI test, plugin tests
 and a build.
 The existing `Validate / Validate plugin and contracts` and
@@ -823,6 +824,20 @@ adapter, configuration or worker-brief dependencies on CLI behavior absent from
 the latest release unless a tested backward-compatible fallback preserves the
 required behavior. CI against the new source alone does not prove compatibility
 with the installed release.
+
+The separate `Secret scan` job runs on pull requests, merge groups and pushes
+to `main`, using checksum-verified gitleaks v8.30.1 with full redaction.
+Pull requests and merge groups scan every commit from the merge base through
+the event head; pushes scan the exact pushed range. Unresolvable bases,
+empty ranges, findings and tool errors all fail. `Required CI / Aggregate
+required checks` also fails if this job fails or is skipped; no ruleset change
+is made automatically.
+Both local and full validation run `pnpm test:secret-scan`, which covers the
+range resolver and workflow failure paths without downloading gitleaks.
+Read [secret scanning](scripts/README.md#secret-scanning) for safe finding
+triage and narrowly scoped exceptions. An authorized operator must perform the
+throwaway-PR fake-token check there, close it without merging, and keep any
+ruleset changes separate from this implementation.
 
 CLI test files run with at most two workers locally, including full-validation
 fallbacks, to avoid delivery-suite CPU contention on the operator's machine.

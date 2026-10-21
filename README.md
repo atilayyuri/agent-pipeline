@@ -389,8 +389,9 @@ lifecycle:
 
 This reviewed adapter option renames labels, not states or transitions. All
 readers accept the aliases, writers prefer them, and duplicate status labels
-remain malformed. `config validate` rejects canonical alias keys, duplicate
-targets, unknown states and aliases for pipeline-owned states. With aliases,
+remain malformed. `config validate` rejects canonical alias keys and duplicate
+alias keys case-insensitively, plus duplicate targets, unknown states and aliases
+for pipeline-owned states. With aliases,
 `onboard inspect` and `repository doctor` report the effective label inventory in
 `data.statusLabels.present` and `.missing`, without proposing canonical labels
 for aliased states. No aliases means unchanged label behavior. See

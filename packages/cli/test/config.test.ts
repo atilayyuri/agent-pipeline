@@ -64,6 +64,44 @@ describe("configuration", () => {
     }
   });
 
+  it("preserves the spelling of noncolliding mixed-case aliases", () => {
+    const statusAliases = { Ready: "ready-for-agent", Blocked: "parked" };
+    expect(
+      PipelineConfigSchema.parse({
+        ...testConfig(),
+        lifecycle: { statusAliases },
+      }).lifecycle?.statusAliases,
+    ).toEqual(statusAliases);
+  });
+
+  it.each([
+    { Ready: "ready-for-agent", ready: "parked" },
+    { ready: "parked", READY: "ready-for-agent" },
+  ])("rejects case-insensitive alias name collisions: %j", (statusAliases) => {
+    expect(() =>
+      PipelineConfigSchema.parse({
+        ...testConfig(),
+        lifecycle: { statusAliases },
+      }),
+    ).toThrow(/unique ignoring case/);
+  });
+
+  it("rejects case variants of every canonical alias name", () => {
+    for (const state of lifecycleStates) {
+      for (const alias of [
+        state.toUpperCase(),
+        state[0]!.toUpperCase() + state.slice(1),
+      ]) {
+        expect(() =>
+          PipelineConfigSchema.parse({
+            ...testConfig(),
+            lifecycle: { statusAliases: { [alias]: "parked" } },
+          }),
+        ).toThrow(/canonical lifecycle state/);
+      }
+    }
+  });
+
   it("accepts explicit reading sources with a default main ref and no implicit reading", () => {
     expect(testConfig()).not.toHaveProperty("readFirst");
     expect(testConfig()).not.toHaveProperty("externalSpecifications");

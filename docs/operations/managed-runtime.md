@@ -483,9 +483,9 @@ To rebuild such an issue on a fresh branch:
 `agent-pipeline sweep` reads every registered project, or only `--project OWNER/NAME`, and reports two kinds of stranded lane:
 
 - An in-flight or available lane whose latest claim lapsed and that has no live claim.
-- A parked lane whose latest `status:parked` label event is at least `sweep.parkedAfterDays` days old (default 7), or `--parked-days N` for one run.
+- A parked lane whose latest label event for `status:parked` or the configured parked alias is at least `sweep.parkedAfterDays` days old (default 7), or `--parked-days N` for one run.
 
-A parked lane with no `status:parked` label event is reported without `parkedSince` rather than treated as fresh.
+A parked lane with no label event for `status:parked` or the configured parked alias is reported without `parkedSince` rather than treated as fresh.
 The sweep reports and never acts: it does not merge, rerun, dispatch, relabel, or comment.
 
 Its only write is a local record of strandings it has announced.

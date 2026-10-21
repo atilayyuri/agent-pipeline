@@ -1073,6 +1073,9 @@ describe("status alias setup inspection", () => {
   it.each([
     "    ready: unknown\n",
     "    ready-for-agent: parked\n",
+    "    Ready-For-Agent: parked\n",
+    "    Ready: ready-for-agent\n    ready: parked\n",
+    "    ready: parked\n    READY: ready-for-agent\n",
     "    first: parked\n    second: parked\n",
     "    busy: building\n",
   ])("config validate refuses invalid aliases: %j", async (aliases) => {

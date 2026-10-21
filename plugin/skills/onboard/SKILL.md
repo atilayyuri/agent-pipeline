@@ -29,7 +29,8 @@ separately to diagnose them.
 
 `config validate` permits one alias per target among `needs-triage`,
 `ready-for-human`, `ready-for-agent`, `planned` and `parked`. It refuses canonical
-state names as keys, unknown targets, duplicate targets and aliases for
+state names and duplicate alias keys case-insensitively, unknown targets,
+duplicate targets and aliases for
 pipeline-owned states (`claimed`, `building`, `review`, `repair`, `ci-healing`,
 `ready-to-ship`, `merge-queued`, `merged`). No CLI flag or environment variable
 can supply aliases. Readers accept canonical names too, but two status labels

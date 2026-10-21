@@ -37,8 +37,9 @@ status labels) is still malformed.
 
 Run `agent-pipeline config validate` after editing. Aliases may target
 `needs-triage`, `ready-for-human`, `ready-for-agent`, `planned` or `parked`, with
-only one alias per state. Canonical state names cannot be alias keys, and aliases
-for `claimed`, `building`, `review`, `repair`, `ci-healing`, `ready-to-ship`,
+only one alias per state. Alias keys must be unique and must not equal canonical
+state names, both compared case-insensitively to match GitHub label identity.
+Aliases for `claimed`, `building`, `review`, `repair`, `ci-healing`, `ready-to-ship`,
 `merge-queued` and `merged` are refused. No flag or environment variable can add
 an alias, and transitions and policy authority do not change.
 

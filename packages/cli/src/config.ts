@@ -19,14 +19,27 @@ const statusAliasesSchema = z
         "Status alias must be a nonempty label suffix without surrounding whitespace or control characters",
       )
       .refine(
-        (suffix) => !(lifecycleStates as readonly string[]).includes(suffix),
+        (suffix) =>
+          !(lifecycleStates as readonly string[]).includes(
+            suffix.toLowerCase(),
+          ),
         "Status alias must not equal a canonical lifecycle state",
       ),
     z.enum(aliasableLifecycleStates),
   )
   .superRefine((aliases, refinement) => {
+    const names = new Set<string>();
     const targets = new Set<string>();
     for (const [alias, target] of Object.entries(aliases)) {
+      const name = alias.toLowerCase();
+      if (names.has(name)) {
+        refinement.addIssue({
+          code: "custom",
+          path: [alias],
+          message: "Status alias names must be unique ignoring case",
+        });
+      }
+      names.add(name);
       if (targets.has(target)) {
         refinement.addIssue({
           code: "custom",

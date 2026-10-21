@@ -315,5 +315,5 @@ test("managed epic lanes bind branch and range flags to the lane", () => {
 });
 
 test("policy case inventory remains complete", () => {
-  assert.equal(policyCases.length, 21);
+  assert.equal(policyCases.length, 23);
 });

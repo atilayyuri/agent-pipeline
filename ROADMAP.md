@@ -74,6 +74,7 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | #127 | Record AI credits per stage and enforce spend limits | GitHub-backed billed credits; warn at 80%, park at the repository cap (default 2,000), keep unknown costs incomplete, and configure Copilot builder/reviewer limits per repository. Separate usage artifacts preserve older CLIs' retry-history reads; spend checks require a spend-aware CLI. Retry budgets remain separate. |
 | #141 | Warn before a role token expires | Read-only, three-state GitHub token expiry in `repository doctor`; warn within 30 days, fail doctor for reported expired tokens, and log the same warnings at supervisor startup without blocking soon-to-expire credentials. Renewal is documented in `OPERATOR.md`. |
 | #150 | Recover repair builds that committed without pushing | Resume verified local descendants; distinguish `committed-unpushed` from delivery and name recovery for diverged heads. |
+| #185 | Run the plugin validator locally for every `plugin/` change | Preserve changed-file scoping, propagate validator failures, and test an inventory of local integrity-job coverage and CI-only reasons. |
 
 ---
 

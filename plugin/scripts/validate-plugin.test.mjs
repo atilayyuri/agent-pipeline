@@ -22,6 +22,47 @@ test("validator accepts the read-only audit skills", () => {
   assert.equal(result.status, 0, result.stderr);
 });
 
+for (const [verb, status] of [
+  ["claim", 0],
+  ["unknown", 1],
+]) {
+  test(`validator checks handoff command references: ${verb}`, async () => {
+    const directory = await mkdtemp(
+      path.join(os.tmpdir(), "pipeline-handoff-command-"),
+    );
+    try {
+      const copy = path.join(directory, "plugin");
+      await cp(plugin, copy, { recursive: true });
+      const file = path.join(copy, "skills/handoff/SKILL.md");
+      const source = await readFile(file, "utf8");
+      assert.match(source, /`agent-pipeline handoff claim --issue/);
+      await writeFile(
+        file,
+        source.replace(
+          "`agent-pipeline handoff claim --issue",
+          `\`agent-pipeline handoff ${verb} --issue`,
+        ),
+      );
+      const result = spawnSync(
+        process.execPath,
+        [path.join(copy, "scripts/validate.mjs")],
+        { encoding: "utf8", env: { PATH: process.env.PATH } },
+      );
+      assert.equal(result.status, status, result.stderr || result.stdout);
+      if (status !== 0) {
+        assert.ok(
+          result.stderr.includes(
+            `skills/handoff/SKILL.md: references unsupported CLI command handoff ${verb}`,
+          ),
+          result.stderr,
+        );
+      }
+    } finally {
+      await rm(directory, { recursive: true });
+    }
+  });
+}
+
 for (const skill of ["test-audit", "architecture-audit", "deslop-comments"]) {
   for (const [label, tools] of [
     ...["Edit", "Write", "MultiEdit", "NotebookEdit", "Write(**)"].map(

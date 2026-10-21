@@ -29,6 +29,7 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | — | Decision corpus, two tiers, writes refused to agents | ADR 0001, 0002 |
 | — | The rule that makes it accumulate: rule and record | ADR 0003 |
 | — | Operator skills: `grilling`, `graduate`, `adr`, `handoff` | ADR 0004 |
+| #167 | Read-only `test-audit` operator skill for explicitly scoped, evidence-backed test findings | No file edits or test runs; only operator-selected, ready batches are filed after a report dry-run. Plugin validation rejects editing tools for read-only skills. |
 | — | Renewable claims; a lapsed claim is a proven negative | ADR 0005 |
 | — | `board`: cross-project readout, unreachable ≠ empty | ADR 0006 amendment |
 | - | CLI supervisor replaces the prompt-driven orchestrator shell | ADR 0010 |

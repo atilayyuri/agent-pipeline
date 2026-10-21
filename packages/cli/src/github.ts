@@ -1455,7 +1455,10 @@ export class GitHubAdapter {
     if (run.headSha !== expectedSha)
       throw new OutcomeError("STALE", "CI workflow head does not match the PR");
     if (run.status !== "completed")
-      throw new OutcomeError("STALE", "CI workflow is no longer completed");
+      throw new OutcomeError(
+        "GITHUB_FAILURE",
+        "CI workflow is not completed; failing step logs are not yet available",
+      );
     const stepSchema = z.object({
       name: z.string().min(1),
       number: z.number().int().positive(),

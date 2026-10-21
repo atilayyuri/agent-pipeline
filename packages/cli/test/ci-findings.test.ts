@@ -55,7 +55,9 @@ function fixture(
     log?: string;
     jobs?: (typeof job)[];
     runHead?: string;
+    runStatus?: string;
     observedAttempt?: number;
+    observedStatus?: string;
   } = {},
 ) {
   let runReads = 0;
@@ -80,6 +82,10 @@ function fixture(
         JSON.stringify({
           ...run,
           headSha: options.runHead ?? headSha,
+          status:
+            runReads > 1
+              ? (options.observedStatus ?? options.runStatus ?? run.status)
+              : (options.runStatus ?? run.status),
           attempt:
             runReads > 1
               ? (options.observedAttempt ?? run.attempt)
@@ -245,11 +251,55 @@ describe("head-bound builder CI findings", () => {
     });
   });
 
+  it.each(["queued", "in_progress", "waiting"])(
+    "reports a failed check's logs as unreadable while its workflow is %s",
+    async (runStatus) => {
+      const { github, runner } = fixture({
+        runStatus,
+        checks: [
+          check,
+          {
+            ...check,
+            id: 2,
+            name: "Sibling job",
+            status: "in_progress",
+            conclusion: null,
+          },
+        ],
+      });
+      const findings = await readBuildCiFindings(github, headSha);
+      expect(findings).toEqual({
+        state: "unreadable",
+        sha: headSha,
+        reason: "Some failing checks or step logs could not be read",
+        failures: [
+          {
+            id: check.id,
+            name: check.name,
+            runId,
+            state: "unreadable",
+            reason:
+              "GITHUB_FAILURE: CI workflow is not completed; failing step logs are not yet available",
+          },
+        ],
+      });
+      expect(BuildCiFindingsSchema.safeParse(findings).success).toBe(true);
+      expect(runner.requests).toHaveLength(2);
+      expect(
+        runner.requests.some((request) =>
+          request.args?.includes("--log-failed"),
+        ),
+      ).toBe(false);
+    },
+  );
+
   it.each([
     { runHead: "b".repeat(40) },
+    { runHead: "b".repeat(40), runStatus: "in_progress" },
     { jobs: [{ ...job, head_sha: "b".repeat(40) }] },
     { jobs: [{ ...job, run_id: runId + 1 }] },
     { observedAttempt: 3 },
+    { observedStatus: "in_progress" },
   ])("stops instead of binding stale logs to the PR: %j", async (options) => {
     const { github } = fixture(options);
     await expect(readBuildCiFindings(github, headSha)).rejects.toMatchObject({

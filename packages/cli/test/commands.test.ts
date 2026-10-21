@@ -1004,6 +1004,7 @@ describe("builder repair findings", () => {
       ciResponse?: ReturnType<typeof result>;
       ciJobsResponse?: ReturnType<typeof result>;
       ciLogResponse?: ReturnType<typeof result>;
+      ciRunStatus?: string;
     } = {};
     let prReads = 0;
     const runner = new RoutingRunner(async (request) => {
@@ -1051,6 +1052,21 @@ describe("builder repair findings", () => {
         return options.commentsResponse;
       }
       const response = await fixture.runner.run(request);
+      if (
+        args[0] === "run" &&
+        args[1] === "view" &&
+        args.includes("--json") &&
+        options.ciRunStatus !== undefined
+      ) {
+        const run = JSON.parse(response.stdout) as Record<string, unknown>;
+        return result(
+          JSON.stringify({
+            ...run,
+            status: options.ciRunStatus,
+            conclusion: null,
+          }),
+        );
+      }
       if (joined === "api repos/owner/repo/pulls/7") {
         prReads += 1;
         const pull = JSON.parse(response.stdout) as Record<string, unknown>;
@@ -1347,6 +1363,66 @@ describe("builder repair findings", () => {
       },
     });
   });
+
+  it.each(["prepare", "ciFindings"] as const)(
+    "keeps %s available when a failed check's sibling jobs are still running",
+    async (command) => {
+      const f = await repairFixture();
+      f.options.ciRunStatus = "in_progress";
+      f.options.ciResponse = result(
+        JSON.stringify([
+          {
+            check_runs: [
+              {
+                id: 91,
+                name: "Validate",
+                status: "completed",
+                conclusion: "failure",
+                details_url:
+                  "https://github.com/owner/repo/actions/runs/55/job/91",
+              },
+              {
+                id: 92,
+                name: "Sibling job",
+                status: "in_progress",
+                conclusion: null,
+                details_url:
+                  "https://github.com/owner/repo/actions/runs/55/job/92",
+              },
+            ],
+          },
+        ]),
+      );
+      const outcome = await f[command]();
+      expect(outcome).toMatchObject({
+        ok: true,
+        code: "OK",
+        data: {
+          ciFindings: {
+            state: "unreadable",
+            sha: headSha,
+            failures: [
+              {
+                id: 91,
+                name: "Validate",
+                runId: 55,
+                state: "unreadable",
+                reason:
+                  "GITHUB_FAILURE: CI workflow is not completed; failing step logs are not yet available",
+              },
+            ],
+          },
+        },
+      });
+      if (command === "prepare")
+        expect(outcome).toMatchObject({
+          data: { reviewVerdicts: [{ verdict: "approve" }] },
+        });
+      expect(
+        f.requests.some((request) => request.args?.includes("--log-failed")),
+      ).toBe(false);
+    },
+  );
 
   it("names operator recovery instead of adopting a non-descendant repair head", async () => {
     const f = await repairFixture();

@@ -199,6 +199,8 @@ A repair worker may resume local commits that descend from the published PR head
 
 For CI `build-repair` stages, the supervisor includes untrusted CI findings in the builder brief. Read-only `build ci-findings --issue <number> --lane-nonce <nonce> --pr <number> --sha <published-head>` reads failing check names, run IDs, and failing-step log tails through the CLI using the builder's existing credential, without changing synchronization or conflict recovery. Repair `build prepare` also returns these findings. They are bound to the exact published PR head, and each step's excerpt is capped at 4,096 UTF-8 bytes. Findings distinguish `present`, proven `empty`, and explicitly `unreadable` states; unavailable logs never become an all-clear. Builders fix the CI failure first within the issue contract and run the failing command locally before pushing, without gaining new GitHub authority or running `gh`.
 
+A failed check's logs remain explicitly `unreadable` while sibling jobs keep its workflow running, without making review-repair preparation stale. With an older CLI, missing CI fields are not empty findings: builders check `agent-pipeline build --help` and use the CI verb only when advertised and allowed by the supervisor. Unsupported CI diagnostics stop a CI `build-repair` stage for an operator to align the CLI and plugin; review-only repairs may continue with trusted findings while reporting that limitation. Workers never fall back to direct GitHub access.
+
 Local validation uses the CLI's explicit changed-file inventory, preserved by
 credential-scoped verification. If an older installed CLI omits
 `AGENT_PIPELINE_CHANGED_FILES`, `pnpm validate:local` reports the fallback and runs

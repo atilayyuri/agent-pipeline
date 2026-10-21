@@ -1382,35 +1382,46 @@ async function runLane(
           const preflight = async (
             action: "sync" | "prepare",
             keepConflicts = false,
-          ) =>
-            await withManagedDirtyResumeScope(
-              {
-                action,
-                issue: scopeIssue,
-                laneNonce,
-                worktree,
-                role: "builder",
-                workerRunId,
-                stageDirectory,
-                signal,
-              },
-              async () =>
-                await dependencies.execute(
-                  [
-                    "build",
-                    action,
-                    "--issue",
-                    String(scopeIssue),
-                    "--lane-nonce",
-                    laneNonce,
-                    ...(route.pr === undefined
-                      ? []
-                      : ["--pr", String(route.pr)]),
-                    ...(keepConflicts ? ["--keep-conflicts"] : []),
-                  ],
-                  { cwd, role: "builder", signal },
-                ),
-            );
+          ) => {
+            try {
+              return await withManagedDirtyResumeScope(
+                {
+                  action,
+                  issue: scopeIssue,
+                  laneNonce,
+                  worktree,
+                  role: "builder",
+                  workerRunId,
+                  stageDirectory,
+                  signal,
+                },
+                async () =>
+                  await dependencies.execute(
+                    [
+                      "build",
+                      action,
+                      "--issue",
+                      String(scopeIssue),
+                      "--lane-nonce",
+                      laneNonce,
+                      ...(route.pr === undefined
+                        ? []
+                        : ["--pr", String(route.pr)]),
+                      ...(keepConflicts ? ["--keep-conflicts"] : []),
+                    ],
+                    { cwd, role: "builder", signal },
+                  ),
+              );
+            } catch (error) {
+              if (
+                action !== "sync" ||
+                !(error instanceof OutcomeError) ||
+                error.outcome.code !== "BLOCKED"
+              )
+                throw error;
+              return error.outcome;
+            }
+          };
           // Syncing would rewrite the earlier children's approved ranges.
           let conflictContext: unknown;
           if (route.epic === undefined) {

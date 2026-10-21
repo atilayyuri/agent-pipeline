@@ -1381,13 +1381,51 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
   );
 
   it.each([
-    { command: "git", args: ["write-tree"], githubAuth: false },
-    { command: "git", args: ["fetch", "origin"], githubAuth: true },
-    { command: "gh", args: ["api", "user"], githubAuth: true },
-    { command: "node", args: ["verification.js"], githubAuth: false },
+    {
+      command: "git",
+      args: ["read-tree", "HEAD"],
+      githubAuth: false,
+      indexAllowed: true,
+    },
+    {
+      command: "git",
+      args: ["add", "--all"],
+      githubAuth: false,
+      indexAllowed: true,
+    },
+    {
+      command: "git",
+      args: ["write-tree"],
+      githubAuth: false,
+      indexAllowed: true,
+    },
+    {
+      command: "git",
+      args: ["config", "--list"],
+      githubAuth: false,
+      indexAllowed: false,
+    },
+    {
+      command: "git",
+      args: ["fetch", "origin"],
+      githubAuth: true,
+      indexAllowed: false,
+    },
+    {
+      command: "gh",
+      args: ["api", "user"],
+      githubAuth: true,
+      indexAllowed: false,
+    },
+    {
+      command: "node",
+      args: ["verification.js"],
+      githubAuth: false,
+      indexAllowed: false,
+    },
   ])(
-    "forwards an explicit snapshot index only to local Git: $command $args",
-    async ({ command, args, githubAuth }) => {
+    "forwards an explicit snapshot index only to snapshot Git operations: $command $args",
+    async ({ command, args, githubAuth, indexAllowed }) => {
       const base = new FakeProcessRunner(
         command === "git" && githubAuth
           ? [result("", 1), result()]
@@ -1401,10 +1439,10 @@ if (args.join(' ') === 'auth token --hostname github.com --user personal') {
         command,
         args,
         githubAuth,
-        env: { ...environment, GIT_INDEX_FILE: index },
+        env: { GIT_INDEX_FILE: index },
       });
       expect(base.requests.at(-1)?.env?.GIT_INDEX_FILE).toBe(
-        command === "git" && !githubAuth ? index : undefined,
+        indexAllowed ? index : undefined,
       );
       if (githubAuth) {
         expect(base.requests[0]?.env?.GIT_INDEX_FILE).toBeUndefined();

@@ -202,6 +202,16 @@ test("repair response metadata is an API field, not a repository pointer", async
   );
 });
 
+test("CI findings metadata is an API field, not a repository pointer", async (t) => {
+  const root = fixture(t, { "README.md": "`data.ciFindings`" });
+  assert.equal((await checkDocumentation(root, ["README.md"])).pointers, 0);
+  writeFileSync(path.join(root, "README.md"), "`data.ciFindings.md`");
+  await assert.rejects(
+    checkDocumentation(root, ["README.md"]),
+    /pointer data\.ciFindings\.md does not exist/,
+  );
+});
+
 test("fails closed on zero Markdown files and zero pointer scope", async (t) => {
   const root = fixture(t, { "other.md": "# Other" });
   await assert.rejects(checkDocumentation(root, []), /zero .md files/);

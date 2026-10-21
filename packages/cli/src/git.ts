@@ -1,10 +1,51 @@
 import { OutcomeError } from "./outcome.js";
 import type { ProcessRunner } from "./process.js";
-import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  readFile,
+  readlink,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { isTransientGitHubFailure } from "./github.js";
 import { retryTransient } from "./transient-retry.js";
+import { z } from "zod";
+
+const syncPath = z
+  .string()
+  .min(1)
+  .refine(
+    (file) =>
+      !path.isAbsolute(file) &&
+      !/[\0\r\n\uFFFD]/.test(file) &&
+      !file
+        .split(/[\\/]/)
+        .some((segment) => ["", ".", "..", ".git"].includes(segment)),
+  );
+const syncWorkSchema = z.object({
+  version: z.literal(1),
+  issue: z.number().int().positive(),
+  laneNonce: z.string().uuid(),
+  branch: z.string().min(1),
+  beforeSha: z.string().regex(/^[0-9a-f]{40}$/),
+  baseSha: z.string().regex(/^[0-9a-f]{40}$/),
+  sha: z.string().regex(/^[0-9a-f]{40}$/),
+  snapshot: z.string().regex(/^[0-9a-f]{40}$/),
+  snapshotRef: z.string().regex(/^refs\/agent-pipeline\/sync\/[0-9a-f-]{36}$/),
+  paths: z.array(syncPath),
+  conflicts: z.array(syncPath),
+  protectedFingerprint: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .optional(),
+  phase: z.enum(["saved", "merge", "apply", "conflicted"]),
+});
+
+type SyncWork = z.infer<typeof syncWorkSchema>;
+export type SyncWorkScope = Pick<SyncWork, "issue" | "laneNonce">;
 
 export const RANGE_DIFF_FORMAT = "agent-pipeline-range-diff:v1\n";
 
@@ -521,6 +562,508 @@ export class GitAdapter {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
       throw error;
     }
+  }
+
+  private async syncWork(): Promise<SyncWork | undefined> {
+    const directory = await this.execute(["rev-parse", "--absolute-git-dir"]);
+    const text = await this.readOperationState(
+      directory,
+      "agent-pipeline-sync-work.json",
+    );
+    if (text === undefined) return undefined;
+    let value: unknown;
+    try {
+      value = JSON.parse(text);
+    } catch {
+      throw new OutcomeError(
+        "MALFORMED",
+        "Saved synchronization state is unreadable",
+      );
+    }
+    const parsed = syncWorkSchema.safeParse(value);
+    if (!parsed.success)
+      throw new OutcomeError(
+        "MALFORMED",
+        "Saved synchronization state is invalid",
+      );
+    return parsed.data;
+  }
+
+  private async writeSyncWork(work: SyncWork, create = false): Promise<void> {
+    if (!syncWorkSchema.safeParse(work).success)
+      throw new OutcomeError(
+        "BLOCKED",
+        "Builder synchronization cannot safely record these paths",
+      );
+    const directory = await this.execute(["rev-parse", "--absolute-git-dir"]);
+    await writeFile(
+      path.join(directory, "agent-pipeline-sync-work.json"),
+      `${JSON.stringify(work)}\n`,
+      { mode: 0o600, ...(create ? { flag: "wx" } : {}) },
+    );
+  }
+
+  private async clearSyncWork(): Promise<void> {
+    const directory = await this.execute(["rev-parse", "--absolute-git-dir"]);
+    await rm(path.join(directory, "agent-pipeline-sync-work.json"));
+  }
+
+  private async protectedWorkFingerprint(work: SyncWork): Promise<string> {
+    const hash = createHash("sha256");
+    const root = await this.root();
+    for (const file of work.paths.filter(
+      (file) => !work.conflicts.includes(file),
+    )) {
+      hash.update(`${file}\0`);
+      try {
+        const full = path.join(root, file);
+        const stat = await lstat(full);
+        hash.update(`${stat.mode}\0`);
+        if (stat.isSymbolicLink()) hash.update(await readlink(full));
+        else if (stat.isFile()) hash.update(await readFile(full));
+        else
+          throw new OutcomeError(
+            "BLOCKED",
+            "Cannot fingerprint a preserved builder path",
+            { path: file },
+          );
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        hash.update("absent");
+      }
+      hash.update("\0");
+    }
+    return hash.digest("hex");
+  }
+
+  syncConflict(work: SyncWork): OutcomeError {
+    return new OutcomeError(
+      "BLOCKED",
+      "Trusted-base synchronization kept conflicts and preserved builder work",
+      {
+        beforeSha: work.beforeSha,
+        baseSha: work.baseSha,
+        sha: work.sha,
+        branch: work.branch,
+        restored: false,
+        kept: true,
+        conflicts: work.conflicts,
+        preservedPaths: work.paths,
+        snapshot: work.snapshot,
+        snapshotRef: work.snapshotRef,
+        syncWork: true,
+        remedy:
+          "Resolve only the reported conflicts, then run `build sync --continue`; preserved edits still require build commit",
+      },
+    );
+  }
+
+  async pendingSyncWork(
+    baseSha: string,
+    expected: { sha: string; branch: string },
+    scope: SyncWorkScope,
+  ): Promise<SyncWork | undefined> {
+    const work = await this.syncWork();
+    if (work === undefined) return undefined;
+    if (
+      work.issue !== scope.issue ||
+      work.laneNonce !== scope.laneNonce ||
+      work.branch !== expected.branch ||
+      work.sha !== expected.sha ||
+      work.baseSha !== baseSha ||
+      (await this.execute(["rev-parse", "--verify", work.snapshotRef])) !==
+        work.snapshot
+    ) {
+      throw new OutcomeError(
+        "STALE",
+        "Saved synchronization no longer matches the owned lane and trusted base",
+        {
+          snapshotRef: work.snapshotRef,
+        },
+      );
+    }
+    if (work.phase === "conflicted") {
+      if (work.protectedFingerprint === undefined)
+        throw new OutcomeError(
+          "MALFORMED",
+          "Saved conflict state has no preserved-work fingerprint",
+        );
+      if (!(await this.isAncestor(baseSha, expected.sha)))
+        throw new OutcomeError(
+          "MOVED",
+          "Saved work is not on the trusted base",
+        );
+    }
+    if (
+      !["merge", "conflicted"].includes(work.phase) ||
+      work.conflicts.length === 0
+    ) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Interrupted synchronization requires inspection; the builder snapshot is retained",
+        {
+          phase: work.phase,
+          snapshotRef: work.snapshotRef,
+        },
+      );
+    }
+    return work;
+  }
+
+  async assertNoSyncWork(): Promise<void> {
+    const work = await this.syncWork();
+    if (work !== undefined)
+      throw new OutcomeError(
+        "BLOCKED",
+        "Saved synchronization must finish before other builder operations",
+        {
+          phase: work.phase,
+          snapshotRef: work.snapshotRef,
+        },
+      );
+  }
+
+  async hasSyncWork(): Promise<boolean> {
+    return (await this.syncWork()) !== undefined;
+  }
+
+  private async saveSyncWork(
+    baseSha: string,
+    expected: { sha: string; branch: string },
+    actor: { login: string; id: number },
+    scope: SyncWorkScope,
+  ): Promise<SyncWork> {
+    await this.assertNoOperation();
+    await this.assertNoSyncWork();
+    const fingerprint = await this.worktreeFingerprint();
+    const indexTree = await this.execute(["write-tree"]);
+    const directory = await this.execute(["rev-parse", "--absolute-git-dir"]);
+    const index = path.join(
+      directory,
+      `agent-pipeline-sync-index-${randomUUID()}`,
+    );
+    const withIndex = async (args: string[]) => {
+      const result = await this.runner.run({
+        command: "git",
+        args,
+        cwd: this.cwd,
+        env: { GIT_INDEX_FILE: index },
+        inheritEnv: ["PATH", "HOME", "LANG", "LC_ALL", "GIT_CONFIG_GLOBAL"],
+        timeoutMs: 60_000,
+      });
+      if (result.exitCode !== 0 || result.timedOut || result.signal !== null)
+        throw new OutcomeError(
+          "GIT_FAILURE",
+          "Could not snapshot builder work",
+          {
+            args,
+            exitCode: result.exitCode,
+            timedOut: result.timedOut,
+            stderr: result.stderr.trim(),
+          },
+        );
+      return result.stdout.trim();
+    };
+    let tree: string;
+    try {
+      await withIndex(["read-tree", indexTree]);
+      await withIndex(["add", "--all", "--", "."]);
+      tree = await withIndex(["write-tree"]);
+    } finally {
+      await rm(index, { force: true });
+    }
+    const identity = [
+      "-c",
+      `user.name=${actor.login}`,
+      "-c",
+      `user.email=${actor.id}+${actor.login}@users.noreply.github.com`,
+    ];
+    const indexed = await this.execute([
+      ...identity,
+      "commit-tree",
+      indexTree,
+      "-p",
+      expected.sha,
+      "-m",
+      "Saved builder index before trusted-base synchronization",
+    ]);
+    // A stash-shaped snapshot includes untracked files in its worktree tree,
+    // without touching the shared refs/stash or publishing builder edits.
+    const snapshot = await this.execute([
+      ...identity,
+      "commit-tree",
+      tree,
+      "-p",
+      expected.sha,
+      "-p",
+      indexed,
+      "-m",
+      "Saved builder work before trusted-base synchronization",
+    ]);
+    const snapshotRef = `refs/agent-pipeline/sync/${randomUUID()}`;
+    await this.execute(["update-ref", snapshotRef, snapshot, "0".repeat(40)]);
+    const work: SyncWork = {
+      version: 1,
+      ...scope,
+      ...expected,
+      beforeSha: expected.sha,
+      baseSha,
+      snapshot,
+      snapshotRef,
+      paths: await this.dirtyPaths(),
+      conflicts: [],
+      phase: "saved",
+    };
+    await this.writeSyncWork(work, true);
+    if (
+      (await this.worktreeFingerprint()) !== fingerprint ||
+      (await this.execute(["write-tree"])) !== indexTree ||
+      (await this.headSha()) !== expected.sha ||
+      (await this.branch()) !== expected.branch
+    )
+      throw new OutcomeError(
+        "STALE",
+        "Builder work changed while being saved",
+        { snapshotRef },
+      );
+    await this.execute(["read-tree", tree]);
+    await this.execute(["read-tree", "-u", "-m", tree, expected.sha]);
+    await this.assertClean();
+    return work;
+  }
+
+  private async restoreSyncWork(work: SyncWork, exact = false) {
+    if (exact) {
+      await this.assertClean();
+      await this.execute([
+        "read-tree",
+        "-u",
+        "-m",
+        work.beforeSha,
+        `${work.snapshot}^{tree}`,
+      ]);
+      await this.execute(["read-tree", `${work.snapshot}^2^{tree}`]);
+      await this.clearSyncWork();
+      return {
+        snapshotRef: work.snapshotRef,
+        preservedPaths: work.paths,
+        indexRestored: true,
+      };
+    }
+    work.phase = "apply";
+    await this.writeSyncWork(work);
+    const apply = async (index: boolean) =>
+      await this.runner.run({
+        command: "git",
+        args: ["stash", "apply", ...(index ? ["--index"] : []), work.snapshot],
+        cwd: this.cwd,
+        inheritEnv: ["PATH", "HOME", "LANG", "LC_ALL", "GIT_CONFIG_GLOBAL"],
+        timeoutMs: 60_000,
+      });
+    let result = await apply(true);
+    let indexRestored = true;
+    // --index can fail before applying anything when only the saved staging
+    // conflicts. Keep that index in the retained snapshot and restore the work.
+    if (
+      result.exitCode !== 0 &&
+      !result.timedOut &&
+      result.signal === null &&
+      (await this.isClean())
+    ) {
+      indexRestored = false;
+      result = await apply(false);
+    }
+    if (result.exitCode !== 0 || result.timedOut || result.signal !== null) {
+      const conflicts = (
+        await this.execute(["diff", "--name-only", "--diff-filter=U", "-z"])
+      )
+        .split("\0")
+        .filter(Boolean)
+        .sort();
+      if (!result.timedOut && result.signal === null && conflicts.length > 0) {
+        work.phase = "conflicted";
+        work.conflicts = conflicts;
+        work.paths = [
+          ...new Set([...work.paths, ...(await this.dirtyPaths())]),
+        ].sort();
+        work.protectedFingerprint = await this.protectedWorkFingerprint(work);
+        await this.writeSyncWork(work);
+        throw this.syncConflict(work);
+      }
+      throw new OutcomeError(
+        "BLOCKED",
+        "Saved builder work could not be restored; its snapshot is retained",
+        {
+          snapshotRef: work.snapshotRef,
+          exitCode: result.exitCode,
+          timedOut: result.timedOut,
+          stderr: result.stderr.trim(),
+        },
+      );
+    }
+    await this.clearSyncWork();
+    return {
+      snapshotRef: work.snapshotRef,
+      preservedPaths: work.paths,
+      indexRestored,
+    };
+  }
+
+  async synchronizeTrustedBase(
+    baseSha: string,
+    expected: { sha: string; branch: string },
+    actor: { login: string; id: number },
+    scope: SyncWorkScope,
+    keepConflicts = false,
+  ) {
+    const pending = await this.pendingSyncWork(baseSha, expected, scope);
+    if (pending !== undefined) throw this.syncConflict(pending);
+    if (await this.isClean())
+      return await this.mergeTrustedBase(
+        baseSha,
+        expected,
+        actor,
+        keepConflicts,
+      );
+    const work = await this.saveSyncWork(baseSha, expected, actor, scope);
+    let merged: { sha: string; idempotent: boolean };
+    try {
+      merged = await this.mergeTrustedBase(
+        baseSha,
+        expected,
+        actor,
+        keepConflicts,
+      );
+    } catch (error) {
+      if (!(error instanceof OutcomeError) || error.outcome.code !== "BLOCKED")
+        throw error;
+      const parsed = z
+        .object({
+          kept: z.boolean().optional(),
+          restored: z.boolean().optional(),
+          conflicts: z.array(z.string()).optional(),
+        })
+        .passthrough()
+        .safeParse(error.outcome.data);
+      if (!parsed.success) throw error;
+      const data = parsed.data;
+      if (
+        data.kept === true &&
+        data.conflicts !== undefined &&
+        data.conflicts.length > 0
+      ) {
+        work.phase = "merge";
+        work.conflicts = data.conflicts;
+        await this.writeSyncWork(work);
+        throw this.syncConflict(work);
+      }
+      if (data.restored === true) {
+        await this.restoreSyncWork(work, true);
+        throw new OutcomeError(
+          "BLOCKED",
+          "Base merge conflicted or failed; saved builder work is restored",
+          {
+            ...data,
+            snapshotRef: work.snapshotRef,
+            preservedPaths: work.paths,
+          },
+        );
+      }
+      throw error;
+    }
+    work.sha = merged.sha;
+    return { ...merged, ...(await this.restoreSyncWork(work)) };
+  }
+
+  async continueSyncWork(
+    baseSha: string,
+    expected: { sha: string; branch: string },
+    actor: { login: string; id: number },
+    scope: SyncWorkScope,
+  ) {
+    const work = await this.pendingSyncWork(baseSha, expected, scope);
+    if (work === undefined)
+      return await this.completeTrustedBaseMerge(baseSha, expected, actor);
+    if (work.phase === "merge") {
+      const merged = await this.completeTrustedBaseMerge(
+        baseSha,
+        expected,
+        actor,
+      );
+      work.sha = merged.sha;
+      return { ...merged, ...(await this.restoreSyncWork(work)) };
+    }
+    await this.assertNoOperation();
+    const unmerged = (
+      await this.execute(["diff", "--name-only", "--diff-filter=U", "-z"])
+    )
+      .split("\0")
+      .filter(Boolean);
+    if (unmerged.some((file) => !work.conflicts.includes(file)))
+      throw new OutcomeError(
+        "BLOCKED",
+        "Unmerged paths differ from the saved conflicts",
+        { unmerged },
+      );
+    const outside = (await this.dirtyPaths()).filter(
+      (file) => !work.paths.includes(file),
+    );
+    if (outside.length > 0)
+      throw new OutcomeError(
+        "BLOCKED",
+        "Conflict resolution may change only the preserved builder paths",
+        { outside },
+      );
+    if (
+      (await this.protectedWorkFingerprint(work)) !== work.protectedFingerprint
+    )
+      throw new OutcomeError(
+        "BLOCKED",
+        "Conflict resolution changed preserved non-conflicting builder work",
+      );
+    const root = await this.root();
+    for (const file of work.conflicts) {
+      try {
+        const full = path.join(root, file);
+        const stat = await lstat(full);
+        if (
+          stat.isFile() &&
+          /^(?:<{7}|>{7})(?: |$)/m.test(await readFile(full, "utf8"))
+        )
+          throw new OutcomeError(
+            "BLOCKED",
+            "Conflict markers remain in the conflicted paths",
+            { paths: [file] },
+          );
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+    await this.execute([
+      "--literal-pathspecs",
+      "add",
+      "--all",
+      "--",
+      ...work.conflicts,
+    ]);
+    const remaining = await this.execute([
+      "diff",
+      "--name-only",
+      "--diff-filter=U",
+      "-z",
+    ]);
+    if (remaining !== "")
+      throw new OutcomeError(
+        "BLOCKED",
+        "Unresolved builder synchronization conflicts remain",
+      );
+    await this.clearSyncWork();
+    return {
+      sha: work.sha,
+      resolved: work.conflicts,
+      preservedPaths: work.paths,
+      snapshotRef: work.snapshotRef,
+    };
   }
 
   async mergeTrustedBase(

@@ -1213,12 +1213,16 @@ async function runLane(
       const workerRole = route.next;
       const managedDirtyResume =
         workerRole === "builder" &&
-        (await git(
+        ((await git(
           dependencies,
           cwd,
           ["status", "--porcelain", "--untracked-files=all"],
           "builder",
-        )) !== "";
+        )) !== "" ||
+          (await new GitAdapter(
+            dependencies.gitRunner?.("builder") ?? dependencies.runner,
+            cwd,
+          ).hasSyncWork()));
       const beforeWorker = await readRoute(
         dependencies,
         issue,
@@ -1355,6 +1359,9 @@ async function runLane(
       let preparedIssueContract: { title: string; body: string } | undefined;
       let preparedReviewVerdicts: BuildReviewVerdict[] | undefined;
       let preparedCiFindings: BuildCiFindings | undefined;
+      let preparedSyncConflict:
+        | { conflicts: string[]; preservedPaths: string[]; snapshotRef: string }
+        | undefined;
       let dirtyContinuation:
         | {
             paths: string[];
@@ -1365,7 +1372,10 @@ async function runLane(
       try {
         if (managedDirtyResume) {
           const worktree = await realpath(cwd);
-          const preflight = async (action: "sync" | "prepare") =>
+          const preflight = async (
+            action: "sync" | "prepare",
+            keepConflicts = false,
+          ) =>
             await withManagedDirtyResumeScope(
               {
                 action,
@@ -1389,13 +1399,67 @@ async function runLane(
                     ...(route.pr === undefined
                       ? []
                       : ["--pr", String(route.pr)]),
+                    ...(keepConflicts ? ["--keep-conflicts"] : []),
                   ],
                   { cwd, role: "builder", signal },
                 ),
             );
           // Syncing would rewrite the earlier children's approved ranges.
-          if (route.epic === undefined) checked(await preflight("sync"));
-          const prepared = checked(await preflight("prepare"));
+          let conflictContext: unknown;
+          if (route.epic === undefined) {
+            let synchronized = await preflight("sync");
+            const restored = synchronized.data;
+            if (
+              !synchronized.ok &&
+              synchronized.code === "BLOCKED" &&
+              object(restored) &&
+              restored.restored === true &&
+              Array.isArray(restored.conflicts) &&
+              restored.conflicts.length > 0 &&
+              restored.conflicts.every(
+                (file) => typeof file === "string" && file !== "",
+              ) &&
+              typeof restored.snapshotRef === "string" &&
+              /^refs\/agent-pipeline\/sync\/[0-9a-f-]{36}$/.test(
+                restored.snapshotRef,
+              )
+            )
+              synchronized = await preflight("sync", true);
+            const data = synchronized.data;
+            if (
+              !synchronized.ok &&
+              synchronized.code === "BLOCKED" &&
+              object(data) &&
+              data.syncWork === true &&
+              data.issue === scopeIssue &&
+              data.kept === true &&
+              data.restored === false &&
+              Array.isArray(data.conflicts) &&
+              data.conflicts.length > 0 &&
+              data.conflicts.every(
+                (file) => typeof file === "string" && file !== "",
+              ) &&
+              Array.isArray(data.preservedPaths) &&
+              data.preservedPaths.every(
+                (file) => typeof file === "string" && file !== "",
+              ) &&
+              typeof data.snapshotRef === "string" &&
+              /^refs\/agent-pipeline\/sync\/[0-9a-f-]{36}$/.test(
+                data.snapshotRef,
+              )
+            ) {
+              preparedSyncConflict = {
+                conflicts: data.conflicts,
+                preservedPaths: data.preservedPaths,
+                snapshotRef: data.snapshotRef,
+              };
+              conflictContext = data;
+            } else checked(synchronized);
+          }
+          // Never run setup against unresolved conflicts. The guarded sync
+          // supplies the same freshly read contract and repair findings.
+          const prepared =
+            conflictContext ?? checked(await preflight("prepare"));
           if (
             !object(prepared) ||
             !object(prepared.untrustedContract) ||
@@ -1579,6 +1643,9 @@ async function runLane(
               ? {}
               : { preparedReviewVerdicts }),
             ...(preparedCiFindings === undefined ? {} : { preparedCiFindings }),
+            ...(preparedSyncConflict === undefined
+              ? {}
+              : { preparedSyncConflict }),
             ...(dirtyContinuation === undefined ? {} : { dirtyContinuation }),
           },
           dependencies,

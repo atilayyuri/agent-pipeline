@@ -764,6 +764,14 @@ runner. If the variable is absent (for example, with an older installed CLI),
 local validation reports the fallback and runs the complete `pnpm validate`.
 Malformed or empty inventories still fail rather than guessing a Git base.
 
+Any changed path under `plugin/`, including skills and deleted files, also runs
+`node plugin/scripts/validate.mjs`; a validator failure fails local verification.
+Diffs without a `plugin/` change do not need this extra check.
+`scripts/validate-local.mjs` inventories every integrity-job step, documenting
+local coverage and reasons for CI-only checks (including release-package,
+published-schema and GitHub enforcement checks). A selector regression test
+requires that inventory to stay in sync when CI adds a step.
+
 For CLI source and test changes, Vitest runs related tests using its import
 graph. Source changes also run every built-CLI integration suite because those
 tests load compiled code and fixtures dynamically. Changes limited to existing

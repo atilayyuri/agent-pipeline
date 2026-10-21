@@ -192,8 +192,12 @@ A repair worker may resume local commits that descend from the published PR head
 Local validation uses the CLI's explicit changed-file inventory, preserved by
 credential-scoped verification. If an older installed CLI omits
 `AGENT_PIPELINE_CHANGED_FILES`, `pnpm validate:local` reports the fallback and runs
-the complete `pnpm validate`; malformed or empty inventories still fail. Required
-CI always runs full validation. Local CLI tests use at most two workers to avoid
+the complete `pnpm validate`; malformed or empty inventories still fail. Any
+`plugin/` change also runs `node plugin/scripts/validate.mjs` locally and fails
+verification if the validator fails; other diffs omit this extra check.
+The local validator inventories integrity-job coverage and CI-only reasons,
+with a regression test that rejects unaccounted-for CI steps.
+Required CI always runs full validation. Local CLI tests use at most two workers to avoid
 delivery-suite contention, while CI retains up to six; fixture cleanup retries
 transient removal errors without suppressing exhausted failures.
 Reviewers flag adapter, configuration and worker-brief

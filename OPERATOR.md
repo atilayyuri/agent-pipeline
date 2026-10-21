@@ -157,6 +157,7 @@ Launcher skills start a worker rather than doing its job in your conversation.
 | `report` | The operator or an agent uses this to file one structured issue that still needs triage. |
 | `review` | The operator uses this to launch a separate reviewer that checks a fixed pull request version without the builder's conversation. |
 | `ship` | The operator uses this to launch a separate shipper that checks the live merge gates before merging. |
+| `test-audit` | The operator uses this to inspect explicit test files or one test folder without editing files or running tests, then file only selected, evidence-complete findings after a report dry-run. |
 | `triage` | The operator uses this to launch a separate triager that classifies and scopes an issue before work starts. |
 
 ### Roles

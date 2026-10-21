@@ -121,7 +121,7 @@ A failed review or deterministic code failure returns work to repair. An unknown
 
 ### The orchestrator's seat
 
-The stages above are run by role agents. Six more skills are run by the person steering them, and they are the operator's own working surface rather than part of the delivery chain.
+The stages above are run by role agents. Seven more skills are run by the person steering them, and they are the operator's own working surface rather than part of the delivery chain.
 
 | Skill | What you say | What it does |
 | --- | --- | --- |
@@ -131,6 +131,7 @@ The stages above are run by role agents. Six more skills are run by the person s
 | `handoff` | "let's get ready for compaction", "I'm running out of context" | Seals the session onto the issue so a fresh one resumes from the issue number alone. |
 | `test-audit` | "audit these tests", "find low-value tests" | Inspects explicit test files or one test folder without edits or test runs. Presents evidence and files only operator-selected, ready findings after a report dry-run. |
 | `architecture-audit` | "architecture audit", "audit this folder" | Inspects one explicit repository-relative folder through three architectural lenses without edits. Presents source-backed findings and files one issue per explicit operator pick after a report dry-run. |
+| `deslop-comments` | "deslop comments", "audit these comments", "clean up comments" | Audits comments in explicit files or one folder without edits. Uses CUT, COLLAPSE, REHOME, and KEEP verdicts; files only operator-picked comment-only cleanup groups after a report dry-run, with unhoused reasons routed to `adr` first. |
 
 The shape of a working session is **fog → `grilling` → `graduate` → issue → delegate → walk away**: heavily involved at the front, absent in the middle, present again only at release.
 
@@ -523,6 +524,7 @@ The operator's own skills are usually reached by saying what you want rather tha
 /agent-pipeline:handoff 123
 /agent-pipeline:test-audit <test files or one test folder>
 /agent-pipeline:architecture-audit <one repository-relative folder>
+/agent-pipeline:deslop-comments <files or one repository-relative folder>
 /agent-pipeline:orchestrate 12 34 56
 ```
 

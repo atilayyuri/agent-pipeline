@@ -1345,7 +1345,8 @@ async function runLane(
                 });
             }, renewalIntervalMs);
       const workerRecord = path.join(owned.directory, "worker.json");
-      const workerRunId = randomUUID();
+      // Budget readers identify the caller's reservation from the worker environment.
+      const workerRunId = activeStage.stageId;
       const laneNonce = metadata.nonce;
       let preparedIssueContract: { title: string; body: string } | undefined;
       let preparedReviewVerdicts: BuildReviewVerdict[] | undefined;

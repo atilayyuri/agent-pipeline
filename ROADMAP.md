@@ -65,6 +65,7 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | #127 | Record AI credits per stage and enforce repository spend caps | [PR #164](https://github.com/atilayyuri/agent-pipeline/pull/164) |
 | #141 | Warn before a role token expires | [PR #163](https://github.com/atilayyuri/agent-pipeline/pull/163) |
 | #150 | Recover repair builds that committed without pushing | [PR #162](https://github.com/atilayyuri/agent-pipeline/pull/162) |
+| #187 | Let managed workers read retry budgets during their own running stage without exempting foreign or malformed records | Supervisor-bound stage identity |
 
 ---
 

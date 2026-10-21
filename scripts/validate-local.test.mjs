@@ -1,11 +1,23 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync, readdirSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
-import { availableParallelism } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
 import ts from "typescript";
 import {
+  integrityCheckCoverage,
   parseChangedFiles,
   testPlan,
   validateLocal,
@@ -187,6 +199,154 @@ test("existing top-level documentation skips only CLI tests, not required static
       ["--test", "scripts/validate-local.test.mjs"],
       ["test:plugin"],
     ],
+  );
+});
+
+test("runs the plugin validator for any plugin change, including skills and deleted files", () => {
+  for (const file of [
+    "plugin/skills/handoff/SKILL.md",
+    "plugin/scripts/validate-plugin.mjs",
+    "plugin/.claude-plugin/plugin.json",
+    "plugin/deleted.md",
+  ]) {
+    const commands = [];
+    validateLocal(["OPERATOR.md", file], {
+      run: (argv) => commands.push(argv),
+    });
+    assert.equal(
+      commands.filter(
+        (argv) => argv.join(" ") === "node plugin/scripts/validate.mjs",
+      ).length,
+      1,
+      file,
+    );
+  }
+});
+
+test("does not require the plugin validator without a plugin/ change", () => {
+  for (const files of [
+    ["OPERATOR.md"],
+    [source],
+    [unit],
+    ["scripts/validate-local.mjs"],
+    ["plugin-other/skills/handoff/SKILL.md"],
+  ]) {
+    const commands = [];
+    validateLocal(files, {
+      run: (argv) => commands.push(argv),
+      plan: (files) => testPlan(files, options),
+    });
+    assert.ok(
+      commands.every((argv) => !argv.includes("plugin/scripts/validate.mjs")),
+    );
+  }
+});
+
+test("propagates plugin validator failures before running the selected CLI tests", () => {
+  const commands = [];
+  assert.throws(
+    () =>
+      validateLocal(["plugin/skills/handoff/SKILL.md"], {
+        run: (argv) => {
+          commands.push(argv);
+          if (argv.includes("plugin/scripts/validate.mjs")) {
+            throw new Error("unsupported CLI command handoff claim");
+          }
+        },
+      }),
+    /unsupported CLI command handoff claim/,
+  );
+  assert.deepEqual(commands.at(-1), ["node", "plugin/scripts/validate.mjs"]);
+  assert.ok(commands.every((argv) => argv.join(" ") !== "pnpm test"));
+});
+
+test("a failing plugin validator fails local verification without writing successful evidence", () => {
+  const root = realpathSync(
+    mkdtempSync(path.join(tmpdir(), "pipeline-validation-plugin-")),
+  );
+  try {
+    mkdirSync(path.join(root, "scripts"));
+    const script = path.join(root, "scripts", "validate-local.mjs");
+    copyFileSync(new URL("./validate-local.mjs", import.meta.url), script);
+    writeFileSync(path.join(root, "scripts/validate-local.test.mjs"), "");
+    const bin = path.join(root, "bin");
+    mkdirSync(bin);
+    const pnpm = path.join(bin, "pnpm");
+    writeFileSync(pnpm, `#!${process.execPath}\n`);
+    chmodSync(pnpm, 0o755);
+    mkdirSync(path.join(root, "plugin/scripts"), { recursive: true });
+    writeFileSync(
+      path.join(root, "plugin/scripts/validate.mjs"),
+      'console.error("unsupported CLI command handoff claim"); process.exitCode = 1;\n',
+    );
+    const result = spawnSync(process.execPath, [script], {
+      cwd: root,
+      env: {
+        ...process.env,
+        PATH: `${bin}${path.delimiter}${path.dirname(process.execPath)}`,
+        AGENT_PIPELINE_CHANGED_FILES: JSON.stringify([
+          "plugin/skills/handoff/SKILL.md",
+        ]),
+      },
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    if (result.error) throw result.error;
+    assert.notEqual(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    assert.match(result.stderr, /unsupported CLI command handoff claim/);
+    assert.match(
+      result.stderr,
+      /node plugin\/scripts\/validate\.mjs failed \(1\)/,
+    );
+    assert.throws(
+      () =>
+        readFileSync(
+          path.join(
+            root,
+            "packages/cli/test/.work/local-validation-timings.json",
+          ),
+        ),
+      { code: "ENOENT" },
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("accounts for every integrity-job step locally or with a CI-only reason", () => {
+  const workflow = parse(
+    readFileSync(
+      new URL(
+        "../.github/workflows/reusable-plugin-contract-integrity.yml",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const checkCoverage = (steps) => {
+    assert.deepEqual(
+      steps.map((step) => step.name).sort(),
+      Object.keys(integrityCheckCoverage).sort(),
+      "Update integrityCheckCoverage when the integrity workflow gains or changes a step",
+    );
+    for (const { name } of steps) {
+      const coverage = integrityCheckCoverage[name];
+      assert.ok(coverage.local || coverage.ciOnly, `${name}: missing coverage`);
+      for (const reason of Object.values(coverage)) {
+        assert.equal(typeof reason, "string");
+        assert.ok(reason.trim().length > 0, `${name}: missing explanation`);
+      }
+    }
+  };
+  const steps = workflow.jobs.validate.steps;
+  checkCoverage(steps);
+  assert.throws(
+    () =>
+      checkCoverage([
+        ...steps,
+        { name: "A new uncovered CI check", run: "node new-check.mjs" },
+      ]),
+    /Update integrityCheckCoverage/,
   );
 });
 

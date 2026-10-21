@@ -26,7 +26,11 @@ const skillNames = [
   "adr",
   "handoff",
   "orchestrate",
+  "test-audit",
+  "architecture-audit",
+  "deslop-comments",
 ];
+const readOnlySkills = ["test-audit", "architecture-audit", "deslop-comments"];
 const agentNames = [
   "orchestrator",
   "triager",
@@ -334,6 +338,13 @@ function validateSkill(name) {
     stringList(data["allowed-tools"]).length === 0
   ) {
     errors.push(`${path}: allowed-tools must be a nonempty string or list`);
+  }
+  if (readOnlySkills.includes(name)) {
+    for (const tool of stringList(data["allowed-tools"])) {
+      if (/^(?:Edit|Write|MultiEdit|NotebookEdit)(?:\(|$)/.test(tool)) {
+        errors.push(`${path}: read-only skills must not allow ${tool}`);
+      }
+    }
   }
   if (name === "review") {
     if (

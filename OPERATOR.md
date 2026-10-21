@@ -143,8 +143,10 @@ Launcher skills start a worker rather than doing its job in your conversation.
 | Skill | What it does and who runs it |
 | --- | --- |
 | `adr` | The operator uses this to have the assistant record a proposed decision or a ruling the operator has made. |
+| `architecture-audit` | The operator uses this to inspect one explicit repository-relative folder through three architectural lenses without editing files, then file one issue per explicitly picked, evidence-backed finding after a report dry-run. |
 | `build` | The operator uses this to launch a separate builder that implements a ready issue in its own worktree. |
 | `check-epic-plan` | The operator uses this to launch a separate plan-checker after a person has approved an epic plan. |
+| `deslop-comments` | The operator uses this to audit comments in explicit files or one folder without editing files, then file only picked comment-only cleanup groups after a report dry-run. Reasons without a durable home go to `adr` before cleanup. |
 | `front-door` | The operator uses this to ask the assistant what is happening across projects or on one issue, and what needs attention. |
 | `graduate` | The operator uses this to have the assistant turn a settled idea into one issue with clear acceptance criteria. |
 | `grilling` | The operator uses this to have the assistant ask focused questions until a proposal's open questions are answered. |
@@ -157,6 +159,7 @@ Launcher skills start a worker rather than doing its job in your conversation.
 | `report` | The operator or an agent uses this to file one structured issue that still needs triage. |
 | `review` | The operator uses this to launch a separate reviewer that checks a fixed pull request version without the builder's conversation. |
 | `ship` | The operator uses this to launch a separate shipper that checks the live merge gates before merging. |
+| `test-audit` | The operator uses this to inspect explicit test files or one test folder without editing files or running tests, then file only selected, evidence-complete findings after a report dry-run. |
 | `triage` | The operator uses this to launch a separate triager that classifies and scopes an issue before work starts. |
 
 ### Roles
@@ -640,6 +643,8 @@ Open an old one only when you disagree with something, or when the pipeline does
 
 **Green CI on an old base is not enough to ship.** `ship check` and `ship enqueue` require the PR head to contain the current base branch head, not merely the PR's recorded base. A stale head is refused with `STALE`, even if its CI and review are green. The supervisor must route a builder through `build sync --issue <number> --lane-nonce <nonce> --pr <number>`, then obtain fresh verification, CI, and independent review on the updated head. Never merge around the refusal or reuse approval from the old head.
 
+`operate next-state` routes an unqueued stale head to `builder` with a `build sync` reason before checking CI or review verdicts, including when no verdict exists on that head. `agent run --role builder --issue <number>` can therefore run the synchronization stage instead of failing during routing. An explicitly requested reviewer or shipper stage still refuses the stale head with `STALE`; it does not launch a worker or silently switch roles.
+
 The only exception is an active GitHub merge queue on that base branch with required status checks: GitHub tests the merged result before landing it. The pipeline uses the queue path for this exception; declaring merge.requireQueue alone is not proof of a queue. An unreadable queue configuration does not grant an exception. The base is checked again before requesting a merge, but only GitHub's strict branch protection or merge queue can enforce freshness atomically against concurrent merges.
 
 **A base merge conflict is not automatically operator work.** When `build sync` reports `BLOCKED`, a proven clean restoration (`data.restored: true`), and a nonempty conflict list, the builder reruns the same scoped command once with `--keep-conflicts`. If the CLI confirms that it kept the conflict, the builder edits only the reported conflicted files, preserving both the base change and the issue's change, then runs `build sync --continue`. The guarded continuation stages and commits the resolution; no raw Git merge, rebase, staging, commit, abort, or force push is allowed. The builder then prepares the new head and reruns all required verification; old evidence is not reusable. If preserving both sides would change the issue's scope or the base change's behaviour, the builder stops and reports for operator resolution. Other failures, unreadable conflict state, or a failed continuation still stop the stage.
@@ -767,6 +772,14 @@ range) in `AGENT_PIPELINE_CHANGED_FILES`, including through the credential-scope
 runner. If the variable is absent (for example, with an older installed CLI),
 local validation reports the fallback and runs the complete `pnpm validate`.
 Malformed or empty inventories still fail rather than guessing a Git base.
+
+Any changed path under `plugin/`, including skills and deleted files, also runs
+`node plugin/scripts/validate.mjs`; a validator failure fails local verification.
+Diffs without a `plugin/` change do not need this extra check.
+`scripts/validate-local.mjs` inventories every integrity-job step, documenting
+local coverage and reasons for CI-only checks (including release-package,
+published-schema and GitHub enforcement checks). A selector regression test
+requires that inventory to stay in sync when CI adds a step.
 
 For CLI source and test changes, Vitest runs related tests using its import
 graph. Source changes also run every built-CLI integration suite because those

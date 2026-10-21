@@ -6727,6 +6727,17 @@ async function commandOperate(
   const queue = await githubAdapter.mergeQueueState(prNumber);
   if (queue.queued || live.autoMergeEnabled)
     return answer(null, "merge is queued", { queue });
+  try {
+    await requireCurrentBase(githubAdapter, live);
+  } catch (error) {
+    if (error instanceof OutcomeError && error.outcome.code === "STALE") {
+      return answer("builder", null, {
+        reason: error.outcome.message,
+        blocked: error.outcome,
+      });
+    }
+    throw error;
+  }
   const scope = await reviewScope(githubAdapter, prNumber);
   try {
     await verifiedBuild(githubAdapter, scope);
@@ -6756,6 +6767,12 @@ async function commandOperate(
     const ship = await verifyShip(githubAdapter, prNumber);
     return answer("shipper", null, { ship: ship.data });
   } catch (error) {
+    if (error instanceof OutcomeError && error.outcome.code === "STALE") {
+      return answer("builder", null, {
+        reason: error.outcome.message,
+        blocked: error.outcome,
+      });
+    }
     if (error instanceof OutcomeError && error.outcome.code === "BLOCKED") {
       if (error.outcome.message.includes("human approval")) {
         return answer(null, "current human review is required", {

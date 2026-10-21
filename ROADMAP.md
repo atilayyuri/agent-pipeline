@@ -75,7 +75,12 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | --- | --- | --- |
 | #121 | Let a successor claim a handoff pack | Prevent two sessions from resuming the same work. |
 | #122 | Reject handoff packs that reference unreachable work | Check successor reachability when sealing the pack. |
+| #167 | Read-only `test-audit` operator skill for explicitly scoped, evidence-backed test findings | No file edits or test runs; only operator-selected, ready batches are filed after a report dry-run. Plugin validation rejects editing tools for read-only skills. |
+| #168 | Read-only `architecture-audit` operator skill for one explicit repository-relative folder | Three lenses and a smell catalog ground findings in source and standing rulings; one issue per explicit operator pick after a report dry-run. No file changes, branches, commits, direct GitHub calls, or subagents. |
+| #169 | Read-only `deslop-comments` operator skill for explicit files or one folder | CUT, COLLAPSE, REHOME, and KEEP verdicts preserve protected comments and reasons; only operator-picked, comment-only cleanup groups are filed after a report dry-run. Unhoused reasons go to `adr` before cleanup. |
+| #185 | Run the plugin validator locally for every `plugin/` change | Preserve changed-file scoping, propagate validator failures, and test an inventory of local integrity-job coverage and CI-only reasons. |
 | #170 | Governance gate: a computed `governance` review namespace with its own reviewer | Required for diffs under declared governed roots on both tiers and both review shapes; judges only contradiction with accepted decisions and weakened gates. See [ADR 0014](.decisions/0014-governance-is-a-computed-review-namespace-with-its-own-reviewer.md). |
+| #192 | Route stale PR heads to a builder synchronization stage even without a current verdict | Check base freshness before CI/review routing; keep reviewer and shipping `STALE` refusals and the active merge-queue exception. |
 
 ---
 

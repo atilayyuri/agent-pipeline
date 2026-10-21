@@ -357,6 +357,11 @@ If an unfinished reservation belongs to a proven lapsed or released claim lane,
 readers count it as a failed machinery lap without rewriting the original
 record. A claim-renewal failure also spends one machinery lap; restarting does
 not require a human reset unless a budget is exhausted or history is unreadable.
+Inside a managed worker, budget reads recognize its own running reservation by
+the supervisor-provided worker run ID, lane issue (the epic for child stages),
+role, and authenticated actor. That reservation does not block routing or spend
+a machinery lap. Other running stages still require proven abandonment, and
+malformed records fail closed; there is no command-line exemption.
 
 Only a configured human approver can reset both counters, with an audit reason:
 

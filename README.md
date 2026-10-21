@@ -119,6 +119,9 @@ needs-triage
 ```
 
 A failed review or deterministic code failure returns work to repair. An unknown condition, exhausted retry budget, missing platform capability, or unresolved product decision parks the lane for a human.
+Managed workers can inspect routing and retry budgets during their own running
+stage: the supervisor binds the worker environment to that reservation.
+Foreign running stages and malformed retry history still fail closed.
 
 ### The orchestrator's seat
 

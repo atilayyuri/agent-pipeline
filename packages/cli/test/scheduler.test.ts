@@ -71,6 +71,7 @@ const issue = Number(process.env.AGENT_PIPELINE_ISSUE);
 const role = process.env.AGENT_PIPELINE_ROLE;
 const record = (event) => appendFileSync(${JSON.stringify(log)}, JSON.stringify({
   event, issue, role, cwd:process.cwd(), at:Date.now(), token: process.env.TEST_ROLE_TOKEN,
+  runId: process.env.AGENT_PIPELINE_WORKER_RUN_ID,
   scopedNamespace: process.argv.some(value => value.includes('Review only namespace "source"')),
   preparedFindings: process.argv.some(value => value.includes('"untrustedSummary":"Add a regression test"')),
   dirtyContinuation: process.argv.some(value => value.includes('"paths":["tracked.txt"]') && value.includes('"subject":"Resume interrupted work"'))
@@ -228,6 +229,31 @@ if (role === 'builder' && issue === ${options.commit ?? -1}) {
 }
 
 describe("bounded managed scheduling with real git worktrees and workers", () => {
+  it("binds the worker environment to its reserved retry-stage identity", async () => {
+    const { dependencies, log } = await fixture();
+    const stages: RetryStageUpdate[] = [];
+    dependencies.retryStage = (stage) => {
+      stages.push(stage);
+      return Promise.resolve();
+    };
+    const report = await runAgentStage(
+      { issue: 1, role: "builder", runtime: "claude" },
+      dependencies,
+    );
+    expect(report.execution).toBe("completed");
+    expect(stages.map((stage) => stage.status)).toEqual([
+      "running",
+      "completed",
+    ]);
+    const events = (await readFile(log, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { runId: string });
+    expect(events).toHaveLength(2);
+    for (const event of events) expect(event.runId).toBe(stages[0]!.stageId);
+    expect(stages[1]!.stageId).toBe(stages[0]!.stageId);
+  });
+
   it("retries pre-worker transient stages, re-reads routing, and starts only one worker", async () => {
     const { dependencies, log } = await fixture();
     const execute = dependencies.execute;

@@ -89,8 +89,8 @@ interface Fixture {
 function project(
   repository: string,
   fixture: Fixture,
+  config = testConfig(),
 ): { access: BoardAccess; runner: RoutingRunner } {
-  const config = testConfig();
   const runner = new RoutingRunner((request) => {
     const joined = (request.args ?? []).join(" ");
     if (joined.includes(`repos/${repository}/issues?state=open`)) {
@@ -199,6 +199,41 @@ const lapsedFixture: Fixture = {
 };
 
 describe("stranded-lane sweep", () => {
+  it("uses aliased parked labels and their label events without changing the age threshold", async () => {
+    const environment = await homes();
+    const config = testConfig({
+      lifecycle: { statusAliases: { blocked: "parked" } },
+    });
+    const { access } = project(
+      "owner/repo",
+      {
+        issues: [
+          issueJson(1, ["status:blocked"]),
+          issueJson(2, ["status:blocked"]),
+        ],
+        events: {
+          1: [labeled("status:blocked", "2026-08-10T12:00:00.000Z")],
+          2: [labeled("status:blocked", "2026-08-19T12:00:00.000Z")],
+        },
+      },
+      config,
+    );
+    const report = await sweep(
+      environment,
+      ["--project", "owner/repo", "--dry-run"],
+      () => Promise.resolve(access),
+    );
+    expect(report.unreachable).toEqual([]);
+    expect(report.stranded).toMatchObject([
+      {
+        number: 1,
+        reason: "parked",
+        parkedSince: "2026-08-10T12:00:00.000Z",
+        parkedDays: 10,
+      },
+    ]);
+  });
+
   it("announces a lapsed claim once and stays quiet about live and unclaimed lanes", async () => {
     const environment = await homes();
     const { access, runner } = project("owner/repo", lapsedFixture);

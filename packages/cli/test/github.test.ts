@@ -4,6 +4,42 @@ import { FakeProcessRunner } from "../src/process.js";
 import { result } from "./helpers.js";
 
 describe("GitHub adapter contracts", () => {
+  it("reads repository labels across all pages", async () => {
+    const runner = new FakeProcessRunner([
+      result(
+        JSON.stringify([
+          [{ name: "status:ready" }],
+          [{ name: "status:blocked" }],
+        ]),
+      ),
+    ]);
+    const github = new GitHubAdapter(runner, "owner/repo", ".");
+    expect(await github.listRepositoryLabels()).toEqual([
+      "status:ready",
+      "status:blocked",
+    ]);
+    expect(runner.requests[0]?.args).toEqual([
+      "api",
+      "--paginate",
+      "--slurp",
+      "repos/owner/repo/labels?per_page=100",
+    ]);
+  });
+
+  it.each(["{}", "[{}]", '[[{"name":null}]]'])(
+    "refuses malformed repository label inventories: %s",
+    async (response) => {
+      const github = new GitHubAdapter(
+        new FakeProcessRunner([result(response)]),
+        "owner/repo",
+        ".",
+      );
+      await expect(github.listRepositoryLabels()).rejects.toMatchObject({
+        outcome: { code: "MALFORMED" },
+      });
+    },
+  );
+
   it.each([
     { mergeBase: "b".repeat(40), contains: true },
     { mergeBase: "c".repeat(40), contains: false },

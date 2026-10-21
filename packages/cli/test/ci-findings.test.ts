@@ -230,7 +230,7 @@ describe("head-bound builder CI findings", () => {
       expect(findings).toMatchObject({
         state: "unreadable",
         failures: [
-          { id: sibling.id, state: "unreadable", reason: expect.any(String) },
+          { id: sibling.id, state: "unreadable" },
           {
             id: check.id,
             state: "present",

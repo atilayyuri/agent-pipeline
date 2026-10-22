@@ -231,6 +231,21 @@ test("CI findings metadata is an API field, not a repository pointer", async (t)
   );
 });
 
+test("handoff loss fields are API metadata, not repository pointers", async (t) => {
+  const fields = ["data.paths", "data.unreachable", "proven.unreachable"];
+  const root = fixture(t, {
+    "README.md": fields.map((field) => `\`${field}\``).join(" "),
+  });
+  assert.equal((await checkDocumentation(root, ["README.md"])).pointers, 0);
+  for (const field of fields) {
+    writeFileSync(path.join(root, "README.md"), `\`${field}.md\``);
+    await assert.rejects(
+      checkDocumentation(root, ["README.md"]),
+      /does not exist/,
+    );
+  }
+});
+
 test("fails closed on zero Markdown files and zero pointer scope", async (t) => {
   const root = fixture(t, { "other.md": "# Other" });
   await assert.rejects(checkDocumentation(root, []), /zero .md files/);

@@ -11,6 +11,7 @@ const nonPathCode = new Set([
   "base..head",
   "lifecycle.statusAliases",
   "worktreeSetup.paths",
+  "proven.unreachable",
   ...[
     "actorIndependenceEnforced",
     "allowedStates",
@@ -33,6 +34,7 @@ const nonPathCode = new Set([
     "next",
     "observation",
     "output",
+    "paths",
     "proposedAgents",
     "proposedConfig",
     "range.contentDigest",
@@ -48,6 +50,7 @@ const nonPathCode = new Set([
     "stop",
     "target",
     "tier",
+    "unreachable",
     "untrusted.body",
     "verdict.actor",
     "verification",

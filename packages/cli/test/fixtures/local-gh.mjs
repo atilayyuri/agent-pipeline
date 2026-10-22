@@ -29,6 +29,7 @@ const prJson = (pr) => ({
   base: { sha: pr.baseSha ?? state.baseSha, ref: "main" },
   head: { sha: pr.headSha, ref: pr.headRef ?? "feature" },
   user: { login: pr.author ?? "builder" },
+  author: { login: pr.author ?? "builder" },
   changed_files: 1,
   additions: 1,
   deletions: 0,

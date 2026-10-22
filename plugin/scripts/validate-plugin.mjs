@@ -124,6 +124,7 @@ const cliCommands = new Set([
   "ship check",
   "ship enqueue",
   "operate next-state",
+  "operate bind",
   "operate run",
   "operate inspect",
   "operate recover",

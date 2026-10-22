@@ -65,6 +65,7 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | #158 | Preserve changed-file routing through scoped verification and support older CLIs | [PR #159](https://github.com/atilayyuri/agent-pipeline/pull/159) |
 | #120 | Handoff reads re-derive current ground, report drift, preserve missing local baselines and the sealed schema for compatibility in both directions, and flag closed or merged PRs and absent remote branches at read time; sealing still permits detached checkouts and omits unavailable branch/head fields | [PR #165](https://github.com/atilayyuri/agent-pipeline/pull/165) |
 | #121 | Let a successor claim a handoff pack; repeat nonces resume, different nonces stop with holder details, and reads expose `none`, `sealed`, or `claimed` | [PR #183](https://github.com/atilayyuri/agent-pipeline/pull/183) |
+| #122 | Refuse handoff seals with tracked changes or unpublished heads, including dry-run; `--declare-unreachable` records the explicit loss in the proven half | [PR #214](https://github.com/atilayyuri/agent-pipeline/pull/214) |
 | #127 | Record AI credits per stage and enforce repository spend caps | [PR #164](https://github.com/atilayyuri/agent-pipeline/pull/164) |
 | #141 | Warn before a role token expires | [PR #163](https://github.com/atilayyuri/agent-pipeline/pull/163) |
 | #150 | Recover repair builds that committed without pushing | [PR #162](https://github.com/atilayyuri/agent-pipeline/pull/162) |
@@ -76,7 +77,6 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 
 | # | What | Boundary |
 | --- | --- | --- |
-| #122 | Reject handoff packs that reference unreachable work | Refuse tracked changes and unpublished heads before posting, including dry-run; `--declare-unreachable` records the explicit loss in the proven half. |
 | #167 | Read-only `test-audit` operator skill for explicitly scoped, evidence-backed test findings | No file edits or test runs; only operator-selected, ready batches are filed after a report dry-run. Plugin validation rejects editing tools for read-only skills. |
 | #168 | Read-only `architecture-audit` operator skill for one explicit repository-relative folder | Three lenses and a smell catalog ground findings in source and standing rulings; one issue per explicit operator pick after a report dry-run. No file changes, branches, commits, direct GitHub calls, or subagents. |
 | #169 | Read-only `deslop-comments` operator skill for explicit files or one folder | CUT, COLLAPSE, REHOME, and KEEP verdicts preserve protected comments and reasons; only operator-picked, comment-only cleanup groups are filed after a report dry-run. Unhoused reasons go to `adr` before cleanup. |

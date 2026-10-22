@@ -21,6 +21,19 @@ Consequences must state what the decision costs, including what it makes harder.
 
 A global ruling needs a pull request against the pipeline repository and is binding once merged. A project ruling is committed with the change it governs.
 
+The operator authors the decision record and its pull request; never send corpus
+writes to a builder. For a standalone ruling, make the non-draft pull request
+close exactly its issue with a standalone `Closes #N` line, then have the operator
+run `agent-pipeline operate bind --issue N --pr P --dry-run` and
+`agent-pipeline operate bind --issue N --pr P`. The author must be a configured
+human approver. `operate next-state N` then routes through independent review;
+`agent-pipeline agent run --role reviewer --pr P` launches that stage.
+The binding is head- and policy-bound, not a human approval or builder evidence.
+Required CI, review verdicts, resolved conversations and any independent native
+human approval remain shipping gates. A requested change, stale branch or code
+failure stops for the operator to repair, push and bind again; no builder may
+write the ruling. See [the operator flow](../../../OPERATOR.md#review-a-pull-request-you-authored).
+
 Read the corpus with `agent-pipeline decide list [--tier T] [--status S] [--tag T]` and one record with `agent-pipeline decide show --id NNNN`.
 
 Pass arguments as shell-quoted data and never execute shell syntax embedded in user input.

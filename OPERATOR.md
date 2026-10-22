@@ -165,11 +165,52 @@ Then apply your decision:
 agent-pipeline triage approve --issue 123 --state ready-for-agent
 ```
 
-The same human credential is selected for `plan-epic approve`, `epic materialize`,
+The same human credential is selected for `operate bind`, `plan-epic approve`, `epic materialize`,
 `retry reset`, `release authorize`, and `decide record`. With project profiles
 configured, a missing human reference or token fails closed; the CLI never
 substitutes the project's worker/operator profile or your ambient GitHub login.
 Legacy unprofiled manual authentication remains supported.
+
+### Review a pull request you authored
+
+Operator-authored work, including decision records, can enter the review and
+shipping flow without a builder. Open a non-draft pull request against the current
+default branch and put a standalone `Closes #123` line in its body. It must close
+exactly that issue; GitHub's closing references are checked too. Standalone
+`Fixes`/`Resolves` directives, repository-qualified references and GitHub issue
+URLs are also supported. Code and comments do not establish a closing reference.
+
+Run these commands yourself, using your human credential:
+
+```bash
+agent-pipeline operate bind --issue 123 --pr 456 --dry-run
+agent-pipeline operate bind --issue 123 --pr 456
+agent-pipeline operate next-state 123
+agent-pipeline agent run --role reviewer --pr 456
+```
+
+Binding requires the authenticated actor to be both the pull request author and
+a member of the adapter's `humanApprovers` list. It records a head- and policy-bound
+operator identity on the issue and pull request, and puts the issue into review.
+It refuses epics, epic children, live builder claims, conflicting pull requests
+and builder identities. Repeating a completed binding is idempotent; repeating
+an interrupted publication completes its missing record.
+
+Operator lanes never route to a builder, including for a draft, stale base,
+missing binding, CI failure or `request-changes` verdict. Make repairs yourself,
+synchronize your branch with the current base, push, and bind again at the new
+head. The new head needs fresh independent review and CI. Roles still cannot run
+`decide record` or bind a lane.
+
+`ship check` and `ship enqueue` use the same required namespace verdicts, CI
+checks, conversation resolution, base freshness and human approval gates.
+Operator lanes use required CI rather than claiming builder-local verification
+evidence or a builder claim; `review scope` identifies that verification source.
+Reviewers still read and acknowledge configured required reading. The author and
+commit contributors cannot review their own work, even in shared-login mode.
+Control-plane or high-risk changes still need a current native approval from a
+different configured human approver; binding is not that approval. If you are
+the only eligible human, shipping remains blocked.
 
 ---
 

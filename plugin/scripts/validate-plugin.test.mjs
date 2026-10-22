@@ -22,6 +22,23 @@ test("validator accepts the read-only audit skills", () => {
   assert.equal(result.status, 0, result.stderr);
 });
 
+test("documenting operator binding grants no role human authority", async () => {
+  const skill = await readFile(
+    path.join(plugin, "skills/adr/SKILL.md"),
+    "utf8",
+  );
+  assert.match(skill, /agent-pipeline operate bind --issue N --pr P --dry-run/);
+  for (const role of Object.keys(roleCommands)) {
+    for (const args of [
+      ["operate", "bind", "--issue", "9", "--pr", "7"],
+      ["decide", "record"],
+    ]) {
+      const decision = evaluatePipelineArguments(args, role, {});
+      assert.equal(decision.allowed, false, `${role}: ${args.join(" ")}`);
+    }
+  }
+});
+
 for (const [verb, status] of [
   ["claim", 0],
   ["unknown", 1],

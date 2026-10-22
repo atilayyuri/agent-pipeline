@@ -204,6 +204,29 @@ test("existing top-level documentation skips only CLI tests, not required static
   );
 });
 
+test("runs the full CLI suite for changes under .decisions/", () => {
+  for (const file of [
+    ".decisions/0001-new-rule.md",
+    ".decisions/0014_new-rule.md",
+    ".decisions/14-new-rule.md",
+    ".decisions/README.md",
+  ]) {
+    for (const files of [[file], ["README.md", file], [unit, source, file]]) {
+      assert.deepEqual(testPlan(files, options), {
+        mode: "full",
+        argv: ["pnpm", "test"],
+      });
+    }
+  }
+  const commands = [];
+  const report = validateLocal([".decisions/0001-new-rule.md"], {
+    run: (argv) => commands.push(argv),
+    plan: (files) => testPlan(files, options),
+  });
+  assert.equal(report.mode, "full");
+  assert.deepEqual(commands.at(-2), ["pnpm", "test"]);
+});
+
 test("runs the plugin validator for any plugin change, including skills and deleted files", () => {
   for (const file of [
     "plugin/skills/handoff/SKILL.md",

@@ -2,6 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmod,
   mkdir,
+  readdir,
   readFile,
   rm,
   symlink,
@@ -20,9 +21,13 @@ import { classifyLane, phaseOf } from "../src/board.js";
 import { cleanup, testConfig, workspace } from "./helpers.js";
 
 const directories: string[] = [];
+const readOnlyDirectories: string[] = [];
 const bin = path.resolve("dist/bin.js");
 const nonce = "11111111-1111-4111-8111-111111111111";
 afterEach(async () => {
+  await Promise.all(
+    readOnlyDirectories.splice(0).map((directory) => chmod(directory, 0o700)),
+  );
   await Promise.all(directories.splice(0).map(cleanup));
 });
 
@@ -2712,6 +2717,12 @@ process.stdout.write('{"result":"reviewed"}\\n');
         "--runtime",
         "copilot",
       );
+      const stages = path.join(f.repo, ".git/agent-pipeline/stages");
+      readOnlyDirectories.push(
+        ...(await readdir(stages)).map((stage) =>
+          path.join(stages, stage, "reading"),
+        ),
+      );
       expect(outcome, JSON.stringify(outcome)).toMatchObject({
         ok: true,
         code: "OK",
@@ -2904,7 +2915,11 @@ process.stdout.write('{"result":"reviewed"}\\n');
         ok: true,
         data: {
           next: null,
-          stop: "operator lane publication is incomplete; the operator must bind again",
+          stop: "retry-budget-unreadable",
+          retryBudget: {
+            state: "unreadable",
+            reason: "MALFORMED: Retry history operator identity is incomplete",
+          },
         },
       });
       expect(f.cli("operate", "next-state", "--pr", "7")).toMatchObject({

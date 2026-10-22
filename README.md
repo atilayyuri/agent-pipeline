@@ -33,7 +33,7 @@ The project is inspired by the MIT-licensed [kamp.us fabrika](https://github.com
 - GitHub-backed stage AI credits with a repository lane cap (2,000 credits by default), an 80% warning in `status`/`board`, and `spend-cap-reached` parking at 100%. Unknown stage costs stay incomplete, not under budget; optional repository builder/reviewer credit limits apply to Copilot workers unless the flag overrides them. Usage is stored separately from unchanged retry records so older CLIs can still read retry history; spend checks require a spend-aware CLI. See [spend settings](OPERATOR.md#lane-spend-and-worker-limits).
 - Trusted base-branch policy loading rather than pull-request-controlled policy.
 - **A two-tier decision corpus.** Rulings that govern pipeline behaviour live in [`.decisions/`](.decisions/README.md) here and apply to every repository; project-specific choices stay in that project. Recording one is refused to every role agent.
-- **Session handoff packs** that split what a verb derived from what a session believed, so a fresh session resumes cold from an issue number.
+- **Session handoff packs** that split what a verb derived from what a session believed, with nonce-bound successor claims so a fresh session resumes cold from an issue number without silently taking a held pack.
 - GitHub workflow, issue form, pull request, label, CODEOWNERS, and ruleset templates.
 - A stack-agnostic `.agent-pipeline.yml` repository contract, plus optional user-level configuration for identity and a cross-project registry.
 - A runnable FastAPI and React reference monorepo.
@@ -650,7 +650,10 @@ Pack and resume a session:
 agent-pipeline handoff capture --issue 123
 agent-pipeline handoff seal --issue 123 --asserted-file pack.md
 agent-pipeline handoff read --issue 123
+agent-pipeline handoff claim --issue 123 --nonce 1234abcd
 ```
+
+Before continuing a sealed pack, read it and claim it with a session nonce of exactly eight lowercase hex characters. Keep that nonce for retries: the same nonce returns `resumed: true` without another comment; a different nonce returns `CONFLICT` with the holder's actor, nonce, and claim time. Stop and tell the owner rather than continuing a held pack. `handoff read` reports `state: none|sealed|claimed` and a `holder` for a claimed pack. Claims bind to the latest trusted sealed pack; sealing a new pack starts it unclaimed. Claiming uses the operator credential: under `credentials`, bind the `operator` entry's `tokenEnv` to `AGENT_PIPELINE_GITHUB_TOKEN`. It does not grant permission to perform any other action.
 
 ### User-level configuration
 

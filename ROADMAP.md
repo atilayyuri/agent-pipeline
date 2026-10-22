@@ -64,6 +64,7 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 | #139 | Recover builder base conflicts through guarded sync | [PR #153](https://github.com/atilayyuri/agent-pipeline/pull/153) |
 | #158 | Preserve changed-file routing through scoped verification and support older CLIs | [PR #159](https://github.com/atilayyuri/agent-pipeline/pull/159) |
 | #120 | Handoff reads re-derive current ground, report drift, preserve missing local baselines and the sealed schema for compatibility in both directions, and flag closed or merged PRs and absent remote branches at read time; sealing still permits detached checkouts and omits unavailable branch/head fields | [PR #165](https://github.com/atilayyuri/agent-pipeline/pull/165) |
+| #121 | Let a successor claim a handoff pack; repeat nonces resume, different nonces stop with holder details, and reads expose `none`, `sealed`, or `claimed` | [PR #183](https://github.com/atilayyuri/agent-pipeline/pull/183) |
 | #127 | Record AI credits per stage and enforce repository spend caps | [PR #164](https://github.com/atilayyuri/agent-pipeline/pull/164) |
 | #141 | Warn before a role token expires | [PR #163](https://github.com/atilayyuri/agent-pipeline/pull/163) |
 | #150 | Recover repair builds that committed without pushing | [PR #162](https://github.com/atilayyuri/agent-pipeline/pull/162) |
@@ -75,7 +76,6 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 
 | # | What | Boundary |
 | --- | --- | --- |
-| #121 | Let a successor claim a handoff pack | Prevent two sessions from resuming the same work. |
 | #122 | Reject handoff packs that reference unreachable work | Check successor reachability when sealing the pack. |
 | #184 | Review operator-authored pull requests through human-only `operate bind --issue NUMBER --pr NUMBER [--dry-run]` | Require the author to be a configured human approver and the body/GitHub references to close exactly the issue. Head/policy-bound operator lanes use independent review, required CI and unchanged shipping/approval gates; repairs and stale heads stop for the operator, never a builder. Decision recording remains human-only. See [the flow](OPERATOR.md#review-a-pull-request-you-authored). |
 | #167 | Read-only `test-audit` operator skill for explicitly scoped, evidence-backed test findings | No file edits or test runs; only operator-selected, ready batches are filed after a report dry-run. Plugin validation rejects editing tools for read-only skills. |

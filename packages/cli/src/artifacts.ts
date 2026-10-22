@@ -430,6 +430,23 @@ export const HandoffPackSchema = z
 
 export type HandoffPack = z.infer<typeof HandoffPackSchema>;
 
+export const HandoffClaimSchema = z
+  .object({
+    version: z.literal(1),
+    kind: z.literal("handoff-claim"),
+    issue: z.number().int().positive(),
+    packCommentId: z.number().int().positive(),
+    actor: actorSchema,
+    nonce: z
+      .string()
+      .length(8)
+      .regex(/^[0-9a-f]{8}$/),
+    createdAt: timestampSchema,
+  })
+  .strict();
+
+export type HandoffClaim = z.infer<typeof HandoffClaimSchema>;
+
 export const RetryStageSchema = z
   .object({
     version: z.literal(1),
@@ -488,6 +505,7 @@ export const RetryResetSchema = z
 export const artifactSchemas = {
   verification: VerificationEvidenceSchema,
   handoff: HandoffPackSchema,
+  "handoff-claim": HandoffClaimSchema,
   "review-verdict": ReviewVerdictSchema,
   claim: ClaimRecordSchema,
   "build-record": BuildRecordSchema,

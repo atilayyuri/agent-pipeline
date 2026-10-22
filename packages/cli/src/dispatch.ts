@@ -202,6 +202,8 @@ function roleFor(parsed: ParsedArguments): CommandRole {
       : { role: "releaser" };
   if (group === "decide" && action === "record")
     return { role: "operator", protected: true, human: true };
+  if (group === "handoff" && action === "claim")
+    return { role: "operator", protected: true, required: true };
   if (group === "handoff" && action === "seal") return { role: "builder" };
   if (group === "report") return { role: "triager" };
   return {};

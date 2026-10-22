@@ -143,6 +143,7 @@ const cliCommands = new Set([
   "handoff capture",
   "handoff seal",
   "handoff read",
+  "handoff claim",
   "epic materialize",
 ]);
 

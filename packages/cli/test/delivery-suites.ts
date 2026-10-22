@@ -2556,6 +2556,7 @@ async function operatorFixture(overrides: Partial<PipelineConfig> = {}) {
     cli("operate", "bind", "--issue", "9", "--pr", "7", ...args);
   const readState = async () =>
     JSON.parse(await readFile(f.statePath, "utf8")) as {
+      actorsByToken: Record<string, string>;
       prs: Record<
         string,
         {
@@ -2897,15 +2898,19 @@ process.stdout.write('{"result":"reviewed"}\\n');
         },
       );
       expect(managed).toMatchObject({ ok: false, code: "UNAUTHORIZED" });
+      const { actorsByToken } = await f.readState();
       await f.update({
-        actorsByToken: { [f.tokens.HUMAN_FIXTURE_TOKEN]: "builder" },
+        actorsByToken: {
+          ...actorsByToken,
+          [f.tokens.HUMAN_FIXTURE_TOKEN]: "builder",
+        },
       });
       expect(f.bind("--dry-run")).toMatchObject({
         ok: false,
         code: "UNAUTHORIZED",
       });
       await f.update({
-        actorsByToken: { [f.tokens.HUMAN_FIXTURE_TOKEN]: "human" },
+        actorsByToken,
       });
       await f.updatePr({ author: "human" });
       expect(f.bind()).toMatchObject({ ok: true });

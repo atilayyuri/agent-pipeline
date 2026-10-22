@@ -76,7 +76,7 @@ Every item below is a GitHub issue, so it also shows up in `agent-pipeline board
 
 | # | What | Boundary |
 | --- | --- | --- |
-| #122 | Reject handoff packs that reference unreachable work | Check successor reachability when sealing the pack. |
+| #122 | Reject handoff packs that reference unreachable work | Refuse tracked changes and unpublished heads before posting, including dry-run; `--declare-unreachable` records the explicit loss in the proven half. |
 | #167 | Read-only `test-audit` operator skill for explicitly scoped, evidence-backed test findings | No file edits or test runs; only operator-selected, ready batches are filed after a report dry-run. Plugin validation rejects editing tools for read-only skills. |
 | #168 | Read-only `architecture-audit` operator skill for one explicit repository-relative folder | Three lenses and a smell catalog ground findings in source and standing rulings; one issue per explicit operator pick after a report dry-run. No file changes, branches, commits, direct GitHub calls, or subagents. |
 | #169 | Read-only `deslop-comments` operator skill for explicit files or one folder | CUT, COLLAPSE, REHOME, and KEEP verdicts preserve protected comments and reasons; only operator-picked, comment-only cleanup groups are filed after a report dry-run. Unhoused reasons go to `adr` before cleanup. |

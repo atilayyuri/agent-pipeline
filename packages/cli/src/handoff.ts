@@ -190,6 +190,13 @@ function renderProven(pack: HandoffPack): string {
   rows.push(
     `| working tree | ${pack.proven.treeClean ? "clean" : "carries uncommitted changes"} |`,
   );
+  for (const loss of pack.proven.unreachable ?? []) {
+    const affected =
+      loss.reason === "uncommitted-tracked-files"
+        ? JSON.stringify(loss.paths).replaceAll("|", "\\|")
+        : `\`${loss.commit}\``;
+    rows.push(`| unreachable | ${loss.reason}: ${affected} |`);
+  }
   return ["| fact | value |", "| --- | --- |", ...rows].join("\n");
 }
 

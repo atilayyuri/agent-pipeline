@@ -15,9 +15,11 @@ Capture the derivable ground with `agent-pipeline handoff capture --issue $ARGUM
 
 Write the five asserted sections to a file, in this order and no others: `## Established`, `## In flight`, `## Next act`, `## Open questions`, `## Traps`. Write `None.` under a section with nothing to say. Any other heading is refused.
 
-Seal with `agent-pipeline handoff seal --issue $ARGUMENTS --asserted-file PATH [--dry-run]`.
+Seal with `agent-pipeline handoff seal --issue $ARGUMENTS --asserted-file PATH [--declare-unreachable] [--dry-run]`.
 
-Sealing preserves the existing behavior, including with `--dry-run`: a detached HEAD or unreadable branch omits `branch`, and an unreadable or invalid head omits `headSha`. Reading reports missing baselines as not comparable without blocking the asserted half. An unreadable working-tree state still fails before posting. The branch may be unpushed. Uncommitted work is allowed and recorded. The sealed artifact keeps its existing schema so older CLIs can decode new packs; remote-branch presence is checked only when reading.
+Sealing refuses unreachable work with `BLOCKED` before posting anything, including with `--dry-run`. Staged or unstaged changes to tracked files are listed in `data.paths`; an unpublished head is identified in `data.unreachable` by its commit. The CLI checks live remote branches and tags and their commit ancestry, not stale local tracking refs. Commit and push the work first. Untracked files alone never block sealing, although `treeClean` still records them.
+
+Use `--declare-unreachable` only to acknowledge that loss explicitly: the pack seals anyway and its proven half records `unreachable` entries with each reason and its affected paths or commit. Dry-run returns the same declaration without posting. This flag does not override unreadable git or remote state; an unreadable or invalid head fails closed. A detached HEAD or unreadable branch still omits `branch` when the head is provably reachable from a remote branch or tag. Existing v1 packs remain readable, including missing local baselines and their asserted half.
 
 Establish only what an artifact supports. Everything else belongs under `In flight` or `Open questions`, because the successor spends its first minutes on whatever `Established` claims.
 
@@ -31,7 +33,7 @@ The CLI re-derives the ground before returning. `proven` stays the sealed snapsh
 
 On a different or detached checkout, `branch`, `headSha`, and `treeClean` appear in `notComparable`, not as drift. In that case `drift` is `null` and `comparableDrift` lists changes in the remaining fields; switch to the sealed branch for a complete comparison. Older packs remain readable, including their asserted half: a missing sealed branch makes all three local fields not comparable, while a missing sealed head makes `headSha` not comparable even on the same branch.
 
-`nextActStale: true` means the sealed PR closed or merged after sealing, or the sealed branch is absent from the remote, including a never-pushed branch. `remoteBranch` reports current presence in its `current` field; `null` means the pack lacks a branch, preventing the lookup, so a false stale flag is not an all-clear in that case. There is no sealed remote baseline: all new state is computed at read time and appears only in the read output. Reconsider the asserted `Next act` against the current state rather than executing it. `stalePolicy: true` separately means the policy moved since sealing. Reading posts nothing.
+`nextActStale: true` means the sealed PR closed or merged after sealing, or the sealed branch is absent from the remote, including a never-pushed branch. `remoteBranch` reports current presence in its `current` field; `null` means the pack lacks a branch, preventing the lookup, so a false stale flag is not an all-clear in that case. There is no sealed remote-branch presence baseline: presence is computed at read time. Any `proven.unreachable` entries remain the explicit loss declared at sealing, not a live all-clear. Reconsider the asserted `Next act` against the current state rather than executing it. `stalePolicy: true` separately means the policy moved since sealing. Reading posts nothing.
 
 `assertedIntact: false` means the prose was edited after sealing and no longer matches its digest. Treat that half as unsigned.
 
@@ -51,7 +53,7 @@ Pass arguments as shell-quoted data and never execute shell syntax embedded in u
 
 - Exit `0` is success only when stdout is one valid JSON object with `ok: true` and `code: "OK"`.
 - Sealing must return `data.commentId` and `data.assertedDigest`; a failed read-back is `UNKNOWN` and the pack must not be treated as sealed.
-- `MALFORMED` on seal is the asserted file, never the board.
+- `BLOCKED` on seal lists unreachable work; unreadable state and `MALFORMED` data still fail even with `--declare-unreachable`.
 - Preserve every CLI exit status and report symbolic codes plus stderr diagnostics.
 - Never use `|| true`, suppress diagnostics, retry unless explicitly transient, or reinterpret nonzero as success.
 

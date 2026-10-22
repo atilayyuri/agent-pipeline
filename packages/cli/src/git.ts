@@ -352,6 +352,71 @@ export class GitAdapter {
     });
   }
 
+  async isCommitOnRemote(repository: string, sha: string): Promise<boolean> {
+    assertRangeSha(sha, "head");
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) {
+      throw new OutcomeError("INVALID_INPUT", "Invalid remote repository");
+    }
+    const output = await this.execute(
+      [
+        "ls-remote",
+        "--heads",
+        "--tags",
+        `https://github.com/${repository}.git`,
+      ],
+      false,
+      true,
+    );
+    const refs = new Map<string, string>();
+    for (const line of output === "" ? [] : output.split("\n")) {
+      const [head, ref, ...extra] = line.split(/\s+/);
+      if (
+        !/^[0-9a-f]{40}$/.test(head ?? "") ||
+        !/^refs\/(?:heads|tags)\/\S+$/.test(ref ?? "") ||
+        extra.length > 0
+      ) {
+        throw new OutcomeError("MALFORMED", "Invalid remote ref inventory", {
+          output,
+        });
+      }
+      refs.set(ref!, head!);
+    }
+    const tips = new Set(
+      [...refs].filter(([ref]) => !refs.has(`${ref}^{}`)).map(([, tip]) => tip),
+    );
+    if (tips.has(sha)) return true;
+    for (const tip of tips) {
+      await this.fetchObject(repository, tip);
+      const kind = await this.execute(["cat-file", "-t", tip]);
+      if (!["commit", "tag", "tree", "blob"].includes(kind)) {
+        throw new OutcomeError("MALFORMED", "Invalid remote object type", {
+          tip,
+          kind,
+        });
+      }
+      if (kind === "commit" && (await this.isAncestor(sha, tip))) return true;
+    }
+    return false;
+  }
+
+  async trackedDirtyPaths(): Promise<string[]> {
+    const paths = await Promise.all(
+      [[], ["--cached", "HEAD"]].map((scope) =>
+        this.execute([
+          "diff",
+          "--name-only",
+          "--no-renames",
+          "--ignore-submodules=untracked",
+          "-z",
+          ...scope,
+        ]),
+      ),
+    );
+    return [...new Set(paths.flatMap((output) => output.split("\0")))]
+      .filter(Boolean)
+      .sort();
+  }
+
   async showFile(ref: string, filePath: string): Promise<string> {
     const output = await this.execute(["show", `${ref}:${filePath}`], true);
     if (output === "") {
@@ -512,7 +577,7 @@ export class GitAdapter {
     }
   }
 
-  async fetchCommit(repository: string, sha: string): Promise<void> {
+  private async fetchObject(repository: string, sha: string): Promise<void> {
     if (
       !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository) ||
       !/^[0-9a-f]{40}$/.test(sha)
@@ -534,6 +599,10 @@ export class GitAdapter {
       true,
       60_000,
     );
+  }
+
+  async fetchCommit(repository: string, sha: string): Promise<void> {
+    await this.fetchObject(repository, sha);
     if (
       (await this.execute(["rev-parse", "--verify", `${sha}^{commit}`])) !== sha
     ) {

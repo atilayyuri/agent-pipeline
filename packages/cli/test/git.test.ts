@@ -4,6 +4,159 @@ import { FakeProcessRunner } from "../src/process.js";
 import { result } from "./helpers.js";
 
 describe("Git authentication purpose", () => {
+  it("proves publication from live remote refs, not local tracking refs", async () => {
+    const sha = "a".repeat(40);
+    const runner = new FakeProcessRunner([result(`${sha}\trefs/heads/main\n`)]);
+    expect(
+      await new GitAdapter(runner, ".").isCommitOnRemote("owner/repo", sha),
+    ).toBe(true);
+    expect(runner.requests).toEqual([
+      expect.objectContaining({
+        githubAuth: true,
+        args: [
+          "ls-remote",
+          "--heads",
+          "--tags",
+          "https://github.com/owner/repo.git",
+        ],
+      }),
+    ]);
+  });
+
+  it.each([0, 1])(
+    "checks ancestry of fetched remote heads (ancestry exit %s)",
+    async (exitCode) => {
+      const sha = "a".repeat(40);
+      const tip = "b".repeat(40);
+      const runner = new FakeProcessRunner([
+        result(`${tip}\trefs/heads/main\n`),
+        result(),
+        result("commit"),
+        result("", exitCode),
+      ]);
+      expect(
+        await new GitAdapter(runner, ".").isCommitOnRemote("owner/repo", sha),
+      ).toBe(exitCode === 0);
+      expect(runner.requests[1]).toMatchObject({
+        githubAuth: true,
+        args: [
+          "fetch",
+          "--no-tags",
+          "--no-write-fetch-head",
+          "https://github.com/owner/repo.git",
+          tip,
+        ],
+      });
+      expect(runner.requests[3]?.args).toEqual([
+        "merge-base",
+        "--is-ancestor",
+        sha,
+        tip,
+      ]);
+    },
+  );
+
+  it("checks all distinct remote branch tips", async () => {
+    const sha = "a".repeat(40);
+    const first = "b".repeat(40);
+    const second = "c".repeat(40);
+    const runner = new FakeProcessRunner([
+      result(
+        `${first}\trefs/heads/main\n${first}\trefs/heads/duplicate\n${second}\trefs/heads/feature\n`,
+      ),
+      result(),
+      result("commit"),
+      result("", 1),
+      result(),
+      result("commit"),
+      result(),
+    ]);
+    expect(
+      await new GitAdapter(runner, ".").isCommitOnRemote("owner/repo", sha),
+    ).toBe(true);
+    expect(
+      runner.requests.filter((request) => request.args?.[0] === "fetch"),
+    ).toHaveLength(2);
+  });
+
+  it("uses peeled annotated tags and ignores tags pointing at non-commit objects", async () => {
+    const sha = "a".repeat(40);
+    const tag = "b".repeat(40);
+    const tip = "c".repeat(40);
+    const blob = "d".repeat(40);
+    const runner = new FakeProcessRunner([
+      result(
+        `${blob}\trefs/tags/blob\n${tag}\trefs/tags/release\n${tip}\trefs/tags/release^{}\n`,
+      ),
+      result(),
+      result("blob"),
+      result(),
+      result("commit"),
+      result(),
+    ]);
+    expect(
+      await new GitAdapter(runner, ".").isCommitOnRemote("owner/repo", sha),
+    ).toBe(true);
+    expect(
+      runner.requests
+        .filter((request) => request.args?.[0] === "fetch")
+        .map((request) => request.args?.at(-1)),
+    ).toEqual([blob, tip]);
+  });
+
+  it("distinguishes no published heads from unreadable or malformed heads", async () => {
+    const sha = "a".repeat(40);
+    const absent = new FakeProcessRunner([result()]);
+    expect(
+      await new GitAdapter(absent, ".").isCommitOnRemote("owner/repo", sha),
+    ).toBe(false);
+    for (const response of [
+      { response: result("", 128, "permission denied"), code: "GIT_FAILURE" },
+      { response: result("not-a-sha\trefs/heads/main"), code: "MALFORMED" },
+      { response: result(`${sha}\trefs/pull/1/head`), code: "MALFORMED" },
+      {
+        response: result(`${sha}\trefs/heads/main extra`),
+        code: "MALFORMED",
+      },
+    ]) {
+      const runner = new FakeProcessRunner([response.response]);
+      await expect(
+        new GitAdapter(runner, ".").isCommitOnRemote("owner/repo", sha),
+      ).rejects.toMatchObject({ outcome: { code: response.code } });
+    }
+  });
+
+  it("inventories staged and unstaged tracked changes without untracked files", async () => {
+    const runner = new FakeProcessRunner([
+      result(" unstaged.txt\0renamed.txt\0"),
+      result("new.txt\0old.txt\0renamed.txt\0"),
+    ]);
+    expect(await new GitAdapter(runner, ".").trackedDirtyPaths()).toEqual([
+      " unstaged.txt",
+      "new.txt",
+      "old.txt",
+      "renamed.txt",
+    ]);
+    expect(runner.requests.map((request) => request.args)).toEqual([
+      [
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "--ignore-submodules=untracked",
+        "-z",
+      ],
+      [
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "--ignore-submodules=untracked",
+        "-z",
+        "--cached",
+        "HEAD",
+      ],
+    ]);
+  });
+
   it("checks a remote branch with authenticated, read-only transport", async () => {
     const runner = new FakeProcessRunner([
       result(),

@@ -404,6 +404,25 @@ export const HandoffPackSchema = z
         branch: z.string().min(1).optional(),
         headSha: shaSchema.optional(),
         treeClean: z.boolean(),
+        unreachable: z
+          .array(
+            z.discriminatedUnion("reason", [
+              z
+                .object({
+                  reason: z.literal("uncommitted-tracked-files"),
+                  paths: z.array(z.string().min(1)).min(1),
+                })
+                .strict(),
+              z
+                .object({
+                  reason: z.literal("head-not-on-remote"),
+                  commit: shaSchema,
+                })
+                .strict(),
+            ]),
+          )
+          .min(1)
+          .optional(),
       })
       .strict(),
     assertedDigest: digestSchema,

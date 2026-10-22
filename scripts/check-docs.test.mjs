@@ -221,6 +221,24 @@ test("status alias configuration and inventory fields are not repository pointer
   }
 });
 
+test("governed roots configuration is a field, not a repository pointer", async (t) => {
+  const root = fixture(t, { "README.md": "`reviews.governedRoots`" });
+  assert.equal((await checkDocumentation(root, ["README.md"])).pointers, 0);
+  writeFileSync(path.join(root, "README.md"), "`reviews.governedRoots.md`");
+  await assert.rejects(
+    checkDocumentation(root, ["README.md"]),
+    /pointer reviews\.governedRoots\.md does not exist/,
+  );
+  writeFileSync(
+    path.join(root, "README.md"),
+    "[missing](reviews.governedRoots)",
+  );
+  await assert.rejects(
+    checkDocumentation(root, ["README.md"]),
+    /link reviews\.governedRoots does not exist/,
+  );
+});
+
 test("CI findings metadata is an API field, not a repository pointer", async (t) => {
   const root = fixture(t, { "README.md": "`data.ciFindings`" });
   assert.equal((await checkDocumentation(root, ["README.md"])).pointers, 0);

@@ -411,6 +411,10 @@ function classifyReview(
       { uncovered },
     );
   }
+  const governedRoots = config.reviews.governedRoots;
+  const governance =
+    governedRoots !== undefined &&
+    files.some((file) => matchesAny(governedRoots, file));
   const tierConfig = config.trivialTier;
   const tier = classifyTier({
     enabled: tierConfig.enabled,
@@ -424,19 +428,34 @@ function classifyReview(
     highRisk,
     neverTrivial: tierConfig.neverTrivial,
   });
+  if (governance && !namespaces.includes("governance")) {
+    namespaces.push("governance");
+  }
+  const requiredNamespaces =
+    tier.tier === "trivial" && tier.namespace !== undefined
+      ? [tier.namespace]
+      : required;
+  if (governance && !requiredNamespaces.includes("governance")) {
+    requiredNamespaces.push("governance");
+  }
   return {
     tier,
     namespaces,
-    // A trivial diff still needs a real verdict; it needs ONE instead of
-    // several. The reduced set is always a subset of what the full tier would
-    // have demanded, so this can never require something the full path did not.
-    requiredNamespaces:
-      tier.tier === "trivial" && tier.namespace !== undefined
-        ? [tier.namespace]
-        : required,
+    requiredNamespaces,
     controlPlane,
     highRisk,
   };
+}
+
+function missingReviewNamespace(
+  scope: ReviewClassification,
+  missingVerdicts: readonly string[],
+): { namespace?: string } {
+  const namespace = missingVerdicts[0];
+  return scope.requiredNamespaces.includes("governance") &&
+    namespace !== undefined
+    ? { namespace }
+    : {};
 }
 
 const RANGE_FLAGS = ["issue", "branch", "base", "head"] as const;
@@ -1914,6 +1933,7 @@ type EpicChain =
         reason: string;
         code?: string;
         data?: unknown;
+        namespace?: string;
         located?: LocatedChildRange;
       };
     };
@@ -1964,6 +1984,7 @@ async function epicChain(
       });
     } catch (error) {
       if (!(error instanceof OutcomeError)) throw error;
+      const data: unknown = error.outcome.data;
       return {
         complete: false,
         links,
@@ -1975,6 +1996,12 @@ async function epicChain(
           ...(error.outcome.data === undefined
             ? {}
             : { data: error.outcome.data }),
+          ...(typeof data === "object" &&
+          data !== null &&
+          "namespace" in data &&
+          typeof data.namespace === "string"
+            ? { namespace: data.namespace }
+            : {}),
           located,
         },
       };
@@ -5124,7 +5151,7 @@ async function commandReviewScope(
   // carry; the title still says what the change claims to be.
   const namespaces = presentedNamespaces(scope, requestedNamespace);
   return success("Immutable review scope loaded", {
-    rubric: await reviewRubric(scope.tier.tier),
+    rubric: await reviewRubric(scope.tier.tier, undefined, requestedNamespace),
     shape: "pull-request",
     pr: scope.pr.number,
     headSha: scope.pr.headSha,
@@ -5188,7 +5215,7 @@ function requestedReviewNamespace(
   return requestedNamespace;
 }
 
-// A trivial reviewer only ever acts on the one required namespace, so the
+// A trivial reviewer only acts on the reduced required set, so the
 // other applicable namespaces are dead weight in its context. Nothing a gate
 // reads is trimmed: the bound commits, policySha, configDigest,
 // requiredNamespaces, evidenceDigest and disallowedReviewers are unchanged
@@ -5228,7 +5255,7 @@ async function commandRangeReviewScope(
     scope.policy.config.authentication?.mode ?? "strict";
   const actorIndependenceEnforced = authenticationMode === "strict";
   return success("Immutable range review scope loaded", {
-    rubric: await reviewRubric(scope.tier.tier),
+    rubric: await reviewRubric(scope.tier.tier, undefined, requestedNamespace),
     shape: "range",
     issue: scope.issue,
     range: scope.range,
@@ -5473,6 +5500,7 @@ async function checkRange(
         shape: "range",
         contentDigest: scope.range.contentDigest,
         missingVerdicts,
+        ...missingReviewNamespace(scope, missingVerdicts),
       },
     );
   }
@@ -6016,6 +6044,7 @@ async function verifyShip(
       "Trusted independent verdicts are missing",
       {
         missingVerdicts,
+        ...missingReviewNamespace(scope, missingVerdicts),
       },
     );
   }
@@ -6854,6 +6883,9 @@ async function routeEpic(
       target: {
         epic,
         child,
+        ...(chain.failure.namespace === undefined
+          ? {}
+          : { namespace: chain.failure.namespace }),
         range: {
           issue: child,
           branch,
@@ -7226,13 +7258,21 @@ async function calculateNextOperation(
             artifact.policySha === scope.policy.commitSha,
         )
         .at(-1)?.artifact;
-      return answer(
-        changes?.verdict === "request-changes" ? "builder" : "reviewer",
-        null,
-        {
-          blocked: error.outcome,
-        },
-      );
+      const next =
+        changes?.verdict === "request-changes" ? "builder" : "reviewer";
+      const blocked: unknown = error.outcome.data;
+      if (
+        next === "reviewer" &&
+        typeof blocked === "object" &&
+        blocked !== null &&
+        "namespace" in blocked &&
+        typeof blocked.namespace === "string"
+      ) {
+        target.namespace = blocked.namespace;
+      }
+      return answer(next, null, {
+        blocked: error.outcome,
+      });
     }
     throw error;
   }

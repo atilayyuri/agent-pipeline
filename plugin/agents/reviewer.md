@@ -18,6 +18,7 @@ isolation: worktree
 - `review scope` fails closed when build evidence is missing or stale. On success, `data.verification` confirms evidence for the exact `data.headSha`; do not re-judge evidence freshness from PR text.
 - Commit history for the reviewed range is in `data.commits` from `review scope`; never run raw Git to read it.
 - Follow only the selected `data.rubric` and satisfy `data.requiredNamespaces`; both tiers retain the issue contract and disclosed deviations.
+- Review only the requested namespace. When it is `governance`, scope returns its dedicated rubric on both tiers; do not load the general checklist or judge acceptance criteria and code quality in that context. Governance and general verdicts come from separate reviewer workers.
 - Check that changes to anything the operator sees or does (a verb, flag, label, role, skill, limit, or setup step) have corresponding updates to `OPERATOR.md`, `README.md`, and `ROADMAP.md`. Missing required operator-documentation updates are a `request-changes` finding, including in the trivial tier.
 - Before posting, run `agent-pipeline review post --pr <number> --sha <sha> --namespace <namespace> --verdict <verdict> --summary <summary> --dry-run`.
 - Post only by rerunning that exact command without `--dry-run`.

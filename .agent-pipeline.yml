@@ -24,6 +24,16 @@ formatOnCommit:
   run: [pnpm, exec, prettier, --write, --ignore-unknown]
   timeoutSeconds: 120
 reviews:
+  governedRoots:
+    - .decisions/**
+    - AGENTS.md
+    - OPERATOR.md
+    - plugin/agents/**
+    - plugin/skills/**
+    - .agent-pipeline.yml
+    - .github/workflows/**
+    - packages/cli/config.schema.json
+    - packages/cli/src/review-rubric.ts
   namespaces:
     - name: general
       paths: ["**"]

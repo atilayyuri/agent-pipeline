@@ -150,6 +150,8 @@ export interface OperationTarget {
   number: number;
   issue?: number;
   sha?: string;
+  /** A separate reviewer context for this required namespace. */
+  namespace?: string;
   /** The epic whose lane this stage runs in. */
   epic?: number;
   /** The epic child this stage builds or reviews. */

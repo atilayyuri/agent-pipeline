@@ -23,6 +23,7 @@ import {
 import { GitAdapter } from "../src/git.js";
 import { GitHubAdapter } from "../src/github.js";
 import { prepareRequiredReading } from "../src/required-reading.js";
+import { reviewRubric } from "../src/review-rubric.js";
 import { NodeProcessRunner, type ProcessRequest } from "../src/process.js";
 import {
   cleanup,
@@ -305,12 +306,12 @@ const rangeArgs = (baseSha: string, headSha: string) => [
   headSha,
 ];
 
-const approve = (baseSha: string, headSha: string) => [
+const approve = (baseSha: string, headSha: string, namespace = "source") => [
   "review",
   "post",
   ...rangeArgs(baseSha, headSha),
   "--namespace",
-  "source",
+  namespace,
   "--verdict",
   "approve",
   "--summary",
@@ -318,6 +319,177 @@ const approve = (baseSha: string, headSha: string) => [
 ];
 
 describe("range-scoped review", () => {
+  it.each(["full", "trivial"] as const)(
+    "adds governance after tier reduction for ranges on the %s tier",
+    async (tier) => {
+      const config = rangeConfig({
+        reviews: {
+          governedRoots: [".agent-pipeline.yml", "src/**"],
+          namespaces: [
+            { name: "source", paths: ["src/**"], required: true },
+            { name: "audit", paths: ["src/**"], required: true },
+          ],
+        },
+        trivialTier: {
+          enabled: tier === "trivial",
+          namespace: "source",
+          maxFiles: 3,
+          maxLines: 40,
+          neverTrivial: [],
+        },
+      });
+      const f = await rangeFixture(config);
+      f.recordBuild(await f.range(f.base, f.head));
+      for (const namespace of ["source", "governance"]) {
+        expect(
+          await f.run([
+            "review",
+            "scope",
+            ...rangeArgs(f.base, f.head),
+            "--namespace",
+            namespace,
+          ]),
+        ).toMatchObject({
+          ok: true,
+          data: {
+            shape: "range",
+            tier,
+            namespaces: [namespace],
+            requiredNamespaces:
+              tier === "trivial"
+                ? ["source", "governance"]
+                : ["source", "audit", "governance"],
+            rubric: await reviewRubric(tier, undefined, namespace),
+          },
+        });
+      }
+    },
+  );
+
+  it.each(["full", "trivial"] as const)(
+    "preserves range requirements without a governed match on the %s tier",
+    async (tier) => {
+      for (const governedRoots of [
+        undefined,
+        [".agent-pipeline.yml", "docs/**"],
+      ]) {
+        const config = rangeConfig({
+          reviews: {
+            namespaces: [
+              { name: "source", paths: ["src/**"], required: true },
+              { name: "audit", paths: ["src/**"], required: true },
+            ],
+            ...(governedRoots === undefined ? {} : { governedRoots }),
+          },
+          trivialTier: {
+            enabled: tier === "trivial",
+            namespace: "source",
+            maxFiles: 3,
+            maxLines: 40,
+            neverTrivial: [],
+          },
+        });
+        const f = await rangeFixture(config);
+        f.recordBuild(await f.range(f.base, f.head));
+        expect(
+          await f.run(["review", "scope", ...rangeArgs(f.base, f.head)]),
+        ).toMatchObject({
+          data: {
+            tier,
+            namespaces: tier === "trivial" ? ["source"] : ["source", "audit"],
+            requiredNamespaces:
+              tier === "trivial" ? ["source"] : ["source", "audit"],
+            rubric: await reviewRubric(tier),
+          },
+        });
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "uses base policy when a range edits governed roots (base enabled: %s)",
+    async (baseEnabled) => {
+      const reviews = {
+        namespaces: [{ name: "source", paths: ["**"], required: true }],
+      };
+      const config = rangeConfig({
+        reviews: {
+          ...reviews,
+          ...(baseEnabled ? { governedRoots: [".agent-pipeline.yml"] } : {}),
+        },
+      });
+      const f = await rangeFixture(config);
+      const changed = await f.commit(
+        ".agent-pipeline.yml",
+        configToYaml({
+          ...config,
+          reviews: {
+            ...reviews,
+            ...(baseEnabled ? {} : { governedRoots: [".agent-pipeline.yml"] }),
+          },
+        }),
+        "change governed roots in the reviewed range",
+      );
+      f.recordBuild(await f.range(f.base, changed));
+      expect(
+        await f.run(["review", "scope", ...rangeArgs(f.base, changed)]),
+      ).toMatchObject({
+        data: {
+          files: [".agent-pipeline.yml", "src/index.ts"],
+          requiredNamespaces: baseEnabled
+            ? ["source", "governance"]
+            : ["source"],
+        },
+      });
+      expect(
+        f.runner.requests.some((request) =>
+          request.args?.some((arg) =>
+            arg.includes(`contents/.agent-pipeline.yml?ref=${changed}`),
+          ),
+        ),
+      ).toBe(false);
+    },
+  );
+
+  it("requires a governance verdict for the current range content", async () => {
+    const config = rangeConfig({
+      reviews: {
+        ...testConfig().reviews,
+        governedRoots: [".agent-pipeline.yml", "src/**"],
+      },
+    });
+    const f = await rangeFixture(config);
+    const range = await f.range(f.base, f.head);
+    f.recordBuild(range);
+    await f.run(approve(f.base, f.head));
+    f.post(
+      encodeArtifact(
+        "range-verdict",
+        RangeVerdictSchema.parse({
+          ...decodeArtifact(f.comments.at(-1)!.body, "range-verdict"),
+          namespace: "governance",
+          range: { ...range, contentDigest: "e".repeat(64) },
+        }),
+      ),
+      "reviewer",
+    );
+    await expect(
+      f.run(["review", "check", ...rangeArgs(f.base, f.head)]),
+    ).rejects.toMatchObject({
+      outcome: {
+        code: "BLOCKED",
+        data: { missingVerdicts: ["governance"], namespace: "governance" },
+      },
+    });
+    await f.run(approve(f.base, f.head, "governance"));
+    expect(
+      await f.run(["review", "check", ...rangeArgs(f.base, f.head)]),
+    ).toMatchObject({
+      ok: true,
+      data: { requiredNamespaces: ["source", "governance"] },
+    });
+  });
+
   it("records acknowledged builder reading in range evidence and refuses unrecorded range approvals", async () => {
     const config = rangeConfig({ readFirst: ["README.md"] });
     const f = await rangeFixture(config);

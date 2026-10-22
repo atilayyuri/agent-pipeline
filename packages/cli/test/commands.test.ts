@@ -240,6 +240,7 @@ function shipRunner(
   ],
   prBody?: string,
   issue: { label?: string; state?: string } = {},
+  files = ["src/index.ts"],
 ) {
   const verification = evidence(config);
   const historicalClaim = ClaimRecordSchema.parse({
@@ -370,14 +371,12 @@ function shipRunner(
       return result(
         JSON.stringify({
           truncated: false,
-          tree: [
-            {
-              path: "src/index.ts",
-              mode: "100644",
-              type: "blob",
-              sha: "1".repeat(40),
-            },
-          ],
+          tree: files.map((file) => ({
+            path: file,
+            mode: "100644",
+            type: "blob",
+            sha: "1".repeat(40),
+          })),
         }),
       );
     }
@@ -385,14 +384,12 @@ function shipRunner(
       return result(
         JSON.stringify({
           truncated: false,
-          tree: [
-            {
-              path: "src/index.ts",
-              mode: "100644",
-              type: "blob",
-              sha: "2".repeat(40),
-            },
-          ],
+          tree: files.map((file) => ({
+            path: file,
+            mode: "100644",
+            type: "blob",
+            sha: "2".repeat(40),
+          })),
         }),
       );
     }
@@ -682,6 +679,90 @@ describe("shipping against the current base", () => {
           request.args?.some((argument) => argument.includes("/check-runs")),
         ),
       ).toBe(false);
+    },
+  );
+
+  it("requires a governance verdict on the current PR head before shipping", async () => {
+    const config = policyConfig({
+      reviews: {
+        ...testConfig().reviews,
+        governedRoots: [".agent-pipeline.yml", "src/**"],
+      },
+    });
+    const f = await fixture({ liveBase: baseSha, config });
+    const governance = {
+      ...f.comments[2]!,
+      id: 4,
+      body: encodeArtifact(
+        "review-verdict",
+        ReviewVerdictSchema.parse({
+          ...decodeArtifact(f.comments[2]!.body, "review-verdict"),
+          namespace: "governance",
+          sha: "e".repeat(40),
+        }),
+      ),
+    };
+    f.comments.push(governance);
+    await expect(
+      executeCommand(["ship", "check", "--pr", "7"], {
+        cwd: f.root,
+        runner: f.runner,
+      }),
+    ).rejects.toMatchObject({
+      outcome: { code: "BLOCKED", data: { missingVerdicts: ["governance"] } },
+    });
+    governance.body = encodeArtifact(
+      "review-verdict",
+      ReviewVerdictSchema.parse({
+        ...decodeArtifact(governance.body, "review-verdict"),
+        sha: headSha,
+      }),
+    );
+    expect(
+      await executeCommand(["ship", "check", "--pr", "7"], {
+        cwd: f.root,
+        runner: f.runner,
+      }),
+    ).toMatchObject({
+      ok: true,
+      data: { namespaces: ["source", "governance"] },
+    });
+  });
+
+  it.each([false, true])(
+    "routes separate PR namespace reviewers when the source verdict is present: %s",
+    async (sourceApproved) => {
+      const config = policyConfig({
+        reviews: {
+          ...testConfig().reviews,
+          governedRoots: [".agent-pipeline.yml", "src/**"],
+        },
+      });
+      const f = await fixture({ liveBase: baseSha, queued: false, config });
+      if (!sourceApproved) f.comments.splice(2, 1);
+      expect(
+        await executeCommand(["operate", "next-state", "--pr", "7"], {
+          cwd: f.root,
+          runner: f.runner,
+        }),
+      ).toMatchObject({
+        ok: true,
+        data: {
+          next: "reviewer",
+          stop: null,
+          target: {
+            namespace: sourceApproved ? "governance" : "source",
+          },
+          blocked: {
+            code: "BLOCKED",
+            data: {
+              missingVerdicts: sourceApproved
+                ? ["governance"]
+                : ["source", "governance"],
+            },
+          },
+        },
+      });
     },
   );
 
@@ -1107,6 +1188,40 @@ describe("status alias setup inspection", () => {
       }),
     ).rejects.toMatchObject({ outcome: { code: "CONFIG_INVALID" } });
   });
+
+  it.each([
+    [[], "Governed roots must not be empty"],
+    [[".decisions/**"], "Governed roots must match .agent-pipeline.yml"],
+  ])(
+    "config validate refuses invalid governed roots: %j",
+    async (governedRoots, message) => {
+      const root = await workspace("invalid-governed-roots");
+      directories.push(root);
+      const config = policyConfig();
+      await writeFile(
+        path.join(root, ".agent-pipeline.yml"),
+        JSON.stringify({
+          ...config,
+          reviews: { ...config.reviews, governedRoots },
+        }),
+      );
+      const validation = executeCommand(["config", "validate"], {
+        cwd: root,
+        runner: new RoutingRunner(() => {
+          throw new Error("Validation must not use GitHub");
+        }),
+      });
+      await expect(validation).rejects.toMatchObject({
+        outcome: { code: "CONFIG_INVALID" },
+      });
+      await expect(validation).rejects.toHaveProperty(
+        "outcome.data.issues",
+        expect.arrayContaining([
+          expect.objectContaining({ path: "reviews.governedRoots", message }),
+        ]),
+      );
+    },
+  );
 
   it.each([
     ["onboard", "inspect"],
@@ -4606,6 +4721,231 @@ describe("release-blocking command integrity", () => {
     "does not exhaust the healer's rerun budget on the first attempt. It also " +
     "documents the new behavior in the operator guide and adds a regression " +
     "test for the boundary at the configured maximum.\n\n## Deviations\n\nNone.\n";
+
+  it.each(["full", "trivial"] as const)(
+    "adds governance after tier reduction for pull requests on the %s tier",
+    async (tier) => {
+      const root = await workspace(`governance-pr-${tier}`);
+      directories.push(root);
+      const config = policyConfig({
+        reviews: {
+          governedRoots: [".agent-pipeline.yml", "src/**"],
+          namespaces: [
+            { name: "source", paths: ["src/**"], required: true },
+            { name: "audit", paths: ["src/**"], required: true },
+          ],
+        },
+        trivialTier: {
+          enabled: tier === "trivial",
+          namespace: "source",
+          maxFiles: 3,
+          maxLines: 40,
+          neverTrivial: [],
+        },
+      });
+      const { runner } = shipRunner(config, "reviewer");
+      const requiredNamespaces =
+        tier === "trivial"
+          ? ["source", "governance"]
+          : ["source", "audit", "governance"];
+      for (const namespace of ["source", "governance"]) {
+        expect(
+          await executeCommand(
+            ["review", "scope", "--pr", "7", "--namespace", namespace],
+            { cwd: root, runner },
+          ),
+        ).toMatchObject({
+          ok: true,
+          data: {
+            shape: "pull-request",
+            tier,
+            namespaces: [namespace],
+            requiredNamespaces,
+            rubric: await reviewRubric(tier, undefined, namespace),
+          },
+        });
+      }
+    },
+  );
+
+  it.each(["full", "trivial"] as const)(
+    "preserves pull-request requirements without a governed match on the %s tier",
+    async (tier) => {
+      const root = await workspace(`ungoverned-pr-${tier}`);
+      directories.push(root);
+      for (const governedRoots of [
+        undefined,
+        [".agent-pipeline.yml", "docs/**"],
+      ]) {
+        const config = policyConfig({
+          reviews: {
+            namespaces: [
+              { name: "source", paths: ["src/**"], required: true },
+              { name: "audit", paths: ["src/**"], required: true },
+            ],
+            ...(governedRoots === undefined ? {} : { governedRoots }),
+          },
+          trivialTier: {
+            enabled: tier === "trivial",
+            namespace: "source",
+            maxFiles: 3,
+            maxLines: 40,
+            neverTrivial: [],
+          },
+        });
+        const { runner } = shipRunner(config, "reviewer");
+        const outcome = await executeCommand(["review", "scope", "--pr", "7"], {
+          cwd: root,
+          runner,
+        });
+        expect(outcome).toMatchObject({
+          data: {
+            tier,
+            namespaces: tier === "trivial" ? ["source"] : ["source", "audit"],
+            requiredNamespaces:
+              tier === "trivial" ? ["source"] : ["source", "audit"],
+            rubric: await reviewRubric(tier),
+          },
+        });
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "uses base policy when the pull-request diff changes governed roots (base enabled: %s)",
+    async (baseEnabled) => {
+      const root = await workspace("governance-pr-base-policy");
+      directories.push(root);
+      const reviews = {
+        namespaces: [{ name: "source", paths: ["**"], required: true }],
+      };
+      const config = policyConfig({
+        reviews: {
+          ...reviews,
+          ...(baseEnabled ? { governedRoots: [".agent-pipeline.yml"] } : {}),
+        },
+      });
+      await writeFile(
+        path.join(root, ".agent-pipeline.yml"),
+        configToYaml({
+          ...config,
+          reviews: {
+            ...reviews,
+            ...(baseEnabled ? {} : { governedRoots: [".agent-pipeline.yml"] }),
+          },
+        }),
+      );
+      const { runner } = shipRunner(
+        config,
+        "reviewer",
+        [],
+        undefined,
+        undefined,
+        {},
+        [".agent-pipeline.yml", "src/index.ts"],
+      );
+      expect(
+        await executeCommand(["review", "scope", "--pr", "7"], {
+          cwd: root,
+          runner,
+        }),
+      ).toMatchObject({
+        data: {
+          files: [".agent-pipeline.yml", "src/index.ts"],
+          requiredNamespaces: baseEnabled
+            ? ["source", "governance"]
+            : ["source"],
+        },
+      });
+      expect(
+        runner.requests.some((request) =>
+          request.args?.some((arg) =>
+            arg.includes(`contents/.agent-pipeline.yml?ref=${headSha}`),
+          ),
+        ),
+      ).toBe(false);
+    },
+  );
+
+  it("does not let computed governance replace existing required path coverage", async () => {
+    const root = await workspace("governance-pr-uncovered");
+    directories.push(root);
+    const config = policyConfig({
+      reviews: {
+        namespaces: [{ name: "source", paths: ["docs/**"], required: true }],
+        governedRoots: ["**"],
+      },
+    });
+    const { runner } = shipRunner(config, "reviewer");
+    await expect(
+      executeCommand(["review", "scope", "--pr", "7"], { cwd: root, runner }),
+    ).rejects.toMatchObject({
+      outcome: {
+        code: "BLOCKED",
+        message: "No trusted review namespace covers the immutable diff",
+      },
+    });
+  });
+
+  it("does not make an otherwise inapplicable trivial-tier namespace applicable", async () => {
+    const root = await workspace("governance-tier-applicability");
+    directories.push(root);
+    const config = policyConfig({
+      reviews: {
+        namespaces: [
+          { name: "source", paths: ["src/**"], required: true },
+          { name: "governance", paths: ["docs/**"], required: true },
+        ],
+        governedRoots: [".agent-pipeline.yml", "src/**"],
+      },
+      trivialTier: {
+        enabled: true,
+        namespace: "governance",
+        maxFiles: 3,
+        maxLines: 40,
+        neverTrivial: [],
+      },
+    });
+    const { runner } = shipRunner(config, "reviewer");
+    expect(
+      await executeCommand(["review", "scope", "--pr", "7"], {
+        cwd: root,
+        runner,
+      }),
+    ).toMatchObject({
+      data: { tier: "full", requiredNamespaces: ["source", "governance"] },
+    });
+  });
+
+  it.each([false, true])(
+    "requires computed governance exactly once when it is already declared (required: %s)",
+    async (required) => {
+      const root = await workspace("governance-namespace-deduplication");
+      directories.push(root);
+      const config = policyConfig({
+        reviews: {
+          namespaces: [
+            { name: "source", paths: ["src/**"], required: true },
+            { name: "governance", paths: ["src/**"], required },
+          ],
+          governedRoots: [".agent-pipeline.yml", "src/**"],
+        },
+      });
+      const { runner } = shipRunner(config, "reviewer");
+      expect(
+        await executeCommand(["review", "scope", "--pr", "7"], {
+          cwd: root,
+          runner,
+        }),
+      ).toMatchObject({
+        data: {
+          tier: "full",
+          namespaces: ["source", "governance"],
+          requiredNamespaces: ["source", "governance"],
+        },
+      });
+    },
+  );
 
   it("trims the review scope payload to the required namespace on the trivial tier", async () => {
     const root = await workspace("review-scope-trivial");

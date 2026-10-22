@@ -3695,8 +3695,8 @@ const plan = {
 };
 const branch = `agent-pipeline/issue-9-${nonce.slice(0, 8)}`;
 
-async function epicFixture() {
-  const f = await fixture({}, bin, false);
+async function epicFixture(overrides: Partial<PipelineConfig> = {}) {
+  const f = await fixture(overrides, bin, false);
   const state = JSON.parse(await readFile(f.statePath, "utf8")) as {
     issues: Record<string, Record<string, unknown>>;
   };
@@ -3871,6 +3871,56 @@ async function epicFixture() {
 
 export function epicAssemblyTests() {
   describe("real CLI epic assembly", () => {
+    it("routes a missing governance range verdict to its own reviewer namespace", async () => {
+      const f = await epicFixture({
+        reviews: {
+          ...testConfig().reviews,
+          governedRoots: [".agent-pipeline.yml", "src/**"],
+        },
+      });
+      await f.approvePlan({ ...plan, tasks: [plan.tasks[0]!] });
+      await f.as("human");
+      expect(f.cli("epic", "materialize", "--epic", "9")).toMatchObject({
+        ok: true,
+      });
+      f.git("switch", "--quiet", "-c", branch);
+      await f.as("builder");
+      expect(
+        f.cli("claim", "acquire", "--issue", "9", "--lane-nonce", nonce),
+      ).toMatchObject({ ok: true });
+      const head = await f.buildChild(10, f.baseSha, "src/governed.txt");
+      expect(f.next(9)).toMatchObject({
+        ok: true,
+        data: { next: "reviewer", target: { child: 10, namespace: "source" } },
+      });
+      await f.approveRange(10, f.baseSha, head);
+      expect(f.next(9)).toMatchObject({
+        ok: true,
+        data: {
+          next: "reviewer",
+          target: { child: 10, namespace: "governance" },
+        },
+      });
+      await f.as("reviewer");
+      expect(
+        f.cli(
+          "review",
+          "post",
+          ...f.range(10, f.baseSha, head),
+          "--namespace",
+          "governance",
+          "--verdict",
+          "approve",
+          "--summary",
+          "No decision contradiction or weakened gate",
+        ),
+      ).toMatchObject({ ok: true });
+      expect(f.next(9)).toMatchObject({
+        ok: true,
+        data: { next: "builder", target: { epic: 9 } },
+      });
+    }, 60_000);
+
     it("materializes children once and assembles one pull request that closes the epic and every child", async () => {
       const f = await epicFixture();
       const single = f.next(5);

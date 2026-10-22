@@ -10,6 +10,7 @@ const operatorDocuments = new Set(["OPERATOR.md", "README.md", "AGENTS.md"]);
 const nonPathCode = new Set([
   "base..head",
   "lifecycle.statusAliases",
+  "reviews.governedRoots",
   "worktreeSetup.paths",
   ...[
     "actorIndependenceEnforced",

@@ -7,6 +7,7 @@ import { OutcomeError } from "./outcome.js";
 import { CLI_VERSION } from "./version.js";
 import { COPILOT_MIN_AI_CREDITS } from "./runtime-policy.js";
 import { aliasableLifecycleStates, lifecycleStates } from "./lifecycle.js";
+import { matchesAny } from "./pattern.js";
 
 const statusAliasesSchema = z
   .record(
@@ -169,6 +170,14 @@ export const PipelineConfigSchema = z
     reviews: z
       .object({
         namespaces: z.array(reviewNamespaceSchema).min(1),
+        governedRoots: z
+          .array(z.string().min(1))
+          .min(1, "Governed roots must not be empty")
+          .refine(
+            (roots) => matchesAny(roots, ".agent-pipeline.yml"),
+            "Governed roots must match .agent-pipeline.yml",
+          )
+          .optional(),
       })
       .strict(),
     github: z

@@ -11,6 +11,58 @@ import { aliasableLifecycleStates, lifecycleStates } from "../src/lifecycle.js";
 import { testConfig } from "./helpers.js";
 
 describe("configuration", () => {
+  it("opts into governed roots without changing undeclared review policy", () => {
+    const config = testConfig();
+    expect(config.reviews).not.toHaveProperty("governedRoots");
+    for (const governedRoots of [
+      [".agent-pipeline.yml", ".decisions/**"],
+      [".agent-*.yml"],
+      ["**"],
+    ]) {
+      expect(
+        PipelineConfigSchema.parse({
+          ...config,
+          reviews: { ...config.reviews, governedRoots },
+        }).reviews,
+      ).toEqual({ ...config.reviews, governedRoots });
+    }
+  });
+
+  it.each([
+    { governedRoots: [] },
+    { governedRoots: [".decisions/**"] },
+    { governedRoots: ["!.agent-pipeline.yml"] },
+    { governedRoots: [""] },
+    { governedRoots: null },
+    { governedRoots: " **" },
+    { governedRoots: [42] },
+  ])("rejects invalid governed roots: $governedRoots", ({ governedRoots }) => {
+    const config = testConfig();
+    expect(() =>
+      PipelineConfigSchema.parse({
+        ...config,
+        reviews: { ...config.reviews, governedRoots },
+      }),
+    ).toThrow();
+  });
+
+  it("declares this repository's governed roots", async () => {
+    const config = parseConfigText(
+      await readFile("../../.agent-pipeline.yml", "utf8"),
+    );
+    expect(config.reviews.governedRoots).toEqual([
+      ".decisions/**",
+      "AGENTS.md",
+      "OPERATOR.md",
+      "plugin/agents/**",
+      "plugin/skills/**",
+      ".agent-pipeline.yml",
+      ".github/workflows/**",
+      "packages/cli/config.schema.json",
+      "packages/cli/src/review-rubric.ts",
+    ]);
+  });
+
   it("accepts optional repository status aliases without changing default policy", () => {
     expect(testConfig()).not.toHaveProperty("lifecycle");
     const lifecycle = {

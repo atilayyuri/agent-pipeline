@@ -166,7 +166,7 @@ describe("handoff packs", () => {
       const args = request.args ?? [];
       const joined = args.join(" ");
       if (options.failure !== undefined && joined.includes(options.failure)) {
-        return result("", 1, "read denied");
+        return result("", 128, "read denied");
       }
       if (joined === "api user") {
         return result(JSON.stringify({ login: "builder" }));

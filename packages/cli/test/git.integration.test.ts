@@ -76,7 +76,12 @@ describe("Git adapter integration", () => {
     const { root, commit } = await rangeRepository();
     const remote = await workspace("git-publication-remote");
     directories.push(remote);
-    await git(remote, ["init", "--bare", "--quiet"]);
+    await git(remote, [
+      "init",
+      "--bare",
+      "--quiet",
+      "--initial-branch=unpublished",
+    ]);
     const adapter = new GitAdapter(
       {
         run: (request) =>

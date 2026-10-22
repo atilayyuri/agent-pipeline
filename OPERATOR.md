@@ -190,7 +190,7 @@ agent-pipeline agent run --role reviewer --pr 456
 ```
 
 Binding requires the authenticated actor to be both the pull request author and
-a configured `github.humanApprovers` member. It records a head- and policy-bound
+a member of the adapter's `humanApprovers` list. It records a head- and policy-bound
 operator identity on the issue and pull request, and puts the issue into review.
 It refuses epics, epic children, live builder claims, conflicting pull requests
 and builder identities. Repeating a completed binding is idempotent; repeating

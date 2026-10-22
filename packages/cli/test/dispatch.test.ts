@@ -1091,6 +1091,7 @@ describe("credential-aware command dispatch", () => {
       ["plan-epic", "approve", "--issue", "9", "--digest", "f".repeat(64)],
     ],
     ["operator", ["release", "authorize", "--pr", "7"]],
+    ["operator", ["handoff", "claim", "--issue", "9", "--nonce", "1234abcd"]],
   ] as const)("selects only the explicit %s credential", async (role, args) => {
     const f = await fixture();
     const runner = new RoutingRunner(async (request) => {
@@ -1124,6 +1125,42 @@ describe("credential-aware command dispatch", () => {
     expect(
       runner.requests.some((request) => request.args?.includes("switch")),
     ).toBe(false);
+  });
+
+  it("requires the handoff claimant's configured operator token without ambient fallback", async () => {
+    const f = await fixture();
+    const user = parseUserConfigText(
+      await readFile(f.configFile, "utf8"),
+      f.configFile,
+    );
+    user.credentials = {
+      ...user.credentials,
+      operator: {
+        actor: "human",
+        tokenEnv: "AGENT_PIPELINE_GITHUB_TOKEN",
+      },
+    };
+    await writeFile(f.configFile, JSON.stringify(user));
+    const runner = new RoutingRunner(async (request) => {
+      if (request.command === "git") return await f.basicGit(request);
+      throw new Error("Missing operator token must not reach GitHub");
+    });
+    await expect(
+      f.invoke(
+        ["handoff", "claim", "--issue", "9", "--nonce", "1234abcd"],
+        runner,
+      ),
+    ).rejects.toMatchObject({
+      outcome: {
+        code: "UNAUTHORIZED",
+        message: expect.stringContaining(
+          "AGENT_PIPELINE_GITHUB_TOKEN",
+        ) as unknown,
+      },
+    });
+    expect(
+      runner.requests.filter((request) => request.command === "gh"),
+    ).toEqual([]);
   });
 
   it("refuses actor mismatch before repository API access", async () => {

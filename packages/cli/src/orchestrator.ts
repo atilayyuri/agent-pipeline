@@ -60,7 +60,7 @@ import type { GitHubAdapter, GitHubPullRequest } from "./github.js";
 import type { TrustedPolicy } from "./policy.js";
 import type { GitAdapter } from "./git.js";
 import type { Clock } from "./claims.js";
-import { decodeArtifact } from "./artifacts.js";
+import { decodeArtifact, type HandoffPack } from "./artifacts.js";
 import { readLaneSpend } from "./spend.js";
 import { unreadable } from "./reading.js";
 
@@ -747,7 +747,12 @@ export async function commandHandoff(
   }
 
   if (verb === "seal") {
-    rejectUnknownOptions(parsed, ["issue", "asserted-file", "dry-run"]);
+    rejectUnknownOptions(parsed, [
+      "issue",
+      "asserted-file",
+      "dry-run",
+      "declare-unreachable",
+    ]);
     const issueNumber = integerOption(parsed, "issue");
     const assertedFile = requiredOption(parsed, "asserted-file");
     const asserted = parseAsserted(
@@ -762,14 +767,48 @@ export async function commandHandoff(
       issue.state,
       issue.labels,
       pr,
+      { branch: false, headSha: true },
     );
+    const paths = await commandContext.git.trackedDirtyPaths();
+    const headSha = proven.headSha;
+    if (headSha === undefined) {
+      throw new OutcomeError("UNKNOWN", "Handoff head was not derived");
+    }
+    const unreachable: NonNullable<HandoffPack["proven"]["unreachable"]> = [];
+    if (paths.length > 0) {
+      unreachable.push({ reason: "uncommitted-tracked-files", paths });
+    }
+    if (
+      !(await commandContext.git.isCommitOnRemote(policy.repository, headSha))
+    ) {
+      unreachable.push({ reason: "head-not-on-remote", commit: headSha });
+    }
+    if (
+      unreachable.length > 0 &&
+      !booleanOption(parsed, "declare-unreachable")
+    ) {
+      throw new OutcomeError(
+        "BLOCKED",
+        "Handoff references work a successor cannot reach",
+        {
+          paths,
+          headSha,
+          unreachable,
+          remedy:
+            "Commit and push the work, or use --declare-unreachable to record the loss",
+        },
+      );
+    }
     const pack = {
       version: 1 as const,
       kind: "handoff" as const,
       issue: issueNumber,
       actor,
       createdAt: commandContext.clock.now().toISOString(),
-      proven,
+      proven: {
+        ...proven,
+        ...(unreachable.length === 0 ? {} : { unreachable }),
+      },
       assertedDigest: assertedDigest(asserted),
       policySha: policy.commitSha,
       configDigest: policy.configDigest,

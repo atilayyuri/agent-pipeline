@@ -54,6 +54,65 @@ afterEach(async () => {
 });
 
 describe("Git adapter integration", () => {
+  it("detects staged work even when unstaged edits restore HEAD, and ignores untracked files", async () => {
+    const { root, adapter } = await rangeRepository();
+    await writeFile(path.join(root, "untracked.txt"), "not in the pack\n");
+    expect(await adapter.trackedDirtyPaths()).toEqual([]);
+    await writeFile(path.join(root, "a.txt"), "staged work\n");
+    await git(root, ["add", "a.txt"]);
+    await writeFile(path.join(root, "a.txt"), lines(30));
+    await git(root, ["mv", "b.txt", "renamed.txt"]);
+    await writeFile(path.join(root, "new.txt"), "new staged work\n");
+    await git(root, ["add", "new.txt"]);
+    expect(await adapter.trackedDirtyPaths()).toEqual([
+      "a.txt",
+      "b.txt",
+      "new.txt",
+      "renamed.txt",
+    ]);
+  });
+
+  it("proves remote reachability for published tips and ancestors, but not an unpushed commit", async () => {
+    const { root, commit } = await rangeRepository();
+    const remote = await workspace("git-publication-remote");
+    directories.push(remote);
+    await git(remote, [
+      "init",
+      "--bare",
+      "--quiet",
+      "--initial-branch=unpublished",
+    ]);
+    const adapter = new GitAdapter(
+      {
+        run: (request) =>
+          runner.run({
+            ...request,
+            args: (request.args ?? []).map((arg) =>
+              arg === "https://github.com/owner/repo.git" ? remote : arg,
+            ),
+          }),
+      },
+      root,
+    );
+    const base = await adapter.headSha();
+    expect(await adapter.isCommitOnRemote("owner/repo", base)).toBe(false);
+    await git(root, ["push", "--quiet", remote, "HEAD:refs/heads/main"]);
+    expect(await adapter.isCommitOnRemote("owner/repo", base)).toBe(true);
+    const local = await commit({ "a.txt": "local work\n" }, "unpushed");
+    expect(await adapter.isCommitOnRemote("owner/repo", local)).toBe(false);
+    await git(root, ["push", "--quiet", remote, "HEAD:refs/heads/feature"]);
+    expect(await adapter.isCommitOnRemote("owner/repo", local)).toBe(true);
+    await git(root, ["push", "--quiet", remote, ":refs/heads/main"]);
+    expect(await adapter.isCommitOnRemote("owner/repo", base)).toBe(true);
+    await git(root, ["tag", "-a", "release", "-m", "published tag"]);
+    await git(root, ["push", "--quiet", remote, "refs/tags/release"]);
+    await git(root, ["push", "--quiet", remote, ":refs/heads/feature"]);
+    expect(await adapter.isCommitOnRemote("owner/repo", local)).toBe(true);
+    expect(await adapter.isCommitOnRemote("owner/repo", base)).toBe(true);
+    await git(root, ["push", "--quiet", remote, ":refs/tags/release"]);
+    expect(await adapter.isCommitOnRemote("owner/repo", local)).toBe(false);
+  });
+
   it("synchronizes staged, unstaged, deleted, binary and untracked work without using the shared stash", async () => {
     const { root, adapter, commit } = await rangeRepository();
     const before = await git(root, ["rev-parse", "HEAD"]);

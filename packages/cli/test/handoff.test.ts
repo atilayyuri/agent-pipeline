@@ -142,6 +142,9 @@ describe("handoff packs", () => {
       policySha?: string;
       tampered?: boolean;
       trusted?: boolean;
+      trackedPaths?: string[];
+      remoteHeadSha?: string;
+      remoteAncestor?: boolean;
     } = {},
   ) {
     const sealed = options.sealed ?? ground;
@@ -163,23 +166,41 @@ describe("handoff packs", () => {
       const args = request.args ?? [];
       const joined = args.join(" ");
       if (options.failure !== undefined && joined.includes(options.failure)) {
-        return result("", 1, "read denied");
+        return result("", 128, "read denied");
       }
       if (joined === "api user") {
         return result(JSON.stringify({ login: "builder" }));
       }
       if (request.command === "git") {
         if (args[0] === "branch") return result(current.branch ?? "");
-        if (args[0] === "rev-parse") return result(current.headSha ?? SHA);
+        if (args[0] === "rev-parse") {
+          return result(
+            args.includes("--verify")
+              ? args[2]!.split("^")[0]!
+              : (current.headSha ?? SHA),
+          );
+        }
         if (args[0] === "status") {
           return result(current.treeClean ? "" : " M changed.ts");
+        }
+        if (args[0] === "diff") {
+          return result(
+            (options.trackedPaths ?? (current.treeClean ? [] : ["changed.ts"]))
+              .map((file) => `${file}\0`)
+              .join(""),
+          );
+        }
+        if (args[0] === "fetch") return result();
+        if (args[0] === "cat-file") return result("commit");
+        if (args[0] === "merge-base") {
+          return result("", options.remoteAncestor === true ? 0 : 1);
         }
         if (args[0] === "check-ref-format") return result();
         if (args[0] === "ls-remote") {
           return result(
             options.remoteExists === false
               ? ""
-              : `${SHA}\trefs/heads/${sealed.branch}\n`,
+              : `${options.remoteHeadSha ?? SHA}\trefs/heads/${sealed.branch ?? "main"}\n`,
           );
         }
       }
@@ -263,11 +284,16 @@ describe("handoff packs", () => {
       runner,
       postedBody: () => postedBody,
       read: () => run("read", []),
-      seal: (assertedFile: string, dryRun: boolean) =>
+      seal: (
+        assertedFile: string,
+        dryRun: boolean,
+        declareUnreachable = false,
+      ) =>
         run("seal", [
           "--asserted-file",
           assertedFile,
           ...(dryRun ? ["--dry-run"] : []),
+          ...(declareUnreachable ? ["--declare-unreachable"] : []),
         ]),
     };
   }
@@ -294,8 +320,8 @@ describe("handoff packs", () => {
 
     it.each([
       {
-        name: "uncommitted work",
-        current: { ...ground, treeClean: false },
+        name: "reachable work",
+        current: ground,
         failure: undefined,
         missing: undefined,
       },
@@ -310,18 +336,6 @@ describe("handoff packs", () => {
         current: ground,
         failure: "branch",
         missing: "branch",
-      },
-      {
-        name: "an unreadable head",
-        current: ground,
-        failure: "rev-parse",
-        missing: "headSha",
-      },
-      {
-        name: "an invalid head",
-        current: { ...ground, headSha: "" },
-        failure: undefined,
-        missing: "headSha",
       },
     ] as const)("seals a base-compatible pack with $name", async (options) => {
       const directory = await workspace("handoff-seal");
@@ -371,10 +385,10 @@ describe("handoff packs", () => {
           asserted,
         });
         expect(
-          fixture.runner.requests.some((request) =>
-            ["check-ref-format", "ls-remote"].includes(request.args?.[0] ?? ""),
+          fixture.runner.requests.some(
+            (request) => request.args?.[0] === "ls-remote",
           ),
-        ).toBe(false);
+        ).toBe(true);
         expect(
           fixture.runner.requests.some((request) =>
             request.args?.includes("POST"),
@@ -403,6 +417,199 @@ describe("handoff packs", () => {
             reason: `Sealed pack did not record its ${options.missing}`,
           });
         }
+      } finally {
+        await cleanup(directory);
+      }
+    });
+
+    const unreachableCases: Array<{
+      name: string;
+      options: Parameters<typeof readFixture>[0];
+      unreachable: NonNullable<Ground["unreachable"]>;
+    }> = [
+      {
+        name: "tracked changes",
+        options: {
+          current: { ...ground, treeClean: false },
+          trackedPaths: [" deleted.ts", "new.ts", "renamed.ts"],
+        },
+        unreachable: [
+          {
+            reason: "uncommitted-tracked-files",
+            paths: [" deleted.ts", "new.ts", "renamed.ts"],
+          },
+        ],
+      },
+      {
+        name: "an unpushed head",
+        options: { remoteHeadSha: "c".repeat(40) },
+        unreachable: [{ reason: "head-not-on-remote", commit: SHA }],
+      },
+      {
+        name: "an empty remote",
+        options: { remoteExists: false },
+        unreachable: [{ reason: "head-not-on-remote", commit: SHA }],
+      },
+      {
+        name: "both tracked changes and an unpushed head",
+        options: {
+          current: { ...ground, treeClean: false },
+          trackedPaths: ["changed.ts"],
+          remoteHeadSha: "c".repeat(40),
+        },
+        unreachable: [
+          { reason: "uncommitted-tracked-files", paths: ["changed.ts"] },
+          { reason: "head-not-on-remote", commit: SHA },
+        ],
+      },
+    ];
+    it.each(unreachableCases)(
+      "refuses $name unless the loss is declared",
+      async (testCase) => {
+        const directory = await workspace("handoff-seal");
+        try {
+          const file = path.join(directory, "asserted.md");
+          await writeFile(file, renderAsserted({ ...asserted }));
+          const fixture = readFixture(testCase.options);
+          await expect(fixture.seal(file, dryRun)).rejects.toMatchObject({
+            outcome: {
+              ok: false,
+              code: "BLOCKED",
+              data: {
+                headSha: SHA,
+                unreachable: testCase.unreachable,
+                paths:
+                  testCase.unreachable.find(
+                    (loss) => loss.reason === "uncommitted-tracked-files",
+                  )?.paths ?? [],
+              },
+            },
+          });
+          expect(fixture.postedBody()).toBeUndefined();
+          expect(
+            fixture.runner.requests.some((request) =>
+              request.args?.includes("POST"),
+            ),
+          ).toBe(false);
+
+          const outcome = await fixture.seal(file, dryRun, true);
+          expect(outcome).toMatchObject({ ok: true, code: "OK" });
+          const body = dryRun
+            ? z.object({ body: z.string() }).parse(outcome.data).body
+            : fixture.postedBody()!;
+          const decoded = decodeArtifact(body, "handoff");
+          expect(decoded?.proven.unreachable).toEqual(testCase.unreachable);
+          const selected = selectPack(
+            [comment(body)],
+            42,
+            new Set(["builder"]),
+          );
+          expect(selected).toMatchObject({
+            assertedIntact: true,
+            asserted,
+            pack: { proven: { unreachable: testCase.unreachable } },
+          });
+          expect(body).toContain("| unreachable |");
+          for (const loss of testCase.unreachable) {
+            expect(body).toContain(loss.reason);
+            if (loss.reason === "uncommitted-tracked-files") {
+              for (const affected of loss.paths)
+                expect(body).toContain(affected);
+            } else {
+              expect(body).toContain(loss.commit);
+            }
+          }
+          expect(
+            fixture.runner.requests.filter((request) =>
+              request.args?.includes("POST"),
+            ),
+          ).toHaveLength(dryRun ? 0 : 1);
+          expect(
+            await readFixture({ sealed: decoded!.proven }).read(),
+          ).toMatchObject({
+            ok: true,
+            data: {
+              proven: { unreachable: testCase.unreachable },
+              assertedIntact: true,
+            },
+          });
+        } finally {
+          await cleanup(directory);
+        }
+      },
+    );
+
+    it.each([
+      {
+        name: "untracked files alone",
+        options: { current: { ...ground, treeClean: false }, trackedPaths: [] },
+        treeClean: false,
+      },
+      {
+        name: "a head that is an ancestor of a remote branch",
+        options: { remoteHeadSha: "c".repeat(40), remoteAncestor: true },
+        treeClean: true,
+      },
+    ])(
+      "allows $name without declaring a loss",
+      async ({ options, treeClean }) => {
+        const directory = await workspace("handoff-seal");
+        try {
+          const file = path.join(directory, "asserted.md");
+          await writeFile(file, renderAsserted({ ...asserted }));
+          const fixture = readFixture(options);
+          const outcome = await fixture.seal(file, dryRun);
+          expect(outcome).toMatchObject({ ok: true, code: "OK" });
+          const body = dryRun
+            ? z.object({ body: z.string() }).parse(outcome.data).body
+            : fixture.postedBody()!;
+          const decoded = decodeArtifact(body, "handoff");
+          expect(decoded?.proven.unreachable).toBeUndefined();
+          expect(decoded?.proven.treeClean).toBe(treeClean);
+        } finally {
+          await cleanup(directory);
+        }
+      },
+    );
+
+    it.each([
+      { failure: "rev-parse", code: "GIT_FAILURE" },
+      { failure: "diff", code: "GIT_FAILURE" },
+      { failure: "ls-remote", code: "GIT_FAILURE" },
+      { failure: "fetch", code: "GIT_FAILURE" },
+      { failure: "cat-file", code: "GIT_FAILURE" },
+      { failure: "merge-base", code: "GIT_FAILURE" },
+    ])(
+      "does not override an unreadable $failure",
+      async ({ failure, code }) => {
+        const directory = await workspace("handoff-seal");
+        try {
+          const file = path.join(directory, "asserted.md");
+          await writeFile(file, renderAsserted({ ...asserted }));
+          const fixture = readFixture({
+            failure,
+            remoteHeadSha: "c".repeat(40),
+          });
+          await expect(fixture.seal(file, dryRun, true)).rejects.toMatchObject({
+            outcome: { ok: false, code },
+          });
+          expect(fixture.postedBody()).toBeUndefined();
+        } finally {
+          await cleanup(directory);
+        }
+      },
+    );
+
+    it("refuses an invalid head even when declaring a loss", async () => {
+      const directory = await workspace("handoff-seal");
+      try {
+        const file = path.join(directory, "asserted.md");
+        await writeFile(file, renderAsserted({ ...asserted }));
+        const fixture = readFixture({ current: { ...ground, headSha: "" } });
+        await expect(fixture.seal(file, dryRun, true)).rejects.toMatchObject({
+          outcome: { ok: false, code: "MALFORMED" },
+        });
+        expect(fixture.postedBody()).toBeUndefined();
       } finally {
         await cleanup(directory);
       }

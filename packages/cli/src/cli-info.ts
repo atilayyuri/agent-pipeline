@@ -19,7 +19,7 @@ const commandHelp: Readonly<Record<string, string>> = {
   decide:
     "decide next|list|show|record [--tier global|project] [options] | decide scope --portable true|false",
   handoff:
-    "handoff capture --issue NUMBER | handoff seal --issue NUMBER --asserted-file PATH | handoff read --issue NUMBER | handoff claim --issue NUMBER --nonce HEX8",
+    "handoff capture --issue NUMBER | handoff seal --issue NUMBER --asserted-file PATH [--declare-unreachable] [--dry-run] | handoff read --issue NUMBER | handoff claim --issue NUMBER --nonce HEX8",
   repository: "repository doctor [--config PATH] [--allow-dirty]",
   report: "report --title TITLE (--body TEXT | --body-file PATH) [--dry-run]",
   triage: `triage inspect --issue NUMBER
